@@ -9,6 +9,9 @@ from fastapi import APIRouter
 from app.accounts.overseas.endpoints import aggregate as overseas_aggregate
 from app.accounts.overseas.endpoints import close as overseas_close
 from app.accounts.overseas.endpoints import collect as overseas_collect
+from app.accounts.overseas.endpoints import lab_hr_metrics as overseas_lab_hr_metrics
+from app.accounts.overseas.endpoints import scenario as overseas_scenario
+from app.accounts.overseas.endpoints import cost_adjust as overseas_cost_adjust
 from app.accounts.overseas.endpoints import variance as overseas_variance
 from app.shared.endpoints import (
     account,
@@ -44,6 +47,9 @@ api_router.include_router(chat.router, tags=["chat"])
 # ---------- 해외연구소 계정 ----------
 # 네 모듈이 같은 "/overseas/..." 경로 공간을 쓰면서 화면 단위로만 파일을 가른다.
 api_router.include_router(overseas_collect.router, tags=["overseas"])     # 취합·기준정보·행/열
+api_router.include_router(overseas_lab_hr_metrics.router, tags=["overseas"])  # 기준정보 임금인상률·인력
+api_router.include_router(overseas_scenario.router, tags=["overseas"])    # 취합 시뮬레이션 버전
+api_router.include_router(overseas_cost_adjust.router, tags=["overseas"])  # 편성표 원본 · 조정 · 최종
 api_router.include_router(overseas_variance.router, tags=["overseas"])    # 증감분석
 api_router.include_router(overseas_aggregate.router, tags=["overseas"])   # 집계·확정 사전점검
 # 실적결산 · 전표매핑만 "/close/..."로 경로 공간을 따로 쓴다 — 다루는 자료가 ERP 전표이고 19개

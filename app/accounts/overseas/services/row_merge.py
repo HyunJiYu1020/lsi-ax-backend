@@ -15,7 +15,7 @@ from app.shared.core import row_match
 from app.shared.core.confirm_state import unconfirm_account
 from app.shared.core.periods import ym_month, ym_year
 from app.shared.core.values import n
-from app.shared.models.common import CostEntry
+from app.shared.models.common import CostAdjustment, CostEntry
 from app.accounts.overseas.schemas import RowMergeIn, RowMergePreview, RowMergeResult
 from app.accounts.overseas.services.entries import (
     current_basis_yyyymm,
@@ -23,8 +23,33 @@ from app.accounts.overseas.services.entries import (
     get_or_create_entry,
     upsert_entry_months,
 )
-from app.accounts.overseas.services.extra_rows import check_lab_pk, check_version
+from app.accounts.overseas.services.extra_rows import check_version
 from app.accounts.overseas.services.labs import ACCOUNT_KEY
+
+
+def _merge_adjustments(db: Session, target: CostEntry, rows: list[CostEntry]) -> None:
+    """합쳐 없어지는 행의 조정값(cost_adjustments)을 대상 행으로 옮겨 더한다 — 원본 금액과 같이 움직여야
+    최종(원본 + 조정)이 합친 뒤에도 같다. 같은 버전(scenario_code) · 같은 달끼리 더한다."""
+    key = lambda e: (CostAdjustment.account_key == e.account_key, CostAdjustment.scope_code == e.scope_code,  # noqa: E731
+                     CostAdjustment.category_code == e.category_code, CostAdjustment.yyyymm == e.yyyymm,
+                     CostAdjustment.version == e.version, CostAdjustment.scenario_code == e.scenario_code)
+    moved: dict[tuple[int, int], float] = {}
+    for e in rows:
+        for a in db.scalars(select(CostAdjustment).where(*key(e))):
+            moved[(a.year, a.month)] = moved.get((a.year, a.month), 0.0) + float(a.amount)
+        db.execute(delete(CostAdjustment).where(*key(e)))
+    if not moved:
+        return
+    have = {(a.year, a.month): a for a in db.scalars(select(CostAdjustment).where(*key(target)))}
+    for (y, m), v in moved.items():
+        if (y, m) in have:
+            have[(y, m)].amount = float(have[(y, m)].amount) + v
+        else:
+            db.add(CostAdjustment(
+                account_key=target.account_key, scope_code=target.scope_code, category_code=target.category_code,
+                yyyymm=target.yyyymm, version=target.version, scenario_code=target.scenario_code,
+                year=y, month=m, amount=v,
+            ))
 
 
 def merge_target(db: Session, body: RowMergeIn) -> tuple[str, str, str]:
@@ -84,20 +109,19 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
     target_key, target_label, target_label_en = merge_target(db, body)
     if target_key in norms:
         raise HTTPException(400, "합칠 행과 합쳐 넣을 행이 같습니다.")
-    if body.lab_pk:
-        check_lab_pk(db, body.lab_pk)
+    # 합치기는 **모든 연구소**에 적용한다 — 추가 행은 연구소를 가로질러 같은 줄로 서므로(공통 행), 한 연구소만
+    # 합치면 그 줄이 다른 연구소 표에는 남아 표 모양이 연구소마다 달라진다. 연구소끼리 금액을 섞지는 않는다
+    # (연구소마다 자기 행을 자기 대상 행으로 합친다).
 
     # source는 "연구소가 추가한 원시 행"만이다. label IS NOT NULL이 그 조건이고(고정 계정은 NULL),
     # 파생 행은 월값을 저장하지 않아서 옮길 금액이 없다.
     stmt = select(CostEntry).where(
-        CostEntry.account_code == ACCOUNT_KEY,
+        CostEntry.account_key == ACCOUNT_KEY,
         CostEntry.version == version,
         CostEntry.yyyymm == body.yyyymm,
         CostEntry.label.is_not(None),
         CostEntry.is_derived.is_(False),
     )
-    if body.lab_pk:
-        stmt = stmt.where(CostEntry.scope_code == body.lab_pk)
     sources = [
         e
         for e in db.scalars(stmt)
@@ -126,7 +150,7 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
     for scope, rows in by_scope.items():
         target_id = get_or_create_entry(db, scope, version, target_key, body.yyyymm)
         target = db.get(CostEntry, target_id)
-        months = entry_months_bulk(db, [target] + rows)
+        months = entry_months_bulk(db, [target] + rows, "orig")
         before = months.get(target_id) or []
         width = max([len(before)] + [len(months.get(e.id) or []) for e in rows] + [12])
 
@@ -160,6 +184,7 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
             if target.anchor_key is None:
                 target.anchor_key = next((e.anchor_key for e in rows if e.anchor_key), None)
         upsert_entry_months(db, target_id, base_year, merged)
+        _merge_adjustments(db, target, rows)
         db.execute(delete(CostEntry).where(CostEntry.id.in_([e.id for e in rows])))
         removed += len(rows)
 
@@ -174,7 +199,7 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
         )
         return result
 
-    # 분기·연간은 다시 계산하지 않는다 (2026-11-24) — 저장은 연구소가 적어 보낸 칸만 담고, 보는
+    # 분기·연간은 다시 계산하지 않는다 — 저장은 연구소가 적어 보낸 칸만 담고, 보는
     # 쪽이 월에서 계산한다(services/entries.bulk_upsert_cost_entries 주석). 합친 뒤 저장된 분기 칸이
     # 월 합과 안 맞으면 업로드 미리보기가 색으로 알린다(anomaly: period_mismatch).
     # 값이 바뀌었으니 확정은 거짓이 된다 — 화면의 ovUnconfirm과 같은 처리를 서버도 한다.

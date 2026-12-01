@@ -16,9 +16,12 @@ from app.db.session import Base
 
 
 class Account(Base):
-    """19개 비용계정 레지스트리. 실제 업무 로직이 있는 계정(해외연구소 등)은
-    data_type에 맞는 전용 테이블(overseas_* 등)을 따로 갖고, 아직 전용 화면이
-    없는 계정은 이 테이블의 메타정보(상태·메모)만으로 "준비 중" 스텁을 보여준다."""
+    """19개 비용계정 레지스트리 — "우리가 편성·결산하는 단위"의 주인이다.
+
+    ERP 비용계정 마스터(mst_cost_elements)와 테이블을 가른 이유: 입자가 다르다. 감가상각비 1계정에
+    ERP 코드가 9개 붙고(같은 코드가 두 줄 있기도 하다), 그쪽은 연 단위로 통째로 교체되는데 이쪽의
+    status·owner·편성단계는 연도와 무관하게 이어져야 한다. 둘을 잇는 건 mst_cost_elements.account_key
+    한 컬럼이고, 이 테이블의 key는 FK 10여 곳의 앵커라 연도가 키에 들어오면 안 된다."""
 
     __tablename__ = "accounts"
     __table_args__ = {
@@ -34,10 +37,15 @@ class Account(Base):
         String(32), unique=True, comment="계정 코드 (overseas, dep, outsource 등). 프론트 라우팅에 쓰임"
     )
     name: Mapped[str] = mapped_column(String(100), comment="계정명 (한글)")
-    data_type: Mapped[str] = mapped_column(
-        String(20), comment="데이터 형태: matrix(해외연구소) | line_items | monthly_total"
+    close_scope_kind: Mapped[str] = mapped_column(
+        String(10), default="",
+        comment="실적결산 2단계 매핑 단위: ctr(계약·과제별) | dept(부서별) | lab(연구소별). "
+        "빈 문자열이면 전표매핑을 하지 않는 계정",
     )
-    color: Mapped[str | None] = mapped_column(String(16), comment="대시보드 카드 색상 (hex)")
+    close_mapping_form: Mapped[str] = mapped_column(
+        String(60), default="",
+        comment='매핑 양식 표시 이름("연구소별 (과제코드 → 연구소)"). 1단계 계정별 요약 표의 한 열',
+    )
     status: Mapped[str] = mapped_column(
         String(20),
         default="drafting",
@@ -59,7 +67,7 @@ class Account(Base):
 
 class AccountStep(Base):
     """계정별 편성 프로세스 단계 정의. 계정마다 단계 수·이름이 전부 다르고
-    (해외연구소 3단계, 감가상각비 5단계, 위탁용역비·생소비 6단계 등) 앞으로도
+    (해외연구소 2단계, 감가상각비 5단계, 위탁용역비·생소비 6단계 등) 앞으로도
     늘어날 수 있어서, 고정 개수 컬럼이 아니라 행으로 둔다 — 단계가 늘어도
     이 테이블에 행만 추가하면 되고 스키마는 안 바뀐다."""
 

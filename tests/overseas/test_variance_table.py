@@ -1,23 +1,15 @@
 """증감분석 표(compute_variance_table) — 행 구성 · 환차 분해 · 인건비 분해.
 
-**2026-11-17: 프런트 대조(core.js ovAnalysis)를 걷어내고 백엔드 단독 검사로 바꿨다.**
-증감분석 계정별 상세의 브라우저 계산(ovAnalysisLocal)을 지워서 이제 계산하는 쪽이 백엔드
-하나뿐이다 — 대조할 상대가 없어졌다. 지운 테스트는 git 이력에 있다
-(test_variance_table_crosscheck.py: test_amounts_match_front,
-test_backend_table_matches_front_on_real_data, test_local_currency_lab_splits_fx_into_two_steps,
-test_usd_only_has_no_local_fx_step, test_headcount_is_averaged_not_summed).
+계산하는 쪽이 백엔드 하나뿐이라 프런트와 대조하지 않고 백엔드 단독으로 검사한다. 보는 것은
+**출력의 내부 정합성**이다(증감 = 당월 − 기준, 환차 계 = 두 단계 합, 증감 = 환차 + 환차外,
+인력은 평균).
 
-대조가 잡아 주던 건 대부분 **출력의 내부 정합성**이었다(증감 = 당월 − 기준, 환차 계 = 두 단계 합,
-증감 = 환차 + 환차外, 인력은 평균). 그 성질은 계산자가 하나가 돼도 그대로 성립해야 하므로
-백엔드 출력에 대고 그대로 검사한다 — 오히려 "실제로 계산하는 쪽"을 보게 됐다.
+이 파일은 node · frontend-html 유무와 무관하다 — 프런트 소스가 없을 때(백엔드만 clone한 CI)
+파일 전체가 조용히 스킵되면 보호가 꺼진 걸 아무도 모르고 테스트는 녹색으로 남는다.
 
-부수 효과로 이 파일은 node · frontend-html 유무와 무관해졌다. 전에는 프런트 소스가 없으면
-(예: 백엔드만 clone한 CI) 이 파일 전체가 조용히 스킵돼서, 보호가 꺼진 걸 아무도 모르고
-테스트는 녹색으로 남았다 — 같은 사고가 예전에 한 번 있었다(test_formula_crosscheck.py 주석).
-
-대조가 과거에 잡은 것(기록): 백엔드 (%) 행의 분모가 개발비(A)였고 화면은 개발비(매출)(tot)이었다.
-MARK UP이 0인 개발 데이터에서는 두 값이 같아서 드러나지 않았다 — 그래서 아래 pct 테스트는
-MARK UP을 0이 아니게 두고, 두 분모가 실제로 다른 값을 내는지까지 같이 못 박는다.
+(%) 행의 분모는 개발비(매출)(tot)이다. MARK UP이 0이면 개발비(A)와 값이 같아 틀려도 드러나지
+않으므로, 아래 pct 테스트는 MARK UP을 0이 아니게 두고 두 분모가 실제로 다른 값을 내는지까지
+같이 못 박는다.
 """
 
 import pytest
@@ -73,8 +65,8 @@ def test_pct_row_uses_sales_as_denominator():
     """(%) 행의 분모는 개발비(매출)(tot)이다 — 개발비(A)가 아니다.
 
     근거는 화면이 사용자에게 적어 주는 문장이다("합계 화면은 MARK UP ÷ 개발비(매출) 계산값").
-    집계표(aggregate.pl_rows)도 tot을 쓴다. 2026-11-16까지 증감분석만 A를 써서, MARK UP이 0이
-    아닌 데이터에서 챗봇이 화면과 다른 %를 말하게 되어 있었다(18.75% vs 23.08%).
+    집계표(aggregate.pl_rows)도 tot을 쓴다. 증감분석만 A를 쓰면 MARK UP이 0이 아닌
+    데이터에서 챗봇이 화면과 다른 %를 말한다(18.75% vs 23.08%).
     """
     cells = _empty_cells()
     cells["A"].update(cur=13.0, base=10.0)

@@ -50,7 +50,7 @@ def _out_rows(db: Session, entries: list[CostEntry]) -> list[CostEntryOut]:
     details = db.scalars(select(CostEntryDetail).where(CostEntryDetail.cost_entry_id.in_(by_id.keys())))
     out = {
         e.id: CostEntryOut(
-            account_code=e.account_code,
+            account_key=e.account_key,
             scope_code=e.scope_code,
             category_code=e.category_code,
             yyyymm=e.yyyymm,
@@ -76,14 +76,14 @@ def _out_rows(db: Session, entries: list[CostEntry]) -> list[CostEntryOut]:
 
 @router.get("/cost-entries", response_model=list[CostEntryOut])
 def list_cost_entries(
-    account_code: str,
+    account_key: str,
     scope_code: str | None = None,
     category_code: str | None = None,
     version: str | None = None,
     yyyymm: int | None = None,
     db: Session = Depends(get_db),
 ) -> list[CostEntryOut]:
-    stmt = select(CostEntry).where(CostEntry.account_code == account_code)
+    stmt = select(CostEntry).where(CostEntry.account_key == account_key)
     if scope_code is not None:
         stmt = stmt.where(CostEntry.scope_code == scope_code)
     if category_code is not None:
@@ -117,7 +117,7 @@ def _upsert_value(db: Session, body: CostEntryValueIn) -> tuple[int, int | None]
         raise HTTPException(status_code=400, detail="month는 1~12여야 합니다.")
 
     header_stmt = pg_insert(CostEntry).values(
-        account_code=body.account_code,
+        account_key=body.account_key,
         scope_code=body.scope_code,
         category_code=body.category_code,
         yyyymm=body.yyyymm,
@@ -127,7 +127,7 @@ def _upsert_value(db: Session, body: CostEntryValueIn) -> tuple[int, int | None]
         anchor_key=body.anchor_key,
     )
     header_stmt = header_stmt.on_conflict_do_update(
-        index_elements=["account_code", "scope_code", "category_code", "yyyymm", "version"],
+        index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code"],
         set_={
             "label": header_stmt.excluded.label,
             "label_en": header_stmt.excluded.label_en,
@@ -191,12 +191,12 @@ def upsert_cost_entries_batch(body: list[CostEntryValueIn], db: Session = Depend
 
 @router.delete("/cost-entries")
 def delete_cost_entry(
-    account_code: str, scope_code: str, category_code: str, yyyymm: int, version: str, db: Session = Depends(get_db)
+    account_key: str, scope_code: str, category_code: str, yyyymm: int, version: str, db: Session = Depends(get_db)
 ) -> dict[str, str]:
     """헤더(cost_entries)를 지운다 — 디테일(cost_entry_details)은 FK CASCADE로 같이 지워진다."""
     entry = db.scalar(
         select(CostEntry).where(
-            CostEntry.account_code == account_code,
+            CostEntry.account_key == account_key,
             CostEntry.scope_code == scope_code,
             CostEntry.category_code == category_code,
             CostEntry.yyyymm == yyyymm,

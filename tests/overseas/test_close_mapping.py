@@ -13,7 +13,19 @@ from sqlalchemy import select
 from app.accounts.overseas.endpoints import close as cl
 from app.shared.core.voucher_match import RULE_MIN_HITS
 from app.shared.models.close import CloseAccountStage, CloseMatchRule, CloseVoucher, CloseVoucherMap
-from app.shared.schemas.close import DeptRule, MapEdit, MapEditIn, MatchRuleIn, StageIn, VoucherIngestIn, VoucherLine
+from app.accounts.overseas.services.close_mapping import criteria_rows
+from app.shared.models.reference import RefDeptCode
+from app.shared.schemas.close import (
+    AccountCriteriaIn,
+    CriteriaGroup,
+    CriterionRule,
+    MapEdit,
+    MapEditIn,
+    MatchRuleIn,
+    StageIn,
+    VoucherIngestIn,
+    VoucherLine,
+)
 
 YEAR, MONTH = 2026, 9
 OV_CODE = "53840100"  # 해외연구소 비용계정 (테스트 안에서만 쓰는 기준정보)
@@ -23,21 +35,40 @@ LAB_CENTER = "C10I3000"  # 연구소 전용으로 쓰는 코스트센터
 
 @pytest.fixture
 def seeded(db):
-    """분류 기준정보 2줄만 깔고 시작한다 — 전표는 테스트마다 다르게 넣는다."""
-    cl.put_dept_rule(
-        DeptRule(cost_center="", account_code=OV_CODE, account_key="overseas", note="해외연구소 비용계정"),
-        db=db,
-    )
-    cl.put_dept_rule(
-        DeptRule(
-            cost_center=NRE_CENTER,
-            account_code=OV_CODE,
+    """분류 조건 한 줄만 깔고 시작한다 — 전표는 테스트마다 다르게 넣는다.
+
+    분류는 close_account_criteria가 들고, 공용 부서코드(is_shared)는 분류가 아니라 2단계 AI가
+    쓰는 다른 사실이라 부서코드 기준정보에 있다 — 그래서 여기서도 둘을 따로 심는다."""
+    for row in criteria_rows(db, "overseas"):
+        db.delete(row)
+    db.flush()
+    cl.put_criteria(
+        AccountCriteriaIn(
             account_key="overseas",
-            is_shared=True,
-            note="NRE 공용 — 적요 CP로 가린다",
+            groups=[
+                CriteriaGroup(
+                    rules=[
+                        CriterionRule(
+                            voucher_field="account_code",
+                            match_op="equals",
+                            match_values=[OV_CODE],
+                            ref_table="acct",
+                            note="해외연구소 비용계정",
+                        )
+                    ]
+                )
+            ],
         ),
         db=db,
     )
+    # NRE 공용 부서코드는 2단계 AI 매칭이 부서코드 기준정보에서 shared_centers로 읽는다(분류와 무관).
+    db.add(
+        RefDeptCode(
+            basis_year=YEAR, version_kind="forecast", version_seq=MONTH,
+            code=NRE_CENTER, name="NRE 공용", is_shared=True,
+        )
+    )
+    db.flush()
     return db
 
 
@@ -95,9 +126,23 @@ def test_reclassify_after_fixing_master_data(seeded):
     """기준정보를 고치고 재분류하면 미분류였던 전표가 계정에 붙고, 그때 비로소 AI 매칭이 생긴다 —
     분류만 되고 매칭이 없으면 2단계 표에 안 보인다."""
     _ingest(seeded, [_line("9000003", account_code="99999999")])
-    cl.put_dept_rule(
-        DeptRule(cost_center="", account_code="99999999", account_key="overseas", note="추가된 기준"), db=seeded
+    # 기준정보 고치기 = 조건을 하나 더하는 것. put_criteria는 계정 조건을 통째로 교체하므로
+    # 지금 조건을 받아서 뒤에 붙인다(화면 [+ 조건 추가]와 같은 흐름).
+    now = cl.get_criteria("overseas", db=seeded)
+    now.groups.append(
+        CriteriaGroup(
+            rules=[
+                CriterionRule(
+                    voucher_field="account_code",
+                    match_op="equals",
+                    match_values=["99999999"],
+                    ref_table="acct",
+                    note="추가된 기준",
+                )
+            ]
+        )
     )
+    cl.put_criteria(AccountCriteriaIn(account_key="overseas", groups=now.groups), db=seeded)
 
     got = cl.reclassify(basis_year=YEAR, basis_month=MONTH, db=seeded)
 
@@ -369,7 +414,7 @@ def test_amounts_are_never_changed_by_mapping(seeded):
 # 연구소나 CP 구분을 ERP "지정(Assignment)" 칸에만 적어 보내는 전표가 있어서, 그 칸도 단서로 쓴다.
 #
 # 여기서 고정하는 건 둘이다: ① 적재한 지정 값이 조회에도 그대로 내려오는가(응답에서 빠뜨리면 화면은
-# 늘 빈 칸을 본다 — 실제로 그 버그가 있었다) ② 'CP-'로 시작하는 것만 걸리는가(equals면 다음
+# 늘 빈 칸을 본다) ② 'CP-'로 시작하는 것만 걸리는가(equals면 다음
 # 과제번호에 안 걸리고, contains면 'NON-CP-'까지 걸린다).
 
 
@@ -408,7 +453,7 @@ def test_assignment_rule_matches_by_prefix(seeded):
 
 def test_match_rule_response_carries_op_and_rejected(seeded):
     """등록 응답에 match_op·rejected가 실려야 한다 — 빠뜨리면 저장은 되는데 화면에는 늘 빈 값으로
-    보여서 '설정이 안 먹는다'로 읽힌다(실제로 그 버그가 있었다)."""
+    보여서 '설정이 안 먹는다'로 읽힌다."""
     db = seeded
     out = cl.create_match_rule(
         MatchRuleIn(account_key="overseas", match_field="assignment", match_value="CP-",
@@ -480,3 +525,19 @@ def test_suggestion_counts_everyone(seeded):
     sg = next(s for s in _mapping(db).suggestions if s.match_value == "합산테스트상사")
     assert sg.hit_count == RULE_MIN_HITS
     assert sg.scope_key == pk
+
+
+def test_server_converts_blank_krw_with_fx_table(seeded):
+    """원화 금액이 비어 온 외화 전표는 서버가 전기월 실적 평균 환율로 환산한다. 그 달 환율이 없으면 0으로 두고 알린다."""
+    from app.shared.models.fx import FxRate
+
+    seeded.add(FxRate(year_month="2099-03", currency_code="USD", kind="actual_avg", rate=1300.0))
+    seeded.flush()
+    res = _ingest(seeded, [
+        _line("9000901", currency="USD", fc_amount=10, krw_amount=0, posted_on="2099-03-15"),
+        _line("9000902", currency="USD", fc_amount=10, krw_amount=0, posted_on="2098-01-15"),
+        _line("9000903", currency="USD", fc_amount=10, krw_amount=12_000, posted_on="2099-03-15"),
+    ])
+    got = {v.voucher_no: float(v.krw_amount) for v in seeded.scalars(select(CloseVoucher).where(CloseVoucher.voucher_no.like("900090%")))}
+    assert got == {"9000901": 13_000.0, "9000902": 0.0, "9000903": 12_000.0}  # 받은 원화 금액은 그대로
+    assert res.krw_converted == 1 and len(res.krw_no_rate) == 1 and "9000902" in res.krw_no_rate[0]

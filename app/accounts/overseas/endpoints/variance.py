@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.accounts.overseas.endpoints.scenario_pick import prev_scenario_pick
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS, CATEGORY_LABELS_EN, VARIANCE_ROWS, resolve_leaves
 from app.shared.core.guidelines import guide_fingerprint, guidelines_text
 from app.shared.core.periods import PERIOD_IX, month_value, yyyymm
@@ -33,7 +34,9 @@ from app.shared.models.common import CostEntry
 from app.shared.models.generic import TextTranslation, VarianceDriver, VarianceReason
 from app.shared.models.plan import ManagementPlanEntry, ManagementPlanVersion
 from app.shared.models.version import Version
+from app.accounts.overseas.services.variance_sim import compute_variance_sim
 from app.accounts.overseas.schemas import (
+    VarianceSimResult,
     ActualFirstIn,
     ActualFirstResult,
     ActualFirstRow,
@@ -159,7 +162,7 @@ def get_variance(
     )
 
 
-@router.get("/overseas/variance-table", response_model=VarianceTable)
+@router.get("/overseas/variance-table", response_model=VarianceTable, dependencies=[Depends(prev_scenario_pick)])
 def get_variance_table(
     basis_year: int,
     base_version: str = "prev",
@@ -186,7 +189,7 @@ def get_variance_table(
     )
 
 
-@router.get("/overseas/variance-labs", response_model=VarianceLabsResult)
+@router.get("/overseas/variance-labs", response_model=VarianceLabsResult, dependencies=[Depends(prev_scenario_pick)])
 def get_variance_labs(
     basis_year: int,
     base_version: str = "prev",
@@ -199,8 +202,7 @@ def get_variance_labs(
     """증감분석 **연구소별 요약** 표 — 17기간 × 연구소를 한 번에.
 
     계정별 표(`/overseas/variance-table`)와 축이 반대인 짝이다. 두 표가 같은 화면에 같이 떠 있어서,
-    한쪽만 서버가 계산하면 같은 자리에서 다른 숫자가 나온다 — 이 표가 브라우저 계산으로 남아 있던
-    동안 실제로 연간 개발비가 25억 벌어져 있었다.
+    한쪽만 서버가 계산하면 같은 자리에서 다른 숫자가 나온다.
 
     lab_scope를 받지 않는다: 이 표는 **연구소가 행**이라 전부 필요하다(한 곳만 보려면 그 줄을
         고르면 된다). 전체 합계는 맨 윗줄(is_total)로 같이 내려간다."""
@@ -208,6 +210,30 @@ def get_variance_labs(
     month = basis_month or current_basis_month(db) or 1
     check_stage(stage, kind)
     return compute_variance_labs(db, basis_year, month, kind, base_version, plan_no, stage)
+
+
+@router.get("/overseas/variance-sim", response_model=VarianceSimResult)
+def get_variance_sim(
+    a_year: int,
+    a_kind: str,
+    b_year: int,
+    b_kind: str,
+    a_month: int | None = None,
+    a_plan_no: str | None = None,
+    b_month: int | None = None,
+    b_plan_no: str | None = None,
+    lab_scope: str = "ALL",
+    db: Session = Depends(get_db),
+) -> VarianceSimResult:
+    """분석 › 증감분석 › **시뮬레이션** — 버전 두 개(A · B)를 직접 골라 A − B를 본다.
+
+    증감분석과 달리 비교 기준(전실행 · 전년 · 경영계획)을 풀지 않는다. 결산 작업용 버전 선택과
+    무관한 자유 비교라서다. 계산은 증감분석과 같은 함수다(services/variance_sim.py).
+    kind: forecast | actual | plan. 속보 · 실적은 month, 경영계획은 plan_no가 필요하다.
+    labs = 연구소별 요약(전체 + 연구소), periods · extras = lab_scope의 계정별 상세."""
+    return compute_variance_sim(
+        db, a_year, a_month, a_kind, a_plan_no, b_year, b_month, b_kind, b_plan_no, lab_scope
+    )
 
 
 @router.get("/overseas/variance-reasons", response_model=list[VarianceReasonOut])
@@ -364,12 +390,16 @@ async def make_variance_reason_draft(
             if source_ko and not fresh_enough:
                 cache_translation(db, source, source_ko, engine, gh)
 
+    # 초안에 붙일 증감액·증감률은 서버가 그 칸(기준 · 비교 기준 · 기간 · 연구소 · 계정)으로 계산한다 —
+    # 증감분석 표 · 사유 재확인 판정과 같은 함수(diff_by_category)라 셋이 어긋나지 않는다. 증감을 낼 수 없는 조합(비교 기준 미존재)이면 숫자 없이 쓴다.
+    diff, diff_pct = diff_by_category(db, body, None).get(body.category_key, (None, None))
+
     ai_draft = ""
     if not error:
         try:
             ai_draft = (
                 await draft_reason(
-                source_ko, source, body.diff, body.diff_pct, provider,
+                source_ko, source, diff, diff_pct, provider,
                 guidelines=guidelines_text(db, ACCOUNT_KEY, "variance_reason"),
                 examples=past_draft_edits(db, ACCOUNT_KEY),
                 )
@@ -384,7 +414,7 @@ async def make_variance_reason_draft(
                 basis_year=body.basis_year, basis_month=body.basis_month, kind=body.kind, stage=body.stage,
                 base_version=body.base_version, period=body.period, lab_scope=body.lab_scope,
                 category_key=body.category_key, source_text=source, source_ko=source_ko, ai_draft=ai_draft,
-                current_diff=body.diff, commit=False,
+                current_diff=diff, commit=False,
             ),
             db,
         )
@@ -625,11 +655,13 @@ def get_actual_first(
         base_krw = base_k * rb
 
         # 세 칸의 합이 반드시 증감(krw - base_krw)과 같아야 한다 — 환차를 가른 뒤 남는 몫이 환차外다.
-        #   현지→$ = (당월 현지환율로 본 $ − 비교 현지환율로 본 $) × 당월 원/$
-        #   $→원   = 비교 현지환율로 본 $ × (당월 원/$ − 비교 원/$)
+        # $→원을 먼저 뗀다(2차 분석 fx_amounts · v3 목업과 같은 순서):
+        #   $→원   = 당월 현지환율로 본 $ × (당월 원/$ − 비교 원/$)
+        #   현지→$ = (당월 현지환율로 본 $ − 비교 현지환율로 본 $) × 비교 원/$
         #   환차外  = 비교 환율로 환산한 금액 − 비교 기준 금액
-        fx_local = (k_cur - k_base) * rc
-        fx_usd = k_base * (rc - rb)
+        # 환차外($→원화 기준) = 증감 − $→원 = 현지→$ + 환차外
+        fx_usd = k_cur * (rc - rb)
+        fx_local = (k_cur - k_base) * rb
         fx_outside = k_base * rb - base_krw
 
         rows.append(
@@ -637,6 +669,7 @@ def get_actual_first(
                 lab_code=code, lab_name=lab.name, currency=currency, local_amount=local, usd_amount=k_cur,
                 krw_amount=krw, base_krw=base_krw, diff=krw - base_krw, diff_pct=pct_of(krw, base_krw),
                 fx=fx_local + fx_usd, fx_local=fx_local, fx_usd=fx_usd, fx_outside=fx_outside,
+                fx_outside_usd_basis=fx_outside + fx_local,
                 reason_text=row.reason_text if row else "", usd_from_source=usd_from_source,
             )
         )
@@ -653,6 +686,7 @@ def get_actual_first(
         krw_amount=agg["krw"], base_krw=agg["base"], diff=agg["krw"] - agg["base"],
         diff_pct=pct_of(agg["krw"], agg["base"]), fx=agg["fx_local"] + agg["fx_usd"],
         fx_local=agg["fx_local"], fx_usd=agg["fx_usd"], fx_outside=agg["fx_outside"],
+        fx_outside_usd_basis=agg["fx_outside"] + agg["fx_local"],
     )
     return ActualFirstResult(
         basis_year=basis_year,

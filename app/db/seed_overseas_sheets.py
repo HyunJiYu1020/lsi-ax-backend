@@ -1,7 +1,7 @@
 """해외연구소 편성 "증감사유 · 외주용역" 시트의 예시(더미) 데이터를 DB에 채운다.
 
-프로토타입 화면(frontend-html/shared/core.js의 ovSeedX)이 브라우저 메모리에만 만들던 예시를,
-같은 규칙·같은 문장 템플릿으로 서버에서 만들어 적재한다 — 브라우저 저장소를 비우거나 다른 PC에서
+예시는 화면(frontend-html/shared/core.js의 ovSeedX)과 같은 규칙·같은 문장 템플릿으로
+서버에서 만들어 적재한다 — 브라우저 저장소를 비우거나 다른 PC에서
 열어도 같은 화면이 나오게 하려는 것.
 
 금액은 비용 시트(cost_entries)에서 그대로 읽어 쓴다:
@@ -163,7 +163,7 @@ def _basis(db: Session) -> tuple[int, int]:
     forecast_yms = sorted(
         db.scalars(
             select(CostEntry.yyyymm)
-            .where(CostEntry.account_code == ACCOUNT_KEY, CostEntry.version == "forecast")
+            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == "forecast")
             .distinct()
         )
     )
@@ -174,7 +174,7 @@ def _basis(db: Session) -> tuple[int, int]:
         ym
         for ym in db.scalars(
             select(CostEntry.yyyymm)
-            .where(CostEntry.account_code == ACCOUNT_KEY, CostEntry.version == "actual")
+            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == "actual")
             .distinct()
         )
         if ym < cur_ym
@@ -208,7 +208,7 @@ def _lab_months(db: Session, yyyymm: int, version: str, lab_parts: dict[str, lis
         e
         for e in db.scalars(
             select(CostEntry).where(
-                CostEntry.account_code == ACCOUNT_KEY, CostEntry.version == version, CostEntry.yyyymm == yyyymm
+                CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == version, CostEntry.yyyymm == yyyymm
             )
         )
         if e.scope_code in pk_to_lab

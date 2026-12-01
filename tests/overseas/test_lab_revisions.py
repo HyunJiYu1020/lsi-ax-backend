@@ -11,6 +11,9 @@ from app.accounts.overseas.services.labs import lab_views
 from app.accounts.overseas.endpoints.collect import upsert_lab
 from app.accounts.overseas.schemas import LabIn
 
+# 여러 달에 걸쳐 저장하는 테스트 — 그 달이 편성 기준월이었던 것으로 흉내 낸다(tests/conftest.py).
+pytestmark = pytest.mark.usefixtures("saves_at_requested_month")
+
 CODE = "ZZTEST"  # 실제 연구소와 안 겹치는 테스트 전용 코드
 
 
@@ -35,8 +38,8 @@ def test_currency_change_applies_from_that_version_only(db):
 def test_new_lab_does_not_appear_in_past_versions(db):
     upsert_lab(LabIn(lab_code=CODE, name="테스트연구소", currency="USD", effective_from="2026-09"), db=db)
 
-    # 만들기 전 버전에서는 "없던 연구소"라 집계·업로드 진척에서 빠진다
-    assert _view(db, "2026-08").is_active is False
+    # 만들기 전 버전에서는 "없던 연구소"라 목록 · 집계 · 업로드 진척에서 빠진다
+    assert _view(db, "2026-08") is None
     assert _view(db, "2026-09").is_active is True
 
 

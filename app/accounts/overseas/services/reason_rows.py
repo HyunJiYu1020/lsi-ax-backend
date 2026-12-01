@@ -75,13 +75,13 @@ def upsert_reason_rows(
     )
     db.execute(
         stmt.on_conflict_do_update(
-            index_elements=["lab_code", "yyyymm", "category_key", "block"],
+            index_elements=["lab_code", "yyyymm", "category_key", "block", "scenario_code"],
             # uploaded_at도 같이 갱신한다. 두 가지 이유로 그게 맞다:
             # ① 의미 — 새 파일이 이 행의 내용을 덮어썼으면 "올라온 시각"은 그 새 업로드 시각이다.
             #    안 바꾸면 내용은 이번 달 것인데 시각만 처음 업로드 때로 남는다.
             # ② 동시 편집 보호 — state_token이 이 테이블의 max(uploaded_at)과 count(*)를 본다.
             #    내용만 바뀌고 둘 다 그대로면 토큰이 변화를 놓쳐서, 두 사람이 같은 사유를 고쳤을 때
-            #    나중 저장이 조용히 덮어쓴다(테스트가 실제로 그 구멍을 잡았다).
+            #    나중 저장이 조용히 덮어쓴다.
             set_={**{k: getattr(stmt.excluded, k) for k in _SET_COLS}, "uploaded_at": func.now()},
         )
     )
@@ -89,7 +89,7 @@ def upsert_reason_rows(
 
 # ---------- 업로드 시점 번역 ----------
 # 왜 조회할 때가 아니라 업로드할 때 번역하나: 조회 때 번역하면 첫 번째로 화면을 연 사람은 LLM을
-# 기다리는 동안 폴백 번역(core.js ovTrRule — 목업 시절 사전·정규식)을 보고, 번역이 도착하면 눈앞에서
+# 기다리는 동안 폴백 번역(core.js ovTrRule — 사전·정규식)을 보고, 번역이 도착하면 눈앞에서
 # 값이 바뀐다. LLM이 실패하면 그 폴백이 그대로 남아서 사람마다·시점마다 다른 문장이 보인다.
 # 업로드할 때 한 번 번역해 DB에 넣어 두면 조회는 항상 같은 값을 읽는다.
 #

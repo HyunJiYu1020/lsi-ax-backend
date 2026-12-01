@@ -500,7 +500,7 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
         return f"업무 지침 [{g('topic')}]을 삭제합니다 — {where} · {scope}. 다음 요청부터 적용되지 않습니다."
     if name == "merge_rows":
         # 되돌릴 수 없는 작업이라 승인 카드에 "무엇이 사라지는지"가 반드시 보여야 한다.
-        where = g("lab_pk") or "전체 연구소"
+        where = "모든 연구소"
         target = (
             CATEGORY_LABELS.get(g("target_key"), g("target_key"))
             if g("target_kind") == "category"
@@ -510,8 +510,8 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
         if g("dry_run"):
             return f"{where}의 {v} 기준({g('yyyymm')}) {names} 행이 '{target}'에 합쳐지면 어떻게 되는지 미리 봅니다(저장하지 않습니다)."
         return (
-            f"{where}의 {v} 기준({g('yyyymm')}) {names} 행을 '{target}'에 합쳐 넣고 원본 행을 "
-            "삭제합니다 — 되돌릴 수 없습니다. 확정 상태면 작성 중으로 되돌립니다."
+            f"⚠ 연구소 전체에 적용됩니다. {where}의 {v} 기준({g('yyyymm')}) {names} 행을 '{target}'에 합쳐 넣고 "
+            "원본 행을 삭제합니다 — 되돌릴 수 없습니다. 확정 상태면 작성 중으로 되돌립니다. 그래도 합칠까요?"
         )
     if name == "upsert_match_rule":
         # 규칙은 다음 달에도 자동 적용되니 "무엇을 어떤 방식으로 보는지"가 승인 전에 보여야 한다 —
@@ -577,8 +577,8 @@ async def _run_turn(
 
 
 # ---------- Anthropic · Ollama주석 처리 ----------
-# 챗봇 공급자를 Gemini 하나로 줄였다. 모델과 왕복하는 턴 루프가 공급자마다
-# 한 벌씩 있어서, 도구를 하나 추가하면 세 곳을 고쳐야 했다 — 그게 이 파일이 길어진 이유다.
+# 챗봇 공급자는 Gemini 하나만 쓴다. 모델과 왕복하는 턴 루프가 공급자마다
+# 한 벌씩 있어서, 공급자를 여럿 두면 도구를 하나 추가할 때마다 여러 곳을 고쳐야 한다.
 #
 # 지우지 않고 남겨 두는 이유: Anthropic은 도구 호출이 가장 안정적이고 Ollama는 키 없이 로컬에서
 # 돌 수 있어서, 둘 다 되돌릴 값이 있다. 되살릴 때 같이 풀 곳 — config.py의 anthropic_* · ollama_*,
@@ -858,7 +858,7 @@ async def _run_turn_gemini(
 
 @router.get("/chat/providers", response_model=ProviderInfo)
 async def chat_providers() -> ProviderInfo:
-    # Ollama가 떠 있는지 확인하던 왕복(GET /api/tags)은 걷어냈다 — 쓰지 않는 공급자를 확인하려고
+    # Ollama가 떠 있는지 확인하는 왕복(GET /api/tags)은 하지 않는다 — 쓰지 않는 공급자를 확인하려고
     # 화면을 열 때마다 2초 타임아웃을 걸 이유가 없다. 되살릴 때 주석과 함께 푼다.
     return ProviderInfo(
         default=settings.chat_provider,

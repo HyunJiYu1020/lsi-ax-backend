@@ -14,6 +14,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { Blob } from "node:buffer";
 import { fileURLToPath } from "node:url";
+import { refEpilogue, LABS } from "./ref_inject.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CORE_JS = path.join(path.resolve(HERE, "../../.."), "frontend-html/shared/core.js");
@@ -42,8 +43,11 @@ function browserStub() {
 
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const ctx = vm.createContext(browserStub());
+// 기준정보(연구소 · 비용계정)를 꽂아서 돌린다 — core.js는 둘 다 서버에서 받고 여기엔 fetch가
+// stub이다. 안 꽂으면 올린 행이 전부 "계정 목록에 없는 행"으로 떨어진다(ref_inject.mjs 참고).
 const core = vm.runInContext(
-  fs.readFileSync(CORE_JS, "utf8") + "\n;({S, ovHandleSheets, ovModHtml, ovModOpen, ovPkName, parseCSV, ovTxtSheets, ovTxtSep, ovFormDl});\n",
+  fs.readFileSync(CORE_JS, "utf8") + refEpilogue() +
+    "\n;({S, ovHandleSheets, ovModHtml, ovModOpen, ovPkName, parseCSV, ovTxtSheets, ovTxtSep, ovFormDl, ovLabsFromApi, ovSyncLabs, ovRefApply});\n",
   ctx, { filename: CORE_JS });
 
 const posts = [];
@@ -54,7 +58,11 @@ ctx.fetch = (url, opt) => {
 ctx.render = () => {};
 
 core.S.basis = input.basis || "2026-11";
-core.S.ov = { upVer: "cur", lab: input.lab || "SIRC", part: "", pending: [], V: { cur: { d: {} } }, files: {}, R: {}, U: {} };
+// labs를 빼고 세우면 ovEnsure가 빈 목록으로 되돌려 연구소 탭이 사라진다 — 같이 세운다.
+core.S.ov = { upVer: "cur", lab: input.lab || "SIRC", part: "", pending: [], V: { cur: { d: {} } },
+  files: {}, R: {}, U: {}, labs: core.ovLabsFromApi(LABS) };
+core.ovSyncLabs();
+core.ovRefApply();
 
 // pastes: 시트 내용을 **원문 텍스트**로 준 경우 — core의 parseCSV로 직접 돌린다. 엑셀 클립보드와
 // 탭 구분 .txt는 숫자에 천단위 콤마가 섞여 오므로, 표(aoa)로 미리 만들어 넣으면 바로 그 깨짐을

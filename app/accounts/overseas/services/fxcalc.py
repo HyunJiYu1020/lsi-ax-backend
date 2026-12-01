@@ -71,11 +71,11 @@ def lab_currency_warning(db: Session, currency: str, effective_from: str) -> str
 
     두 경우를 가른다:
     1) 그 해에 그 통화 환율이 아예 없다 → 그 통화 환산 자체가 안 된다.
-    2) 있긴 한데 적용 시점(effective_from) 이하의 속보가 없다 → 적용 시점부터 연말까지가 안 된다.
-       적용 환율은 기준월 이후 달에 "그 달 이하의 가장 최근 속보"를 쓰기 때문이다
-       (services/fx_rates.FxRateCache.forecast_of).
+    2) 있긴 한데 적용 시점(effective_from) 달의 속보가 없다 → 그 달 기준 버전의 그 달~연말이 안
+       된다. 적용 환율은 속보 구간에 기준월 속보만 쓰고, 없으면 이전 속보로 대신 채우지 않고
+       비워 두기 때문이다(services/fx_rates.FxRateCache.forecast_of).
     """
-    # 원화는 환율표에 있을 수 없다 — 원/원은 1이고, fx_rates에 KRW 행을 넣는 건 뜻이 없다.
+    # 원화는 환율표에 있을 수 없다 — 원/원은 1이고, mst_fx_rates에 KRW 행을 넣는 건 뜻이 없다.
     # 빼지 않으면 "KRW 환율을 입력해 주세요(단위 KRW/$)"라는, 따를 수도 없고 따르면 안 되는 안내가
     # 나간다. (원화 연구소를 집계가 어떻게 다뤄야 하는지는 별개 문제다 — 지금은 현지통화 분리
     # 없이 $ 연구소와 같은 계산으로 간다.)
@@ -91,21 +91,20 @@ def lab_currency_warning(db: Session, currency: str, effective_from: str) -> str
             f"{effective_from} 속보 {currency} 환율을 입력해 주세요 — 단위는 {unit}입니다."
         )
 
-    # 속보는 전년도 것도 이어서 쓴다(FxRateCache가 전년도까지 읽는다) — 그래서 같은 해만 보면 안 된다.
-    has_forecast_before = db.scalar(
+    # 속보 구간은 기준월 속보 한 장만 쓴다 — 이전 달 속보로 대신 채우지 않으므로 그 달 것을 본다.
+    has_forecast = db.scalar(
         select(FxRate.id)
         .where(
             FxRate.currency_code == currency,
             FxRate.kind == "forecast",
-            FxRate.year_month >= f"{year - 1}-01",
-            FxRate.year_month <= effective_from,
+            FxRate.year_month == effective_from,
         )
         .limit(1)
     )
-    if has_forecast_before is None:
+    if has_forecast is None:
         return (
-            f"{currency} 환율은 {year}년 환율표에 있지만, {effective_from} 이전의 속보 환율이 "
-            f"없습니다. 적용 환율은 기준월 이후 달에 '그 달 이하의 가장 최근 속보'를 쓰므로 "
+            f"{currency} 환율은 {year}년 환율표에 있지만, {effective_from} 속보 환율이 없습니다. "
+            f"속보 구간은 그 달 속보만 쓰고 이전 달 속보로 대신 채우지 않으므로, {month}월 기준의 "
             f"{month}~12월이 환산되지 않습니다. {effective_from} 속보 {currency} 환율을 입력해 "
             f"주세요 — 단위는 {unit}입니다."
         )

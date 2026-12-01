@@ -19,6 +19,8 @@ class VersionOut(BaseModel):
     kind: str
     status: str
     confirmed_at: date | None = None
+    # 완료됐다가 작성 중으로 돌아간 날. 다음 버전 화면이 "직전 버전 값 변경됨"을 띄우는 근거다.
+    reopened_at: date | None = None
 
 
 class VersionAccountStatusUpdate(BaseModel):
@@ -30,8 +32,17 @@ class VersionAccountStatusUpdate(BaseModel):
 
 
 class VersionAccountStatusOut(BaseModel):
-    account_code: str
+    account_key: str
     status: str
+    # 공통코드(VERSION_ACCOUNT_STATUS)의 name. 화면이 'not_started' 같은 내부 코드를 직접 한글로
+    # 옮기지 않게 서버가 풀어서 내려준다 — 계정 상태(ACCOUNT_STATUS)와 같은 방식이다.
+    # 라벨을 화면에 박아 두면 공통코드 이름을 고쳐도 화면만 옛 글자를 계속 쓴다.
+    status_label: str = ""
     # 완료로 바꾼 시각. 작성중이면 null — 화면은 "완료 · 11.15"처럼 상태 옆에 붙여 쓴다.
     confirmed_at: datetime | None = None
     note: str = ""
+    # 이 변경으로 버전 상태가 어떻게 됐는지(services/version_sync). 버전 완료는 계정 확정에서 따라오므로
+    # 화면이 버전 목록을 다시 받지 않고도 달력 칸을 고칠 수 있게 같이 싣는다. 조회(GET)에는 없다.
+    version_done: bool | None = None
+    version_completed_on: date | None = None
+    version_reopened_on: date | None = None

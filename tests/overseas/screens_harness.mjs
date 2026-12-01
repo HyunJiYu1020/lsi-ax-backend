@@ -51,6 +51,9 @@ const SCREENS = [
   ['해외연구소 2단계 · 집계', '/overseas.html#/', 'S.ov.step=1;render();'],
   ['해외연구소 · 인건비율 팝업', '/overseas.html#/', 'S.ov.step=1;S.ov.lrPop=true;S.ov.lrOpen={};S.ov.lrOpen[OV_ALLPK.join(",")]=1;render();'],
   ['해외연구소 · 기준정보', '/overseas.html#/', 'S.ov.view="ref";render();'],
+  // CP 계약 탭은 차수 목록을 서버에서 받아 select를 그린다 — 기준정보 탭만 열면 연구소 탭이라
+  // 그 코드를 한 번도 지나지 않는다.
+  ['해외연구소 · 기준정보 › CP 계약', '/overseas.html#/', 'S.ov.view="ref";S.ov.refTab="cp";render();'],
 ];
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };

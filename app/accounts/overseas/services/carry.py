@@ -35,7 +35,7 @@ def carry_forward(db: Session, body: CarryForwardIn) -> CarryForwardResult:
     if row_keys:
         src_rows = db.scalars(
             select(CostEntry).where(
-                CostEntry.account_code == ACCOUNT_KEY,
+                CostEntry.account_key == ACCOUNT_KEY,
                 CostEntry.scope_code == ALL_SCOPE,
                 CostEntry.version == body.from_version,
                 CostEntry.yyyymm == body.from_yyyymm,
@@ -46,7 +46,7 @@ def carry_forward(db: Session, body: CarryForwardIn) -> CarryForwardResult:
         for src in src_rows:
             exists = db.scalar(
                 select(CostEntry).where(
-                    CostEntry.account_code == ACCOUNT_KEY, CostEntry.scope_code == ALL_SCOPE,
+                    CostEntry.account_key == ACCOUNT_KEY, CostEntry.scope_code == ALL_SCOPE,
                     CostEntry.version == body.to_version, CostEntry.yyyymm == body.to_yyyymm,
                     CostEntry.category_code == src.category_code,
                 )

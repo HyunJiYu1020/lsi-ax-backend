@@ -26,12 +26,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.accounts.overseas.services.versions import has_cost_data
+from app.shared.core.periods import yyyymm
 from app.accounts.overseas.services.close_mapping import (
     account_done,
     auto_map,
     check_month,
-    classify,
-    dept_rules,
+    classify_by_criteria,
+    criteria_rows,
+    CRITERIA_FIELDS,
     hints as build_hints,
     lab_list,
     map_rows,
@@ -49,12 +52,22 @@ from app.accounts.overseas.services.close_mapping import (
 from app.accounts.overseas.services.labs import ACCOUNT_KEY
 from app.accounts.overseas.services.variance import active_labs
 from app.shared.core.reference import log_change, snapshot
+from app.shared.services.fx_rates import FxRateCache, avg_krw
 from app.db.session import get_db
 from app.shared.models.account import Account
-from app.shared.models.close import CloseAccountStage, CloseDeptRule, CloseMatchRule, CloseVoucher, CloseVoucherMap
+from app.shared.models.close import (
+    CloseAccountCriterion,
+    CloseAccountStage,
+    CloseMatchRule,
+    CloseVoucher,
+    CloseVoucherMap,
+)
 from app.shared.schemas.close import (
+    AccountCriteriaIn,
+    AccountCriteriaOut,
     AccountSummaryRow,
-    DeptRule,
+    CriteriaGroup,
+    CriterionRule,
     LabMappingRow,
     MapEditIn,
     MapEditResult,
@@ -82,10 +95,12 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
     이번에 안 온 전표를 지우지만(전기 취소분) 그 매핑도 남겨 둔다 — 다음 재수신에 같은 전표가
     돌아오면 또 살아난다."""
     check_month(body.basis_month)
-    rules = dept_rules(db)
+    crit = criteria_rows(db)
     existing = {(v.voucher_no, v.line_no): v for v in vouchers(db, body.basis_year, body.basis_month)}
     maps = map_rows(db, body.basis_year, body.basis_month)
     seen: set[tuple[str, int]] = set()
+    fx_caches: dict[int, FxRateCache] = {}
+    krw_converted, krw_no_rate = 0, []
 
     for line in body.rows:
         no = (line.voucher_no or "").strip()
@@ -110,11 +125,32 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
         row.currency = (line.currency or "KRW").upper()
         row.fc_amount = line.fc_amount or 0
         row.krw_amount = line.krw_amount or 0
+        # 원화 금액이 비어 온 외화 전표는 서버가 환산한다 — 전기월(없으면 기준월) 실적 평균 환율(mst_fx_rates).
+        # 그 달 환율이 없으면 0으로 두고 응답에 알린다(추정 환율로 채우지 않는다).
+        if not row.krw_amount and row.fc_amount and row.currency != "KRW":
+            ym = f"{row.posted_on.year:04d}-{row.posted_on.month:02d}" if row.posted_on else f"{body.basis_year:04d}-{body.basis_month:02d}"
+            cache = fx_caches.setdefault(int(ym[:4]), FxRateCache(db, int(ym[:4])))
+            rate = avg_krw(cache, ym, row.currency)
+            if rate:
+                row.krw_amount = round(float(row.fc_amount) * rate)
+                krw_converted += 1
+            else:
+                krw_no_rate.append(f"{no}-{key[1]} ({row.currency} {ym})")
         row.ref_no = line.ref_no or ""
         row.assignment = (line.assignment or "").strip()
+        row.samsung_doc_no = (line.samsung_doc_no or "").strip()
+        row.business = (line.business or "").strip()
+        row.doc_type = (line.doc_type or "").strip()
+        row.job_category = (line.job_category or "").strip()
+        row.local_currency = (line.local_currency or "").strip().upper()
+        row.user_name = (line.user_name or "").strip()
+        row.doc_date = date.fromisoformat(line.doc_date) if line.doc_date else None
+        row.functional_area = (line.functional_area or "").strip()
+        row.customer = (line.customer or "").strip()
+        row.ver = (line.ver or "").strip()
         row.source_file = body.source_file or ""
         row.received_at = datetime.now(timezone.utc)
-        row.account_key, row.classify_by, row.classify_note = classify(row, rules)
+        row.account_key, row.classify_by, row.classify_note = classify_by_criteria(row, crit)
 
     deleted = 0
     if body.replace:
@@ -161,7 +197,11 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
             f"전표 {len(seen)}건 적재 · 기존 매핑 {len(seen) - new_maps}건 유지 · 신규 {new_maps}건 AI 매칭"
             + (f" · 미분류 {unclassified}건(기준정보 확인 필요)" if unclassified else "")
             + (f" · 이번에 안 온 전표 {deleted}건 삭제" if deleted else "")
+            + (f" · 원화 환산 {krw_converted}건" if krw_converted else "")
+            + (f" · 환율이 없어 원화 환산 못 함 {len(krw_no_rate)}건" if krw_no_rate else "")
         ),
+        krw_converted=krw_converted,
+        krw_no_rate=krw_no_rate,
     )
 
 
@@ -193,64 +233,81 @@ def get_close_summary(basis_year: int, basis_month: int, db: Session = Depends(g
     return summary_rows(db, vouchers(db, basis_year, basis_month))
 
 
-# ---------- 분류 기준정보 ----------
-@router.get("/close/dept-rules", response_model=list[DeptRule])
-def list_dept_rules(db: Session = Depends(get_db)) -> list[DeptRule]:
-    return [
-        DeptRule(
-            cost_center=r.cost_center,
-            account_code=r.account_code,
-            account_key=r.account_key,
-            is_shared=r.is_shared,
-            note=r.note,
+# ---------- 1단계 분류 조건 (close_account_criteria) ----------
+@router.get("/close/criteria", response_model=AccountCriteriaOut)
+def get_criteria(account_key: str, db: Session = Depends(get_db)) -> AccountCriteriaOut:
+    """계정 하나의 분류 조건 전체. 조건(group) 안의 줄은 AND, 조건끼리는 OR이다."""
+    rows = criteria_rows(db, account_key)
+    groups: dict[int, list[CriterionRule]] = {}
+    for r in rows:
+        groups.setdefault(r.group_no, []).append(
+            CriterionRule(
+                voucher_field=r.voucher_field,
+                match_op=r.match_op,
+                negate=r.negate,
+                match_values=list(r.match_values or []),
+                ref_table=r.ref_table,
+                ref_filter_col=r.ref_filter_col,
+                ref_filter_text=r.ref_filter_text,
+                ref_filter_op=r.ref_filter_op,
+                ref_filter_negate=r.ref_filter_negate,
+                note=r.note,
+            )
         )
-        for r in dept_rules(db)
-    ]
+    return AccountCriteriaOut(
+        account_key=account_key,
+        groups=[CriteriaGroup(rules=groups[g]) for g in sorted(groups)],
+    )
 
 
-@router.put("/close/dept-rules", response_model=DeptRule)
-def put_dept_rule(body: DeptRule, db: Session = Depends(get_db)) -> DeptRule:
-    """분류 기준 한 줄 저장. 고친 뒤 재분류는 따로 호출한다(/close/classify) — 기준을 여러 줄 고치는
-    동안 매번 전표를 다시 분류하면 중간 상태로 몇 번씩 바뀐다."""
+@router.put("/close/criteria", response_model=AccountCriteriaOut)
+def put_criteria(body: AccountCriteriaIn, db: Session = Depends(get_db)) -> AccountCriteriaOut:
+    """그 계정의 조건을 **통째로 교체**한다. 한 줄만 고치는 PATCH를 두지 않는 이유: 조건 순서가
+    키(group_no·seq)라서 부분 수정으로는 순서가 어긋난다 — 기준정보 표들이 '연도 전체 교체'로
+    저장하는 것과 같은 이유다.
+
+    값이 빈 줄은 버린다. 남겨 두면 AND에 걸려 그 조건 전체가 아무것도 못 잡는데, 화면에는 조건이
+    있는 것으로 보인다."""
     if not db.scalar(select(Account).where(Account.key == body.account_key)):
-        raise HTTPException(404, f"그런 계정이 없다: {body.account_key!r}")
-    # 스냅샷은 새 행을 add하기 **전에** 뜬다 — 뒤에 뜨면 autoflush가 방금 추가한 행을 before에
-    # 섞어 넣어서, 추가가 "변경 없음"으로 기록된다.
-    before = snapshot("close_dept_rule", dept_rules(db))
-    row = db.scalar(
-        select(CloseDeptRule).where(
-            CloseDeptRule.cost_center == body.cost_center, CloseDeptRule.account_code == body.account_code
-        )
-    )
-    if row is None:
-        row = CloseDeptRule(cost_center=body.cost_center, account_code=body.account_code)
-        db.add(row)
-    row.account_key = body.account_key
-    row.is_shared = body.is_shared
-    row.note = body.note
-    db.flush()
-    # 이 표가 바뀌면 그 달 전표가 다른 계정으로 간다 — 기준정보 다섯 표와 같은 이력에 남긴다
-    # ("왜 이 계정으로 갔나"는 같은 질문이라서 두 곳에 흩어 두면 담당자가 한쪽만 본다).
-    log_change(db, "close_dept_rule", before, snapshot("close_dept_rule", dept_rules(db)), how="screen")
-    db.commit()
-    return body
+        raise HTTPException(404, f"없는 계정입니다: {body.account_key!r}")
+    bad_op = {r.match_op for g in body.groups for r in g.rules} - {"equals", "contains"}
+    if bad_op:
+        raise HTTPException(400, f"쓸 수 없는 비교 방식입니다: {sorted(bad_op)}")
+    bad_field = {
+        r.voucher_field for g in body.groups for r in g.rules if r.voucher_field not in CRITERIA_FIELDS
+    }
+    if bad_field:
+        raise HTTPException(400, f"전표에 없는 열입니다: {sorted(bad_field)}")
 
-
-@router.delete("/close/dept-rules")
-def delete_dept_rule(account_code: str, cost_center: str = "", db: Session = Depends(get_db)) -> dict:
-    row = db.scalar(
-        select(CloseDeptRule).where(
-            CloseDeptRule.cost_center == cost_center, CloseDeptRule.account_code == account_code
-        )
-    )
-    if row is None:
-        raise HTTPException(404, "그런 분류 기준이 없다.")
-    before = snapshot("close_dept_rule", dept_rules(db))
-    db.delete(row)
+    for row in criteria_rows(db, body.account_key):
+        db.delete(row)
     db.flush()
-    log_change(db, "close_dept_rule", before, snapshot("close_dept_rule", dept_rules(db)), how="screen")
+    group_no = 0
+    for g in body.groups:
+        rules = [r for r in g.rules if [v for v in r.match_values if str(v).strip()]]
+        if not rules:
+            continue
+        for seq, r in enumerate(rules):
+            db.add(
+                CloseAccountCriterion(
+                    account_key=body.account_key,
+                    group_no=group_no,
+                    seq=seq,
+                    voucher_field=r.voucher_field,
+                    match_op=r.match_op,
+                    negate=r.negate,
+                    match_values=[str(v).strip() for v in r.match_values if str(v).strip()],
+                    ref_table=r.ref_table,
+                    ref_filter_col=r.ref_filter_col,
+                    ref_filter_text=r.ref_filter_text,
+                    ref_filter_op=r.ref_filter_op or "",
+                    ref_filter_negate=r.ref_filter_negate,
+                    note=r.note,
+                )
+            )
+        group_no += 1
     db.commit()
-    return {"deleted": 1}
+    return get_criteria(body.account_key, db)
 
 
 @router.post("/close/classify", response_model=VoucherIngestResult)
@@ -258,7 +315,7 @@ def reclassify(basis_year: int, basis_month: int, db: Session = Depends(get_db))
     """기준정보를 고친 뒤 그 달 전표를 다시 분류한다. 이미 있는 매핑은 유지하고, 분류가 새로 붙은
     전표만 AI 매칭한다 — 미분류였다가 분류된 전표가 매핑 없이 남으면 2단계에서 보이지 않는다."""
     check_month(basis_month)
-    rules = dept_rules(db)
+    crit = criteria_rows(db)
     rows = vouchers(db, basis_year, basis_month)
     maps = map_rows(db, basis_year, basis_month)
     labs = lab_list(db, basis_year, basis_month)
@@ -266,7 +323,7 @@ def reclassify(basis_year: int, basis_month: int, db: Session = Depends(get_db))
     cache_hints: dict[str, dict] = {}
     new_maps = 0
     for vou in rows:
-        vou.account_key, vou.classify_by, vou.classify_note = classify(vou, rules)
+        vou.account_key, vou.classify_by, vou.classify_note = classify_by_criteria(vou, crit)
         old = maps.get((vou.voucher_no, vou.line_no))
         if old is not None:
             if vou.account_key and not old.transferred_to:
@@ -399,7 +456,13 @@ def get_overseas_mapping(basis_year: int, basis_month: int, db: Session = Depend
     return OverseasMappingResult(
         basis_year=basis_year,
         basis_month=basis_month,
-        prev_label=f"{basis_year}년 {basis_month}월 속보",
+        # 그 달 속보가 없으면 전실행은 0원이고(prev_lab_krw) 라벨로 그 사실을 밝힌다 — "2026년 11월
+        # 속보"라고 적어 두면 속보를 0으로 냈다고 읽힌다. 다른 달 속보로 대신하지 않는다.
+        prev_label=(
+            f"{basis_year}년 {basis_month}월 속보"
+            if has_cost_data(db, "forecast", yyyymm(basis_year, basis_month))
+            else f"{basis_month}월 속보 없음"
+        ),
         labs=lab_rows,
         vouchers=[voucher_out(v) for v in rows],
         maps=out_maps,

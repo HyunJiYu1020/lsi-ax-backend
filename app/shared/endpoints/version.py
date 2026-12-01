@@ -5,8 +5,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.shared.core.enums import CodeGroup, VersionAccountState
 from app.shared.models.account import Account
+from app.shared.models.system import CommonCode
 from app.shared.models.version import Version, VersionAccountStatus
+from app.shared.services.version_sync import sync_version
 from app.shared.schemas.version import (
     VersionAccountStatusOut,
     VersionAccountStatusUpdate,
@@ -19,7 +22,9 @@ router = APIRouter()
 
 
 def _out(v: Version) -> VersionOut:
-    return VersionOut(year=v.year, month=v.month, kind=v.kind, status=v.status, confirmed_at=v.confirmed_at)
+    return VersionOut(
+        year=v.year, month=v.month, kind=v.kind, status=v.status, confirmed_at=v.confirmed_at, reopened_at=v.reopened_at
+    )
 
 
 @router.get("/versions", response_model=list[VersionOut])
@@ -83,6 +88,17 @@ def delete_version(year: int, month: int, kind: str, db: Session = Depends(get_d
 # 확정하고, 전부 완료되면 버전을 확정한다. 행이 없으면 "작성 중"이라서 미리 만들어 두지 않는다.
 
 
+def _account_state_labels(db: Session) -> dict[str, str]:
+    """VERSION_ACCOUNT_STATUS 코드 -> 화면 라벨(공통코드의 name).
+    계정 상태(account._status_labels)와 같은 방식 — 라벨의 주인은 DB다."""
+    return {
+        c.code: c.name
+        for c in db.scalars(
+            select(CommonCode).where(CommonCode.group_code == CodeGroup.VERSION_ACCOUNT_STATUS.value)
+        )
+    }
+
+
 def _version_or_404(year: int, month: int, kind: str, db: Session) -> Version:
     v = db.scalar(select(Version).where(Version.year == year, Version.month == month, Version.kind == kind))
     if not v:
@@ -92,52 +108,76 @@ def _version_or_404(year: int, month: int, kind: str, db: Session) -> Version:
 
 @router.get("/versions/{year}/{month}/{kind}/accounts", response_model=list[VersionAccountStatusOut])
 def list_version_accounts(year: int, month: int, kind: str, db: Session = Depends(get_db)) -> list[VersionAccountStatusOut]:
-    """그 버전에서 확정 처리된 계정들. 행이 없는 계정은 아직 작성 중이라 목록에 안 나온다."""
+    """그 버전의 **계정 19개 전부**를 상태와 함께 돌려준다.
+
+    확정 행이 있는 계정만 내려주면 빠진 계정의 상태를 화면이 알아서 정해야 하고, 같은 버전이
+    자리마다 다르게 보인다. 행이 없으면 not_started로 실어 보낸다 — 저장은 안 하되(계정 19개 × 버전마다 행을 미리 만들지
+    않는다) 응답에는 담아서, 상태를 정하는 곳을 서버 한 곳으로 모은다."""
     v = _version_or_404(year, month, kind, db)
-    rows = db.scalars(
-        select(VersionAccountStatus)
-        .where(VersionAccountStatus.version_id == v.id)
-        .order_by(VersionAccountStatus.account_code)
-    )
-    return [
-        VersionAccountStatusOut(
-            account_code=r.account_code, status=r.status, confirmed_at=r.confirmed_at, note=r.note
+    by_code = {
+        r.account_key: r
+        for r in db.scalars(select(VersionAccountStatus).where(VersionAccountStatus.version_id == v.id))
+    }
+    labels = _account_state_labels(db)
+    accounts = db.scalars(select(Account).order_by(Account.id))
+    out: list[VersionAccountStatusOut] = []
+    for a in accounts:
+        r = by_code.get(a.key)
+        status = r.status if r else VersionAccountState.NOT_STARTED.value
+        out.append(
+            VersionAccountStatusOut(
+                account_key=a.key,
+                status=status,
+                status_label=labels.get(status, status),
+                confirmed_at=r.confirmed_at if r else None,
+                note=r.note if r else "",
+            )
         )
-        for r in rows
-    ]
+    return out
 
 
-@router.put("/versions/{year}/{month}/{kind}/accounts/{account_code}", response_model=VersionAccountStatusOut)
+@router.put("/versions/{year}/{month}/{kind}/accounts/{account_key}", response_model=VersionAccountStatusOut)
 def update_version_account(
     year: int,
     month: int,
     kind: str,
-    account_code: str,
+    account_key: str,
     body: VersionAccountStatusUpdate,
     db: Session = Depends(get_db),
 ) -> VersionAccountStatusOut:
     """계정 확정 / 확정 취소. 완료로 바꾸는 순간 확정 일시를 찍고, 작성중으로 되돌리면 일시와
     note를 같이 지운다 — 되돌렸는데 "미업로드 2개 포함 확정"이 남아 있으면 그게 지금 상태인 줄
-    오해한다(공통 RULE: 완료 후 수정 시 작성중 + 일자 삭제)."""
+    오해한다(공통 RULE: 완료 후 수정 시 작성중 + 일자 삭제).
+
+    버전 상태도 여기서 같이 정한다(services/version_sync): 계정 전부 완료 → 버전 완료, 완료된
+    계정을 확정 취소 → 버전 작성 중 + 완료 일자 삭제."""
     if body.status not in ("drafting", "done"):
         raise HTTPException(status_code=400, detail="status는 drafting 또는 done이어야 합니다.")
-    if not db.scalar(select(Account).where(Account.key == account_code)):
-        raise HTTPException(status_code=404, detail=f"없는 계정입니다: {account_code!r}")
+    if not db.scalar(select(Account).where(Account.key == account_key)):
+        raise HTTPException(status_code=404, detail=f"없는 계정입니다: {account_key!r}")
     v = _version_or_404(year, month, kind, db)
     row = db.scalar(
         select(VersionAccountStatus).where(
-            VersionAccountStatus.version_id == v.id, VersionAccountStatus.account_code == account_code
+            VersionAccountStatus.version_id == v.id, VersionAccountStatus.account_key == account_key
         )
     )
     if not row:
-        row = VersionAccountStatus(version_id=v.id, account_code=account_code)
+        row = VersionAccountStatus(version_id=v.id, account_key=account_key)
         db.add(row)
     done = body.status == "done"
     row.status = body.status
     row.confirmed_at = datetime.now(timezone.utc) if done else None
     row.note = body.note.strip()[:200] if done else ""
+    db.flush()
+    synced = sync_version(db, v, row.status)
     db.commit()
     db.refresh(row)
     return VersionAccountStatusOut(
-        account_code=row.account_code, status=row.status, confirmed_at=row.confirmed_at, note=row.note
+        account_key=row.account_key,
+        status=row.status,
+        confirmed_at=row.confirmed_at,
+        note=row.note,
+        version_done=synced.done,
+        version_completed_on=synced.completed_on,
+        version_reopened_on=synced.reopened_on,
     )

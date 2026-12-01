@@ -25,6 +25,7 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     DateTime,
+    ForeignKey,
     Index,
     Numeric,
     SmallInteger,
@@ -33,6 +34,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
@@ -79,6 +81,19 @@ class CloseVoucher(Base):
     fc_amount: Mapped[float] = mapped_column(Numeric(18, 2), default=0, comment="거래통화 금액(원본)")
     krw_amount: Mapped[float] = mapped_column(Numeric(18, 0), default=0, comment="원화 금액(원본). 집계·다운로드가 쓰는 값")
     ref_no: Mapped[str] = mapped_column(String(40), default="", comment="품의번호")
+    # ERP 전표 양식(v2)의 나머지 열. 서버에도 담아야 "User Name이 ~인 전표" 같은 분류 조건을
+    # 서버가 볼 수 있다(브라우저에서만 걸리면 안 된다).
+    # 전부 ERP가 주는 값 그대로이고 비어 올 수 있어 빈 문자열이 기본이다.
+    samsung_doc_no: Mapped[str] = mapped_column(String(40), default="", comment="Samsung Document Number")
+    business: Mapped[str] = mapped_column(String(20), default="", comment="Business(GE01 등)")
+    doc_type: Mapped[str] = mapped_column(String(10), default="", comment="Document type(BN 등)")
+    job_category: Mapped[str] = mapped_column(String(20), default="", comment="Job Category(AAA 등)")
+    local_currency: Mapped[str] = mapped_column(String(3), default="", comment="Local Currency(보통 KRW)")
+    user_name: Mapped[str] = mapped_column(String(60), default="", comment="User Name(전표 입력자)")
+    doc_date: Mapped[date | None] = mapped_column(Date, comment="Document Date. 전기일(posted_on)과 다를 수 있다")
+    functional_area: Mapped[str] = mapped_column(String(10), default="", comment="Functional Area(6000 등)")
+    customer: Mapped[str] = mapped_column(String(100), default="", comment="Customer(거래처와 별개 칸)")
+    ver: Mapped[str] = mapped_column(String(10), default="", comment="Ver")
     assignment: Mapped[str] = mapped_column(
         String(60), default="",
         comment='ERP 지정(Assignment) 필드. 연구소·CP 구분을 여기에만 적어 보내는 전표가 있어 '
@@ -236,45 +251,6 @@ class CloseMatchRule(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="승인한 시각")
 
 
-class CloseDeptRule(Base):
-    """계정 자동 분류 기준정보 — (부서코드 × 비용계정) → 19개 계정 중 하나.
-
-    비용계정만으로는 안 갈라진다. 같은 ERP 계정코드가 국내 부서에서 나오면 그 계정 몫이고 해외연구소
-    부서에서 나오면 해외연구소 몫인 비용이 있다. 그래서 부서코드를 같이 본다.
-
-    cost_center를 빈 문자열로 두면 "그 비용계정 전체"를 뜻한다(부서 구분 없이 한 계정으로 가는 비용).
-    둘 다 채운 행이 빈 행보다 먼저 이긴다 — 더 구체적인 기준이 이겨야 예외를 한 줄로 적을 수 있다.
-
-    is_shared는 "공용 부서코드"다. NRE 공용처럼 여러 연구소가 같이 쓰는 코드는 전표만 보고 연구소를
-    가를 수 없어서, 2단계에서 적요까지 봐야 한다 — 화면이 그 전표를 '확인 필요'로 먼저 올리게
-    표시해 둔다.
-    """
-
-    __tablename__ = "close_dept_rules"
-    __table_args__ = (
-        UniqueConstraint("cost_center", "account_code", name="uq_close_dept_rules_key"),
-        {
-            "comment": "전표 계정 자동 분류 기준정보(부서코드×비용계정 → 계정 key). cost_center가 빈 "
-            "문자열이면 그 비용계정 전체를 뜻하고, 구체적인 행이 먼저 이긴다."
-        },
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    cost_center: Mapped[str] = mapped_column(
-        String(20), default="", comment="코스트센터(부서코드). 빈 문자열이면 비용계정만으로 분류한다"
-    )
-    account_code: Mapped[str] = mapped_column(String(20), comment="ERP 비용계정 코드")
-    account_key: Mapped[str] = mapped_column(String(32), comment="이 조합이 가는 19개 계정 key")
-    is_shared: Mapped[bool] = mapped_column(
-        Boolean,
-        default=False,
-        comment="공용 부서코드 여부(NRE 공용 등). True면 전표만으로 연구소를 가를 수 없어 2단계에서 적요까지 본다",
-    )
-    note: Mapped[str] = mapped_column(String(200), default="", comment="기준 설명(화면 분류 근거에 그대로 쓰인다)")
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
-    )
-
 
 class CloseAccountStage(Base):
     """계정 하나의 그 달 결산 상태 — 매핑을 끝냈는지, 언제 끝냈는지.
@@ -318,6 +294,90 @@ class CloseAccountStage(Base):
     first_locked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), comment="[1차 고정]을 누른 시각. 해제하면 NULL로 지운다"
     )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+    )
+
+
+class CloseAccountCriterion(Base):
+    """1단계 분류 조건 한 줄 — "어떤 전표가 이 계정인가".
+
+    close_dept_rules와 가른 이유: 그쪽은 (부서코드 × 비용계정) **한 쌍**밖에 못 담는다. 그런데 실제
+    요구는 "Cost Center가 19개 중 하나" · "적요에 'CP'가 없음" · "Assignment가 'CP-'로 시작" 처럼
+    값이 여러 개이고 비교 방식이 여러 가지이며, 둘 이상을 **동시에** 만족해야 하는 경우가 있다.
+
+    2단이다: **group_no가 같은 줄끼리 AND, 다른 group_no끼리 OR.** 한 계정이 "코스트센터가 A..S 중
+    하나이고 동시에 계정코드가 X"로도 갈리고, 그와 무관하게 "계정코드가 Y면 그냥 이 계정"으로도
+    갈리기 때문이다. 한 단으로 두면 둘 중 하나를 포기해야 한다.
+
+    match_values가 JSONB 배열인 이유: 값이 19개짜리 목록이다. 행으로 쪼개면 "이 19개는 한 조건"이라는
+    사실이 사라져서 AND 묶음을 복원할 수 없다(sheet_rows.data · cost_entries.formula가 같은 이유로
+    JSONB다). 긍정 연산자는 목록에 **하나라도** 맞으면 참(OR), 부정은 **전부** 아니어야 참이다 —
+    부정을 값마다 적용하면 값이 둘 이상인 조건이 언제나 참이 된다(드모르간).
+
+    ref_* 는 "무엇을 보고 값을 골랐는지"의 기록이고 매칭에는 쓰이지 않는다. 기준정보에서 골라 넣은
+    뒤 그 기준정보가 바뀌어도 match_values는 그대로여서 지난 분류 기준이 소급해서 흔들리지 않는다 —
+    버전 스냅샷(mst_cost_element_snapshots)과 같은 방침이다.
+    """
+
+    __tablename__ = "close_account_criteria"
+    __table_args__ = (
+        UniqueConstraint("account_key", "group_no", "seq", name="uq_close_account_criteria_key"),
+        Index("ix_close_account_criteria_account", "account_key", "group_no", "seq"),
+        CheckConstraint(
+            "match_op IN ('equals', 'contains')", name="ck_close_account_criteria_match_op"
+        ),
+        CheckConstraint(
+            "ref_filter_op IN ('', 'equals', 'contains')", name="ck_close_account_criteria_ref_filter_op"
+        ),
+        CheckConstraint("group_no >= 0 AND seq >= 0", name="ck_close_account_criteria_order"),
+        {
+            "comment": "1단계 전표 분류 조건. group_no가 같으면 AND, 다르면 OR. 값은 JSONB 배열이고 "
+            "부정(negate)은 목록 전체에 한 번 적용된다(드모르간)."
+        },
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_key: Mapped[str] = mapped_column(
+        String(32), ForeignKey("accounts.key"), comment="이 조건에 맞으면 가는 계정(accounts.key)"
+    )
+    group_no: Mapped[int] = mapped_column(
+        SmallInteger, default=0, comment="조건 번호. **같은 번호끼리 AND, 다른 번호끼리 OR**"
+    )
+    seq: Mapped[int] = mapped_column(SmallInteger, default=0, comment="조건 안 줄 순서(화면 표시 순서)")
+    voucher_field: Mapped[str] = mapped_column(
+        String(20),
+        comment="맞댈 전표 열 — close_vouchers의 컬럼명(cost_center · account_code · text · assignment …). "
+        "화면 약어가 아니라 서버 컬럼명을 담는다: DB가 프론트 줄임말을 알 이유가 없다",
+    )
+    match_op: Mapped[str] = mapped_column(
+        String(12), default="equals",
+        comment="비교 방식: equals(같음) | contains(포함). negate와 조합해 화면 연산자 4종이 된다. "
+        "코스트센터·계정코드는 코드 목록이라 equals가 기본이고(포함으로 보면 짧은 코드가 긴 코드에 "
+        "걸린다), 직접 입력하는 적요·거래처는 contains가 기본이다",
+    )
+    negate: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(),
+        comment="True면 뜻이 뒤집힌다 — 화면 연산자 '포함하지 않음'이 이것이다. **부정은 값 목록 "
+        "전체에 한 번만 적용된다**(드모르간): 값마다 뒤집으면 값이 둘 이상인 부정 조건이 언제나 참이 된다",
+    )
+    match_values: Mapped[list] = mapped_column(
+        JSONB, default=list, comment='맞댈 값 목록(["C10I3810", …] 또는 ["해외법인", "CP"]). 비면 이 줄은 적용되지 않는다'
+    )
+    ref_table: Mapped[str] = mapped_column(
+        String(12), default="",
+        comment="값을 골라온 기준정보 표(acct | dept | prod | osDrop). 빈 문자열이면 직접 입력한 글자다. "
+        "매칭에는 쓰이지 않는 '출처 기록'이다",
+    )
+    ref_filter_col: Mapped[str] = mapped_column(
+        String(20), default="", comment='기준정보에서 행을 거른 컬럼("team" = 팀실 小). 빈 문자열이면 매칭 컬럼 자체'
+    )
+    ref_filter_text: Mapped[str] = mapped_column(String(100), default="", comment='거를 때 쓴 글자("해외법인")')
+    ref_filter_op: Mapped[str] = mapped_column(
+        String(12), default="", comment="거를 때 쓴 비교 방식('contains' 또는 빈 문자열)"
+    )
+    ref_filter_negate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    note: Mapped[str] = mapped_column(String(200), default="", comment="조건 설명(왜 이렇게 걸었는지)")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
     )

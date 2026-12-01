@@ -41,7 +41,7 @@ class FxState(BaseModel):
 
 
 class FxCurrencyCoverage(BaseModel):
-    """그 해에 그 통화의 환율 원본(fx_rates)이 어느 달까지 들어와 있는지. 연구소 통화를 새로 잡거나
+    """그 해에 그 통화의 환율 원본(mst_fx_rates)이 어느 달까지 들어와 있는지. 연구소 통화를 새로 잡거나
     바꿀 때 "환산할 환율이 실제로 있나"를 확인하는 데 쓴다 — 없으면 금액이 조용히 환산 없이
     계산되기 때문에(현지통화 분리가 그냥 빠진다), 사람에게 입력을 요청할 근거가 필요하다."""
 
@@ -83,9 +83,8 @@ class FxAppliedRow(BaseModel):
     target_month: int
     currency_code: str
     # None은 "그 달 원본 환율이 없다"는 뜻이다(0으로 내리면 받는 쪽이 "환율 0"으로 읽어
-    # 금액을 0으로 환산해 버린다 — 실제로 그렇게 전부 0이 된 적이 있다).
+    # 금액을 0으로 환산해 버린다).
     rate: float | None
-    source: str  # actual | forecast
 
 
 class OverseasFxRuleOverrideRow(BaseModel):

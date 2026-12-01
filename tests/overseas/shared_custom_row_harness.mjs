@@ -32,7 +32,9 @@ const NAME = '공통행테스트';
 const go = async (lab, part) => { await page.evaluate(([l, p]) => { S.ov.step = 0; S.ov.lab = l; if (p) S.ov.part = p; render(); }, [lab, part]); await page.waitForTimeout(2500); };
 const rowsOf = () => page.evaluate(() => [...document.querySelectorAll('table.ovt tbody tr.cx')].map((tr) => ({
   name: (tr.querySelector('input.lbl') || {}).value || '?',
-  vals: [...tr.querySelectorAll('input.n')].slice(0, 3).map((i) => i.value),
+  // 원본 칸만(조정 · 최종 · 추가 열 칸 제외) — 원본(A)을 [수정]할 때 원본 칸은 잠겨 글자로 그려진다.
+  vals: [...tr.querySelectorAll('td.n')].filter((td) => !td.matches('.aj, .fz, .extra')).slice(0, 3)
+    .map((td) => { const i = td.querySelector('input.n'); const t = (i ? i.value : td.textContent).trim(); return t === '–' ? '' : t; }),
   anchor: (tr.querySelector('.anchorbtn') || {}).textContent || null,
   hasX: !!tr.querySelector('[data-ovcact="delRow"]'),
   hasHandle: !!tr.querySelector('[data-ovdrag]'),
@@ -41,20 +43,31 @@ const rowsOf = () => page.evaluate(() => [...document.querySelectorAll('table.ov
 // 1) A 연구소에서 행을 만들고 이름·금액을 넣는다
 await go('SARC', 'CPU');
 const before = await page.evaluate(() => [...document.querySelectorAll('tr.cx[data-ovrow]')].map((t) => t.dataset.ovrow.slice(2)));
+// 표는 평소 읽기 전용이다 — [수정]을 눌러야 입력칸과 [+ 행 · 열 추가] 메뉴가 나온다.
+const edit = async () => { await page.click('[data-ovedit="start"]'); await page.waitForTimeout(800); };
+await edit();
+await page.click('details.ovmenu:has([data-ovcact="addRow"]) > summary');
 await page.click('[data-ovcact="addRow"]'); await page.waitForTimeout(1000);
 const RK = await page.evaluate((b) => [...document.querySelectorAll('tr.cx[data-ovrow]')].map((t) => t.dataset.ovrow.slice(2)).find((k) => !b.includes(k)), before);
 out.rowKey = RK;
 await page.evaluate(([rk, nm]) => {
   const tr = document.querySelector('tr[data-ovrow="x:' + rk + '"]');
   const i = tr.querySelector('input.lbl'); i.value = nm; i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new Event('change', { bubbles: true }));
-  const n = tr.querySelector('input.n'); n.value = '7'; n.dispatchEvent(new Event('input', { bubbles: true }));
+  // 사람처럼 칸을 벗어난 것까지(change) — 값은 그때 반영된다.
+  const n = tr.querySelector('input.n'); n.value = '7'; n.dispatchEvent(new Event('input', { bubbles: true })); n.dispatchEvent(new Event('change', { bubbles: true }));
 }, [RK, NAME]);
-await page.waitForTimeout(1500);
+await page.waitForTimeout(800);
+// 수정 중 고친 값은 [저장]을 눌러야 서버로 간다 — 저장한 뒤 다시 [수정]으로 열어 입력칸 값을 읽는다.
+await page.click('[data-ovedit="save"]'); await page.waitForTimeout(2500);
+await edit();
 out.A = (await rowsOf()).filter((r) => r.name === NAME);
+await page.click('[data-ovedit="cancel"]'); await page.waitForTimeout(800);
 
 // 2) B 연구소(DSRA)로 간다 — 같은 줄이 빈칸으로 서 있어야 한다
 await go('DSRA', null);
+await edit();
 out.B = (await rowsOf()).filter((r) => r.name === NAME);
+await page.click('[data-ovedit="cancel"]'); await page.waitForTimeout(800);
 
 // 3) 만든 행은 API로 치운다 — 화면의 ✕는 없앴고(삭제는 AI 챗봇 몫), 테스트가 남긴 줄은
 //     다음 사람 화면에 그대로 보이므로 반드시 지운다.

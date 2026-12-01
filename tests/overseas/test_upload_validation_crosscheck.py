@@ -141,7 +141,7 @@ def test_analysis_sheet_blanks_and_prev_column_are_checked():
     assert payload["analysis"]["sal"]["m"]["prev"] is None, "당월 빈칸이 0으로 바뀌었다"
     assert payload["analysis"]["sal"]["y"]["prev"] == 99_000   # K$ 99 → $ 99,000
 
-    # 전실행 열의 비교 상대는 **전실행(직전 버전)**이다 — 급변이 쓰는 전월 속보가 아니라 따로 온다.
+    # 전실행 열의 비교 상대는 **전실행(직전 버전)**이다 — 급변과 같은 버전을 서버가 푼다.
     found = detect(payload, abases={"prev": {"sal": [10_000] * 12}})  # 본사 $120,000 ≠ 파일 $99,000
     prev = [f for f in found if f["rule"] == "analysis_prev"]
     assert len(prev) == 1 and prev[0]["category_key"] == "sal"

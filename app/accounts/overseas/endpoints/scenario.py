@@ -1,0 +1,83 @@
+"""취합 › 시트 탭 위 [버전추가] · [수정] — 원본 대비 시뮬레이션 버전(비용 · 증감분석 · 외주용역업체).
+
+원본(scenario_code='ORG')은 업로드 [원본 저장]이 쓰고, 여기는 그 복사본인 시나리오(SV01 · SV02 …)만 만든다 ·
+읽는다 · 고친다. 규칙과 저장 방식은 services/scenarios.py 머리 주석에 있다.
+"""
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
+from app.accounts.overseas.schemas import (
+    CostScenarioIn,
+    CostScenarioOut,
+    CostScenarioSaveIn,
+    CostScenarioTable,
+    ScenarioReasonSaveIn,
+    ScenarioReasonTable,
+    ScenarioVendorSaveIn,
+    ScenarioVendorTable,
+)
+from app.accounts.overseas.services import scenarios
+from app.db.session import get_db
+
+router = APIRouter()
+
+
+@router.get("/overseas/cost-scenarios", response_model=list[CostScenarioOut])
+def list_cost_scenarios(yyyymm: int, version: str = "forecast", db: Session = Depends(get_db)) -> list[CostScenarioOut]:
+    """그 기준월의 버전 목록(원본 제외), 만든 순서대로."""
+    return scenarios.list_scenarios(db, yyyymm, version)
+
+
+@router.post("/overseas/cost-scenarios", response_model=CostScenarioOut)
+def create_cost_scenario(body: CostScenarioIn, db: Session = Depends(get_db)) -> CostScenarioOut:
+    """[버전추가] — 그 달 원본(전체 연구소)을 복사해 새 버전을 만든다."""
+    return scenarios.create_scenario(db, body.yyyymm, body.version, body.scenario_name)
+
+
+@router.delete("/overseas/cost-scenarios")
+def delete_cost_scenario(
+    yyyymm: int, scenario_code: str, version: str = "forecast", db: Session = Depends(get_db)
+) -> dict[str, str]:
+    scenarios.delete_scenario(db, yyyymm, version, scenario_code)
+    return {"deleted": f"{yyyymm} {scenario_code}"}
+
+
+@router.get("/overseas/cost-scenarios/table", response_model=CostScenarioTable)
+def get_cost_scenario_table(
+    yyyymm: int, scenario_code: str, lab_pk: str, version: str = "forecast", db: Session = Depends(get_db)
+) -> CostScenarioTable:
+    """연구소 한 곳의 원본 · 최종본 · 수정표(17칸, 소계까지 서버가 계산)."""
+    return scenarios.scenario_table(db, yyyymm, version, scenario_code, lab_pk)
+
+
+@router.put("/overseas/cost-scenarios/table", response_model=CostScenarioTable)
+def save_cost_scenario_table(body: CostScenarioSaveIn, db: Session = Depends(get_db)) -> CostScenarioTable:
+    """[수정] 저장 — 원본 + 수정표 = 최종본으로 그 연구소의 버전 값을 다시 만든다."""
+    return scenarios.save_scenario_lab(db, body)
+
+
+@router.get("/overseas/cost-scenarios/reason", response_model=ScenarioReasonTable)
+def get_scenario_reason(
+    yyyymm: int, scenario_code: str, lab_code: str, version: str = "forecast", db: Session = Depends(get_db)
+) -> ScenarioReasonTable:
+    """증감분석 시트 — 연구소(lab_code) 한 곳의 원본 · 최종본 · 수정표."""
+    return scenarios.reason_table(db, yyyymm, version, scenario_code, lab_code)
+
+
+@router.put("/overseas/cost-scenarios/reason", response_model=ScenarioReasonTable)
+def save_scenario_reason(body: ScenarioReasonSaveIn, db: Session = Depends(get_db)) -> ScenarioReasonTable:
+    return scenarios.save_reason_lab(db, body)
+
+
+@router.get("/overseas/cost-scenarios/vendor", response_model=ScenarioVendorTable)
+def get_scenario_vendor(
+    yyyymm: int, scenario_code: str, lab_code: str, version: str = "forecast", db: Session = Depends(get_db)
+) -> ScenarioVendorTable:
+    """외주용역업체 시트 — 연구소(lab_code) 한 곳의 원본 · 최종본 · 수정표."""
+    return scenarios.vendor_table(db, yyyymm, version, scenario_code, lab_code)
+
+
+@router.put("/overseas/cost-scenarios/vendor", response_model=ScenarioVendorTable)
+def save_scenario_vendor(body: ScenarioVendorSaveIn, db: Session = Depends(get_db)) -> ScenarioVendorTable:
+    return scenarios.save_vendor_lab(db, body)

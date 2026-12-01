@@ -1,9 +1,9 @@
 """버전·비교 기준 해석 — "지금 보고 있는 버전이 무엇이고, 무엇과 비교하는가".
 
-왜 따로 떼어냈나 (2026-11-17): 이 해석이 services/variance.py 안에 있어서, 증감분석 말고도 같은
-해석이 필요한 쪽(집계표 · 인건비율 · 인건비 분해)이 variance를 import해야 했다. 그런데
-variance는 labor_split을 import한다 — labor_split이 거꾸로 variance를 쓰면 순환이 된다. 버전
-해석은 증감분석의 일이 아니라 **계정 전체의 공용 어휘**라서 여기로 올렸다.
+왜 따로 두나: 증감분석 말고도 같은 해석이 필요한 쪽(집계표 · 인건비율 · 인건비 분해)이 있다.
+이 해석이 services/variance.py 안에 있으면 그쪽이 variance를 import해야 하는데, variance는
+labor_split을 import한다 — labor_split이 거꾸로 variance를 쓰면 순환이 된다. 버전 해석은
+증감분석의 일이 아니라 **계정 전체의 공용 어휘**다.
 
 여기 있는 규칙:
 - 버전은 (연, 월, 종류[, 경영계획 차수])로 가리킨다. 종류는 forecast(속보) · actual(실적) ·
@@ -20,7 +20,8 @@ from sqlalchemy.orm import Session
 
 from dataclasses import dataclass
 
-from app.shared.core.periods import ym_month, ym_year, yyyymm
+from app.db.session import FINAL_VIEW
+from app.shared.core.periods import yyyymm
 from app.accounts.overseas.services.aggregate import extra_row_months
 from app.accounts.overseas.services.extra_rows import read_extra_rows
 from app.accounts.overseas.services.fxcalc import rate_arrays
@@ -39,6 +40,9 @@ from app.shared.models.version import Version
 from app.accounts.overseas.schemas import PlanRevisionOut, VarianceBasisOut, VarianceBasisResult
 
 BASE_LABELS = {"prev": "전실행", "prior": "전년", "plan": "경영계획"}
+# 경영계획 버전을 보고 있을 때의 이름. 경영계획은 다음 해를 편성하는 것이라 같은 자리라도 뜻이 한
+# 칸씩 밀린다: 전전년(전전년 12월 실적) · 전년(가장 최근 속보·실적) · 전실행(같은 해 이전 차수).
+PLAN_BASE_LABELS = {"prev": "전년", "prior": "전전년", "plan": "전실행"}
 KIND_LABELS = {"forecast": "속보", "actual": "실적", "plan": "경영계획"}
 
 
@@ -97,57 +101,31 @@ def default_plan_no(revisions: list[PlanRevisionOut]) -> str:
 
 
 def prev_spec(db: Session, year: int, month: int, kind: str) -> tuple[int, int, str, str]:
-    """전실행 = 직전 버전. (연, 월, kind, 폴백 안내) 를 돌려준다.
+    """전실행 = 직전 버전. (연, 월, kind, 못 낼 때의 안내) 를 돌려준다.
 
     버전은 "그 달 속보 → 그 달 실적 → 다음 달 속보 → …" 순서로 흐른다. 그래서
     - 속보의 직전 버전은 지난달 실적이고, 1월 속보는 전년 12월 실적이다(연도를 넘어간다).
     - 실적의 직전 버전은 같은 달 속보다 — 실적은 그 달 속보를 실행한 결과라서 그것과 맞대보는 게
       "전실행"의 뜻이다.
-    그 자리에 데이터가 없으면 더 앞선 실적 → 더 앞선 속보로 물러난다. 아무 것도 없으면 그대로
-    돌려주고 has_data=False로 밝힌다(숫자를 지어내지 않는다)."""
+    그 자리에 데이터가 없으면 **다른 버전으로 대신하지 않는다** — 전실행 대비 증감을 낼 수 없다고
+    밝힌다(has_data=False). 11월 실적을 10월 실적과 비교한 값은 "전실행 대비"가 아니다."""
     if kind == "actual":
-        target = (year, month, "forecast")
+        ty, tm, tkind = year, month, "forecast"
     elif month == 1:
-        target = (year - 1, 12, "actual")
+        ty, tm, tkind = year - 1, 12, "actual"
     else:
-        target = (year, month - 1, "actual")
-
-    ty, tm, tkind = target
+        ty, tm, tkind = year, month - 1, "actual"
     if has_cost_data(db, tkind, yyyymm(ty, tm)):
         return ty, tm, tkind, ""
-
-    cur_yyyymm = yyyymm(year, month)
-    for fb_kind in ("actual", "forecast"):
-        latest = latest_cost_yyyymm(db, fb_kind, before=cur_yyyymm)
-        if latest:
-            fy, fm = ym_year(latest), ym_month(latest)
-            return (
-                fy,
-                fm,
-                fb_kind,
-                f"{ym_label(ty, tm, tkind)} 데이터가 없어 {ym_label(fy, fm, fb_kind)} 기준으로 비교합니다.",
-            )
     return ty, tm, tkind, f"{ym_label(ty, tm, tkind)} 데이터가 없어 전실행 대비 증감을 낼 수 없습니다."
 
 
 def prior_spec(db: Session, year: int, month: int) -> tuple[int, int, str, str]:
-    """전년 = 전년 12월 실적. 없으면 최근 실적 → 최근 속보로 물러나고 그 사실을 문장으로 밝힌다
-    ("전년 12월 실적이 없어 26.11 속보 기준으로 비교합니다.")."""
+    """전년 = 전년 12월 실적. 없으면 다른 버전으로 대신하지 않고 전년 대비 증감을 낼 수 없다고
+    밝힌다(prev_spec과 같은 이유)."""
     ty, tm, tkind = year - 1, 12, "actual"
     if has_cost_data(db, tkind, yyyymm(ty, tm)):
         return ty, tm, tkind, ""
-
-    cur_yyyymm = yyyymm(year, month)
-    for fb_kind in ("actual", "forecast"):
-        latest = latest_cost_yyyymm(db, fb_kind, before=cur_yyyymm)
-        if latest:
-            fy, fm = ym_year(latest), ym_month(latest)
-            return (
-                fy,
-                fm,
-                fb_kind,
-                f"전년 12월 실적이 없어 {ym_label(fy, fm, fb_kind)} 기준으로 비교합니다.",
-            )
     return ty, tm, tkind, "전년 12월 실적이 없어 전년 대비 증감을 낼 수 없습니다."
 
 
@@ -176,9 +154,28 @@ def plan_creation_prev(db: Session, year: int, plan_no: str) -> tuple[int, int, 
     return row.year, row.month, row.kind, note
 
 
+def plan_compare_no(db: Session, year: int, cur_plan_no: str, revisions: list[PlanRevisionOut]) -> str:
+    """경영계획 버전의 "전실행" = 같은 해의 **이전 차수**. 담당자가 고른 차수(compare_plan_no)가
+    있고 그게 지금 차수보다 앞이면 그것, 아니면 바로 앞 차수. 앞 차수가 없으면(P00) 빈 문자열."""
+    earlier = [r.plan_no for r in revisions if r.plan_no < cur_plan_no]
+    if not earlier:
+        return ""
+    row = db.get(ManagementPlanVersion, (year, cur_plan_no))
+    chosen = row.compare_plan_no if row else None
+    return chosen if chosen in earlier else earlier[-1]
+
+
 def resolve_bases(
     db: Session, basis_year: int, basis_month: int, kind: str, plan_no: str | None = None
 ) -> VarianceBasisResult:
+    """비교 기준 세 자리(prev · prior · plan)를 실제 버전으로 푼다.
+
+    plan_no의 뜻은 kind에 따라 다르다:
+    - 속보 · 실적: "경영계획 대비"에 쓸 차수(없으면 ★).
+    - 경영계획: **지금 보고 있는 차수**(없으면 ★). 이때 세 자리는
+      prev(전년) = 그 차수를 만들 때 가장 최근이던 속보·실적,
+      prior(전전년) = 전전년 12월 실적(경영계획 Y는 Y-1년에 편성하므로 그 전년의 마감 실적),
+      plan(전실행) = 같은 해 이전 차수(plan_compare_no — 담당자가 고를 수 있다)."""
     revisions = plan_revisions(db, basis_year)
     default_plan = default_plan_no(revisions)
     chosen_plan = plan_no or default_plan
@@ -186,9 +183,9 @@ def resolve_bases(
         raise HTTPException(404, f"{basis_year}년에 그런 경영계획 차수가 없다: {plan_no!r}")
 
     if kind == "plan":
-        py, pm, pkind, pnote = plan_creation_prev(db, basis_year, chosen_plan)
-    else:
-        py, pm, pkind, pnote = prev_spec(db, basis_year, basis_month, kind)
+        return _resolve_plan_bases(db, basis_year, basis_month, chosen_plan, revisions, default_plan)
+
+    py, pm, pkind, pnote = prev_spec(db, basis_year, basis_month, kind)
     ry, rm, rkind, rnote = prior_spec(db, basis_year, basis_month)
 
     plan_has_data = bool(
@@ -196,7 +193,7 @@ def resolve_bases(
         and db.scalar(
             select(ManagementPlanEntry.id)
             .where(
-                ManagementPlanEntry.account_code == ACCOUNT_KEY,
+                ManagementPlanEntry.account_key == ACCOUNT_KEY,
                 ManagementPlanEntry.year == basis_year,
                 ManagementPlanEntry.plan_no == chosen_plan,
             )
@@ -252,21 +249,105 @@ def resolve_bases(
     )
 
 
+def _plan_has_data(db: Session, year: int, plan_no: str) -> bool:
+    return bool(
+        plan_no
+        and db.scalar(
+            select(ManagementPlanEntry.id)
+            .where(
+                ManagementPlanEntry.account_key == ACCOUNT_KEY,
+                ManagementPlanEntry.year == year,
+                ManagementPlanEntry.plan_no == plan_no,
+            )
+            .limit(1)
+        )
+    )
+
+
+def _resolve_plan_bases(
+    db: Session,
+    year: int,
+    basis_month: int,
+    cur_plan: str,
+    revisions: list[PlanRevisionOut],
+    default_plan: str,
+) -> VarianceBasisResult:
+    """경영계획 버전을 볼 때의 세 자리(resolve_bases 설명 참고)."""
+    L = PLAN_BASE_LABELS
+    py, pm, pkind, pnote = plan_creation_prev(db, year, cur_plan)
+    # prior_spec(Y-1)은 "Y-2년 12월 실적, 없으면 Y-1년 12월 이전의 최근 버전"이다.
+    ry, rm, rkind, rnote = prior_spec(db, year - 1, 12)
+    cmp_no = plan_compare_no(db, year, cur_plan, revisions)
+    cmp_has = _plan_has_data(db, year, cmp_no)
+    cmp_label = next((r.label for r in revisions if r.plan_no == cmp_no), cmp_no)
+    cur_label = next((r.label for r in revisions if r.plan_no == cur_plan), cur_plan)
+    bases = [
+        VarianceBasisOut(
+            key="prev",
+            label=L["prev"],
+            resolved_label=ym_label(py, pm, pkind) if pkind else "—",
+            year=py,
+            month=pm,
+            kind=pkind,
+            has_data=not pnote.endswith("낼 수 없습니다."),
+            fallback_note=pnote.replace("전실행", L["prev"]),
+        ),
+        VarianceBasisOut(
+            key="prior",
+            label=L["prior"],
+            resolved_label=ym_label(ry, rm, rkind),
+            year=ry,
+            month=rm,
+            kind=rkind,
+            has_data=not rnote.endswith("낼 수 없습니다."),
+            fallback_note=rnote.replace("전년 대비", f"{L['prior']} 대비"),
+        ),
+        VarianceBasisOut(
+            key="plan",
+            label=L["plan"],
+            resolved_label=f"{year}년 {cmp_label}" if cmp_no else "—",
+            year=year,
+            kind="plan",
+            plan_no=cmp_no,
+            has_data=cmp_has,
+            fallback_note=(
+                ""
+                if cmp_has
+                else f"{year}년 {cur_plan}의 이전 차수가 없어 전실행 대비 증감을 낼 수 없습니다."
+                if not cmp_no
+                else f"{year}년 {cmp_label} 데이터가 없어 전실행 대비 증감을 낼 수 없습니다."
+            ),
+        ),
+    ]
+    return VarianceBasisResult(
+        basis_year=year,
+        basis_month=basis_month,
+        kind="plan",
+        basis_label=f"{year}년 {cur_label}",
+        bases=bases,
+        plan_revisions=revisions,
+        default_plan_no=default_plan,
+        cur_plan_no=cur_plan,
+    )
+
+
 # ---------- 버전 데이터 읽기 ----------
 def load_cost_version(db: Session, version: str, yyyymm: int, lab_pks: set[str]) -> dict[str, dict[str, list]]:
     """cost_entries 한 버전(편성 연월 1건)을 pk → 계정 → 12개월 배열로 읽는다.
 
     연구소가 직접 추가한 행(label이 채워진 행)은 뺀다 — 고정 계정 합계에 섞이면 같은 금액이 두 번
-    세어진다(extra-rows 엔드포인트가 따로 내려주는 값이다)."""
+    세어진다(extra-rows 엔드포인트가 따로 내려주는 값이다).
+
+    **최종 시나리오**(cost_scenarios.is_final)의 최종값(원본 + 조정)이다 — 집계 · 증감분석 · 결산이 이 함수로 읽는다."""
     entries = [
         e
         for e in db.scalars(
             select(CostEntry).where(
-                CostEntry.account_code == ACCOUNT_KEY,
+                CostEntry.account_key == ACCOUNT_KEY,
                 CostEntry.version == version,
                 CostEntry.yyyymm == yyyymm,
                 CostEntry.label.is_(None),
-            )
+            ).execution_options(**{FINAL_VIEW: True})
         )
         if e.scope_code in lab_pks
     ]
@@ -282,7 +363,7 @@ def load_plan_version(db: Session, year: int, plan_no: str, lab_pks: set[str]) -
         e
         for e in db.scalars(
             select(ManagementPlanEntry).where(
-                ManagementPlanEntry.account_code == ACCOUNT_KEY,
+                ManagementPlanEntry.account_key == ACCOUNT_KEY,
                 ManagementPlanEntry.year == year,
                 ManagementPlanEntry.plan_no == plan_no,
             )
@@ -391,7 +472,8 @@ def table_inputs(
     if version == "cur":
         # 보고 있는 버전 그대로. kind=plan이면 요청한 차수를 쓴다 — 기본 차수로 풀면 P01을 달라고
         # 해도 최종 차수 표가 나간다.
-        chosen_plan = next(b.plan_no for b in resolved.bases if b.key == "plan")
+        # (경영계획을 볼 때 bases의 plan 자리는 "이전 차수"라서 cur_plan_no를 쓴다.)
+        chosen_plan = resolved.cur_plan_no or next(b.plan_no for b in resolved.bases if b.key == "plan")
         spec = (
             (basis_year, month, "plan", chosen_plan)
             if kind == "plan"

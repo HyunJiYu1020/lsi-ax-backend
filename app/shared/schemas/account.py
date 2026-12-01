@@ -21,8 +21,9 @@ class AccountOut(BaseModel):
 
     key: str
     name: str
-    data_type: str  # matrix | line_items | monthly_total
-    color: str | None = None
+    # 실적결산 2단계 매핑 단위와 그 표시 이름.
+    close_scope_kind: str = ""  # ctr | dept | lab | "" (전표매핑 안 하는 계정)
+    close_mapping_form: str = ""
     status: str  # common_codes(ACCOUNT_STATUS)의 code
     status_label: str  # 그 code의 한글명 (화면에 그대로 쓸 수 있게 서버가 풀어준다)
     owner: str = ""  # 편성 주체(담당 조직·담당자). 빈 문자열이면 아직 안 정해진 것

@@ -1,8 +1,7 @@
 """실적결산 전표매핑 — 해외연구소가 아닌 계정(시장조사비 · 생소비 …)도 매핑을 서버에 남긴다.
 
-여태 매핑 저장 경로가 `/close/overseas/mapping` 하나였고 붙일 곳(scope_key)을 연구소 목록으로
-검증했다. 그래서 다른 계정 화면은 아무 매핑도 저장할 수 없었고(연구소가 아닌 키는 404), 전표
-매핑이 전부 브라우저에만 남았다. 여기서 지키는 것:
+해외연구소 경로(`/close/overseas/mapping`)는 붙일 곳(scope_key)을 연구소 목록으로 검증하므로
+연구소가 아닌 키는 404다. 다른 계정 화면의 전표 매핑은 공용 경로로 서버에 남긴다. 여기서 지키는 것:
 
 - 계정 공용 경로(`PUT/GET /close/maps`)로 **연구소가 아닌 붙일 곳**(부서코드·계약키)을 저장한다
 - 해외연구소는 **그대로 연구소 목록으로 검증**한다(엉뚱한 키가 들어오면 막아야 한다)
@@ -13,7 +12,15 @@ import pytest
 from fastapi import HTTPException
 
 from app.accounts.overseas.endpoints import close as cl
-from app.shared.schemas.close import DeptRule, MapEdit, MapEditIn, VoucherIngestIn, VoucherLine
+from app.shared.schemas.close import (
+    AccountCriteriaIn,
+    CriteriaGroup,
+    CriterionRule,
+    MapEdit,
+    MapEditIn,
+    VoucherIngestIn,
+    VoucherLine,
+)
 
 YEAR, MONTH = 2026, 9
 MK_CODE = "53790100"  # 시장조사비 — 붙일 곳이 연구소가 아니라 부서코드다
@@ -28,7 +35,22 @@ def _line(no, code=MK_CODE, **kw):
 
 @pytest.fixture
 def seeded(db):
-    cl.put_dept_rule(DeptRule(cost_center="", account_code=MK_CODE, account_key="market", note="시장조사비"), db=db)
+    cl.put_criteria(
+        AccountCriteriaIn(
+            account_key="market",
+            groups=[
+                CriteriaGroup(
+                    rules=[
+                        CriterionRule(
+                            voucher_field="account_code", match_values=[MK_CODE],
+                            ref_table="acct", note="시장조사비",
+                        )
+                    ]
+                )
+            ],
+        ),
+        db=db,
+    )
     cl.ingest_vouchers(
         VoucherIngestIn(
             basis_year=YEAR, basis_month=MONTH, source_file="테스트.xlsx",

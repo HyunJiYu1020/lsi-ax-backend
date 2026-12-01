@@ -26,6 +26,18 @@ class VoucherLine(BaseModel):
     krw_amount: float = 0
     ref_no: str = ""
     assignment: str = ""  # ERP 지정(Assignment). 안 주면 빈 문자열
+    # ERP 전표 양식(v2)의 나머지 열. 분류 조건이 이 열로도 걸리므로 받아서 담는다 —
+    # 안 받으면 "User Name이 ~인 전표" 조건이 화면에서만 걸리고 서버는 못 본다.
+    samsung_doc_no: str = ""
+    business: str = ""
+    doc_type: str = ""
+    job_category: str = ""
+    local_currency: str = ""
+    user_name: str = ""
+    doc_date: str = ""  # "YYYY-MM-DD"
+    functional_area: str = ""
+    customer: str = ""
+    ver: str = ""
 
 
 class VoucherOut(VoucherLine):
@@ -61,6 +73,47 @@ class AccountSummaryRow(BaseModel):
     weak_count: int = 0
 
 
+class CriterionRule(BaseModel):
+    """조건 한 줄. **같은 조건(group) 안의 줄은 AND**, 조건끼리는 OR이다.
+
+    match_op 2종(equals · contains) × negate = 화면 연산자 4종(같음 · 같지 않음 · 포함 ·
+    포함하지 않음). 기준정보에서 고른 코드는 equals, 직접 입력하는 적요·거래처는 contains가 기본이다.
+
+    ref_* 는 "기준정보에서 무엇을 보고 값을 골랐는지"의 기록이고 매칭에는 쓰이지 않는다 —
+    기준정보가 나중에 바뀌어도 match_values는 그대로여서 지난 분류 기준이 흔들리지 않는다."""
+
+    voucher_field: str  # close_vouchers의 컬럼명 (cost_center · text · assignment …)
+    match_op: str = "equals"  # equals | contains
+    negate: bool = False
+    match_values: list[str] = []
+    ref_table: str = ""  # acct | dept | prod | osDrop | "" (직접 입력)
+    ref_filter_col: str = ""
+    ref_filter_text: str = ""
+    ref_filter_op: str = ""
+    ref_filter_negate: bool = False
+    note: str = ""
+
+
+class CriteriaGroup(BaseModel):
+    """조건 하나 = AND 묶음. group_no는 서버가 배열 순서로 매긴다(화면 순서가 곧 번호다)."""
+
+    rules: list[CriterionRule] = []
+
+
+class AccountCriteriaOut(BaseModel):
+    """계정 하나의 분류 조건 전체. 읽기·쓰기 모두 **계정 단위 통째로** 다룬다 —
+    조건 순서가 키라서 한 줄만 고치는 PATCH를 두면 group_no·seq가 어긋난다
+    (기준정보 표들이 '연도 전체 교체'로 저장하는 것과 같은 이유)."""
+
+    account_key: str
+    groups: list[CriteriaGroup] = []
+
+
+class AccountCriteriaIn(BaseModel):
+    account_key: str
+    groups: list[CriteriaGroup] = []
+
+
 class VoucherIngestResult(BaseModel):
     basis_year: int
     basis_month: int
@@ -72,14 +125,9 @@ class VoucherIngestResult(BaseModel):
     unclassified: int = 0
     by_account: list[AccountSummaryRow] = []
     note: str = ""
-
-
-class DeptRule(BaseModel):
-    cost_center: str = ""
-    account_code: str
-    account_key: str
-    is_shared: bool = False
-    note: str = ""
+    # 원화 금액이 비어 와서 서버가 환율(그 전기월 실적 평균)로 환산한 줄 수 / 그 달 환율이 없어 환산 못 한 줄.
+    krw_converted: int = 0
+    krw_no_rate: list[str] = []
 
 
 class MatchRuleOut(BaseModel):

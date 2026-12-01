@@ -1,16 +1,18 @@
 """증감사유 [분석 초안] — 문구 규칙과 엔드포인트 계약.
 
-이 초안은 목업 시절부터 브라우저(core.js ovRsnDraft)가 만들고 있었다. 서버로 옮긴 이유는
-services/reason_draft.py 머리말에 있고, 여기서는 **옮긴 뒤에도 같은 규칙으로 쓰는지**를 고정한다.
+서버가 초안을 쓰는 이유는 services/reason_draft.py 머리말에 있고, 여기서는 **문구 규칙**을
+고정한다.
 
 규칙을 테스트로 박아 두는 이유: 이 문장은 보고서에 그대로 실린다. 임계치 하나가 흔들리면 같은
 데이터에서 어제 있던 줄이 오늘 사라지고, 담당자는 그걸 "데이터가 바뀌었다"로 읽는다.
 """
 
 import pytest
+from sqlalchemy import select
 
 from app.accounts.overseas.services import reason_draft as rd
 from app.accounts.overseas.services.variance import compute_variance_labs, _non_labor_keys
+from app.shared.models.plan import ManagementPlanEntry
 
 BASIS_YEAR, BASIS_MONTH = 2026, 10
 # 억 단위 금액을 손으로 적지 않게 — 아래 입력들은 "몇 억"으로 읽혀야 한다.
@@ -146,8 +148,8 @@ def test_tiny_headcount_move_reads_as_unchanged():
 def test_per_head_prints_local_currency_in_thousands():
     """인당 인건비는 연구소 담당자가 읽는 값이라 현지통화 K로 쓴다(양식 단위가 K$다).
 
-    저장값은 $라 1000으로 나눠야 K다 — 화면 ovRsnDraft의 mo()에는 그 나눗셈이 빠져서 $132K를
-    "$132,000K"로 적고 있었다. 옮기면서 고친 자리이므로 숫자로 박아 둔다.
+    저장값은 $라 1000으로 나눠야 K다 — 빠뜨리면 $132K를 "$132,000K"로 적는다. 그래서 숫자로
+    박아 둔다.
     """
     assert rd.per_head_text(132_000.0, "$") == "$132K"
     assert rd.per_head_text(12_906_000.0, "INR") == "INR 12,906K"
@@ -277,8 +279,23 @@ def test_draft_is_stable_across_calls(db):
 @pytest.mark.parametrize("base_version", ["prev", "prior", "plan"])
 def test_every_base_version_produces_a_draft(db, base_version):
     """비교 기준 셋 다 초안이 나온다. 경영계획 대비는 환차를 가를 수 없어 문장이 짧아지지만
-    (인원 · 단가 분해 불가), 줄 자체가 없어지면 안 된다."""
-    out = compute_variance_labs(db, BASIS_YEAR, BASIS_MONTH, "forecast", base_version, None)
+    (인원 · 단가 분해 불가), 줄 자체가 없어지면 안 된다.
+
+    경영계획은 ★ 차수가 아니라 **데이터가 있는 차수**를 골라 넘긴다 — 이 테스트가 보려는 건
+    "경영계획 대비 초안이 나오는가"이지 어느 차수가 ★인가가 아니다. ★ 차수(예: 2026 P01)에 아직
+    금액이 없으면 서버는 404로 "데이터가 없다"고 답하는 게 맞는 동작이라, ★에 기대면 담당자가
+    ★를 옮길 때마다 이 테스트가 깨진다."""
+    plan_no = None
+    if base_version == "plan":
+        plan_no = db.scalar(
+            select(ManagementPlanEntry.plan_no)
+            .where(ManagementPlanEntry.account_key == "overseas", ManagementPlanEntry.year == BASIS_YEAR)
+            .order_by(ManagementPlanEntry.plan_no.desc())
+            .limit(1)
+        )
+        if not plan_no:
+            pytest.skip(f"{BASIS_YEAR}년 해외연구소 경영계획 금액이 있는 차수가 없다")
+    out = compute_variance_labs(db, BASIS_YEAR, BASIS_MONTH, "forecast", base_version, plan_no)
 
     labs = [r for r in out.labs if not r.is_total]
     assert all(r.reason_draft.startswith(rd.DRAFT_TAG) for r in labs)

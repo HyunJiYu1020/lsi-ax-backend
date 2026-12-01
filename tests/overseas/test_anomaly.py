@@ -16,9 +16,12 @@ from app.accounts.overseas.schemas import AnomalyRuleIn, AnomalyScanIn
 # 호출부가 안 넘기게 바뀌어도 이 파일만 통과한다.
 from app.accounts.overseas.services.anomaly_rules import COUNT_KEYS
 
-YM, BASE_YM, VER = 209901, 209812, "forecast"
+# 검사 기준월. 비교 상대(전실행)는 서버가 이 달에서 푼다 — 데이터가 없으면 앞 버전으로 물러나므로,
+# "비교할 게 없다"를 보려면 그 앞에 어떤 데이터도 없는 달이어야 한다(2001년 1월). 2099년으로 두면
+# 물러나다 지금 DB의 실제 실적을 집어 와서 급변이 걸린다.
+YM, VER = 200101, "forecast"
 
-# 저장·검사 단위는 $다(2026-11-18 단위 전환 — 그 전에는 K$였다). 이 파일의 금액은 "몇 K$인가"로
+# 저장·검사 단위는 $다. 이 파일의 금액은 "몇 K$인가"로
 # 읽는 게 업무에 가까워서, 숫자는 K$로 적고 K를 곱해 $로 넘긴다. 인력(명)·비율(%)에는 곱하지 않는다.
 K = 1000
 
@@ -105,8 +108,8 @@ def test_missing_reason_marks_the_same_cell_as_the_jump():
 
     화면은 month도 months도 없는 지적을 행 테두리로 그린다(core.js ovModFlags). 그 표시는
     "행이 통째로 새것"(전실행에 없던 항목)이라는 뜻으로 쓰기로 한 자리라, 칸을
-    짚을 수 있는 지적까지 행으로 그리면 담당자가 어디를 고쳐야 하는지 알 수 없다.
-    빈 양식을 그대로 올렸을 때 사유 누락 29건이 행을 통째로 칠해서 신규 행처럼 보인 적이 있다.
+    짚을 수 있는 지적까지 행으로 그리면 담당자가 어디를 고쳐야 하는지 알 수 없다(빈 양식을 그대로
+    올렸을 때 사유 누락이 행을 통째로 칠하면 신규 행처럼 보인다).
     """
     vals, base = {"travel": [10 * K] * 11 + [60 * K]}, {"travel": [10 * K] * 12}
     out = _detect(vals, base, reasons={})
@@ -270,6 +273,42 @@ def test_scan_overrides_do_not_save(db):
     assert _rules(db)["jump"].pct == before  # 저장된 기준은 그대로
 
 
+def test_scan_compares_jump_with_the_prev_version_the_server_resolves(db):
+    """급변의 비교 상대는 **전실행**(직전 버전)이고 서버가 푼다 — 문구가 "전실행 대비"다.
+
+    - 속보의 전실행 = 전월 실적. 전월 **속보**와 비교하면 안 된다(경고 문구가 "전실행 대비"다).
+    - 실적의 전실행 = **같은 달** 속보. 전월 실적이 아니다(확정 전 이상 건수가 그렇게 셌다).
+    데이터는 이 테스트 안에서만 만들고 롤백된다(2098-12 · 2099-01, 실제 행과 겹치지 않는 달).
+    """
+    from app.accounts.overseas.services.entries import bulk_upsert_cost_entries
+
+    bulk_upsert_cost_entries(db, [
+        ("DSRA", "actual", "travel", 209812, [12 * K] * 12),    # 전월 실적 — 이번 값과 같다
+        ("DSRA", "forecast", "travel", 209812, [1 * K] * 12),   # 전월 속보 — 12배 차이
+        ("DSRA", "forecast", "travel", 209901, [1 * K] * 12),   # 같은 달 속보 — 12배 차이
+    ])
+    db.flush()
+
+    fc = _scan(db, yyyymm=209901, version="forecast")
+    assert fc.base_label == "98.12 실적", fc.base_label
+    assert not any(s.startswith("급변") for s in fc.skipped), fc.skipped
+    assert [f for f in fc.findings if f.rule == "jump"] == [], "속보가 전월 속보와 비교됐다"
+
+    ac = _scan(db, yyyymm=209901, version="actual")
+    assert ac.base_label == "99.01 속보", ac.base_label
+    assert [f for f in ac.findings if f.rule == "jump"], "실적이 같은 달 속보와 비교되지 않았다"
+
+
+def test_scan_ignores_a_base_the_caller_sends(db):
+    """예전 화면·챗봇이 보내던 base_yyyymm · base_version은 더는 쓰지 않는다 — 보내도 무시된다
+    (비교 상대를 두 곳에서 정하면 또 갈린다)."""
+    r = ov.scan_anomalies(AnomalyScanIn(**{
+        "lab_pk": "DSRA", "version": VER, "yyyymm": YM, "vals": {"travel": [12 * K] * 12},
+        "base_yyyymm": 202609, "base_version": "forecast",
+    }), db=db)
+    assert r.base_label == "" and any(s.startswith("급변") for s in r.skipped), r
+
+
 def test_scan_rejects_unknown_lab_or_version(db):
     """없는 연구소·버전으로는 검사하지 않는다(조용히 빈 결과를 주면 이상 없음으로 읽힌다)."""
     with pytest.raises(HTTPException):
@@ -363,8 +402,8 @@ def test_analysis_prev_column_must_match_our_base():
     """증감분석의 전실행 열은 연구소가 전월 파일을 보고 옮겨 적는 칸이라, 본사 값과 어긋나면
     비교 기준 자체가 다른 것이다.
 
-    비교 상대는 **전실행(직전 버전)**이고 급변 검사가 쓰는 전월 속보(base_vals)와 다른 값이다 —
-    그래서 analysis_bases로 따로 받는다(서버가 resolve_bases로 풀어 넣는다).
+    비교 상대는 **전실행(직전 버전)**이다 — 급변(base_vals)과 같은 버전이지만 연구소 단위(파트 합)로
+    읽어서 analysis_bases로 따로 받는다(서버가 resolve_bases로 풀어 넣는다).
     """
     prev = {"sal": [10 * K] * 12}  # 본사 전실행 합계 120K$
     same = _detect({}, analysis={"sal": {"y": {"prev": 120 * K}, "m": {}}}, abases={"prev": prev})

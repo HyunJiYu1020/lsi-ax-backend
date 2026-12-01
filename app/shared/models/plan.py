@@ -33,6 +33,10 @@ class ManagementPlanVersion(Base):
         Boolean, default=False, comment="그 연도의 경영계획 대비 비교 기준이 되는 공식 버전인지"
     )
     finalized_at: Mapped[date | None] = mapped_column(Date, comment="확정일")
+    reopened_at: Mapped[date | None] = mapped_column(Date, comment="확정됐다가 작성 중으로 돌아간 날 (마지막 한 번)")
+    compare_plan_no: Mapped[str | None] = mapped_column(
+        String(4), comment="이 차수를 볼 때 전실행으로 비교할 같은 해 이전 차수 (NULL이면 바로 앞 차수)"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="최초 생성 시각"
     )
@@ -43,6 +47,45 @@ class ManagementPlanVersion(Base):
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
 
 
+class ManagementPlanAccountStatus(Base):
+    """경영계획 버전 × 계정의 "계정 확정" 상태. 속보·실적의 version_account_status와 같은 층이고,
+    가리키는 버전만 다르다 — 경영계획 버전은 versions가 아니라 management_plan_versions(year+plan_no)에
+    살기 때문에 그 복합 키를 그대로 FK로 받는다(그래서 테이블을 따로 둔다).
+
+    왜 서버에 두나: 담당자 19명이 각자 자기 계정을 확정하고 전부 완료돼야 버전을 확정한다 —
+    여럿이 같이 보는 값이라 브라우저에 두면 옆자리에서 다른 상태가 보이고 저장소를 지우면 사라진다.
+
+    행이 없으면 "작성 중"이다 — 계정 19개 × 버전마다 미리 행을 만들지 않는다."""
+
+    __tablename__ = "management_plan_account_status"
+    __table_args__ = (
+        UniqueConstraint("year", "plan_no", "account_key", name="uq_management_plan_account_status_key"),
+        CheckConstraint("status IN ('drafting', 'done')", name="ck_management_plan_account_status_status"),
+        ForeignKeyConstraint(
+            ["year", "plan_no"],
+            ["management_plan_versions.year", "management_plan_versions.plan_no"],
+            ondelete="CASCADE",
+        ),
+        {"comment": "경영계획 버전×계정의 계정 확정 상태·확정 일시·확정 당시 단서(note). 행이 없으면 작성 중."},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    year: Mapped[int] = mapped_column(SmallInteger, comment="management_plan_versions.year")
+    plan_no: Mapped[str] = mapped_column(String(4), comment="management_plan_versions.plan_no")
+    account_key: Mapped[str] = mapped_column(String(32), comment="accounts.key (overseas, dep, outsource ...)")
+    status: Mapped[str] = mapped_column(String(10), default="drafting", comment="drafting(작성 중) | done(완료)")
+    confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), comment="완료로 바꾼 시각. 작성중으로 되돌리면 NULL로 지운다"
+    )
+    note: Mapped[str] = mapped_column(
+        String(200), default="", comment='확정 당시 단서 (예: "미업로드 2개 포함 확정"). 작성중으로 되돌리면 비운다'
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+    )
+    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 바꾼 사용자 (users.id)")
+
+
 class ManagementPlanEntry(Base):
     """계정×행×비용항목×경영계획버전의 헤더 한 장. cost_entries와 같은 구조로, "편성 시점" 역할을
     yyyymm 대신 year+plan_no가 맡는다. 실제 월별 금액은 이 헤더를 FK로 참조하는
@@ -51,7 +94,7 @@ class ManagementPlanEntry(Base):
     __tablename__ = "management_plan_entries"
     __table_args__ = (
         UniqueConstraint(
-            "account_code", "scope_code", "category_code", "year", "plan_no",
+            "account_key", "scope_code", "category_code", "year", "plan_no",
             name="uq_management_plan_entries_account_scope_category_year_plan",
         ),
         ForeignKeyConstraint(
@@ -63,7 +106,7 @@ class ManagementPlanEntry(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     year: Mapped[int] = mapped_column(SmallInteger, comment="management_plan_versions.year")
     plan_no: Mapped[str] = mapped_column(String(4), comment="management_plan_versions.plan_no")
-    account_code: Mapped[str] = mapped_column(
+    account_key: Mapped[str] = mapped_column(
         String(32), ForeignKey("accounts.key"), comment='accounts.key ("overseas", "dep", ...) — 가장 큰 분류'
     )
     scope_code: Mapped[str] = mapped_column(

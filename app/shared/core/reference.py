@@ -31,7 +31,7 @@ _RE_MONTHLY = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(forecast|actual)$")
 _RE_PLAN = re.compile(r"^(\d{4})-plan-(\d{1,2})$")
 
 # 버전별로 따로 두는 표(부서코드·PLM 과제)의 모델과 키 칼럼.
-# 표 이름은 **한 벌만 쓴다** — 이력(ref_change_logs.table_key)과 DB 제약, 이 dict가 같은 글자를
+# 표 이름은 **한 벌만 쓴다** — 이력(mst_change_logs.table_key)과 DB 제약, 이 dict가 같은 글자를
 # 쓴다 — 내부에서만 "prod"를 쓰다가 이력에 넘길 때 "product"로 바꾸면 KeyError가 난다.
 VERSIONED = {
     "dept": (RefDeptCode, "code"),
@@ -97,7 +97,7 @@ def replace_cost_elements(
     """그 연도 계정표를 전체 교체한다. 이미 만든 버전의 스냅샷은 건드리지 않는다 —
     "저장하면 이후에 만드는 버전부터 반영"이 화면 안내문이고 그게 공통 RULE이다.
 
-    바뀐 내용은 이력으로 남긴다(ref_change_logs) — 계정명이 언제부터 이랬는지, 엑셀 한 번에 표가
+    바뀐 내용은 이력으로 남긴다(mst_change_logs) — 계정명이 언제부터 이랬는지, 엑셀 한 번에 표가
     통째로 갈렸는지를 나중에 물어보기 때문이다."""
     before = snapshot("cost_element", cost_elements(db, year))
     db.execute(delete(RefCostElement).where(RefCostElement.year == year))
@@ -113,9 +113,25 @@ def replace_cost_elements(
             a3=str(r.get("a3") or "").strip(),
             a4=str(r.get("a4") or "").strip(),
             name=str(r.get("name") or "").strip(),
+            account_key=str(r.get("account_key") or "").strip(),
         )
         for i, r in enumerate(rows)
     ]
+    # 같은 code가 두 줄 있을 수 있다(53450300은 기계장치 Class와 신규투자 기본계정으로 두 번 나온다).
+    # 그 두 줄의 대상계정이 다르면 "이 코드는 어느 계정인가"에 답이 둘이 되어 조회하는 쪽이 모순을
+    # 본다 — UNIQUE로는 막을 수 없으니(코드 중복 자체는 허용해야 한다) 여기서 거부한다.
+    by_code: dict[str, set[str]] = {}
+    for row in saved:
+        if row.code and row.account_key:
+            by_code.setdefault(row.code, set()).add(row.account_key)
+    clash = {c: sorted(k) for c, k in by_code.items() if len(k) > 1}
+    if clash:
+        detail = " · ".join(f"{c} → {', '.join(k)}" for c, k in sorted(clash.items()))
+        raise HTTPException(
+            400,
+            f"같은 Cost Elem.에 대상계정이 둘 이상입니다: {detail}. "
+            "같은 코드가 여러 줄 있어도 대상계정은 하나여야 합니다.",
+        )
     db.add_all(saved)
     db.flush()
     log_change(db, "cost_element", before, snapshot("cost_element", saved), scope=str(year), how=how, actor=actor, note=note)
@@ -170,6 +186,9 @@ def cost_elements_of_version(db: Session, v: VersionRef) -> list[RefCostElementS
             a3=r.a3,
             a4=r.a4,
             name=r.name,
+            # 대상계정도 같이 떠야 한다 — 연중에 코드→계정 대응이 바뀌면 확정된 버전은 그때 대응을
+            # 유지해야 지난달 보고 숫자가 소급해서 흔들리지 않는다.
+            account_key=r.account_key or "",
         )
         for r in cost_elements(db, src_year)
     ]
@@ -272,6 +291,7 @@ PLM_FIELDS = {
 def _dept_row(v: VersionRef, r: dict) -> RefDeptCode:
     vals = {db_col: str(r.get(k) or "").strip() for k, db_col in DEPT_FIELDS.items()}
     rep = str(r.get("rep") or "").strip().upper()
+    shared = str(r.get("shared") or "").strip().upper()
     state = str(r.get("state") or "").strip()
     return RefDeptCode(
         basis_year=v.year,
@@ -280,6 +300,8 @@ def _dept_row(v: VersionRef, r: dict) -> RefDeptCode:
         # 대표코드는 화면에서 "Y"/"N"이지만 업로드 엑셀에는 "Yes"·"대표"·1도 온다 — 첫 글자만 본다
         # (프런트 refNorm과 같은 규칙).
         is_rep=rep[:1] == "Y" or rep in ("1", "TRUE", "O", "대표"),
+        # 공용 여부도 같은 규칙으로 읽는다 — 업로드 엑셀에 "Y"·"공용"·1이 섞여 온다.
+        is_shared=shared[:1] == "Y" or shared in ("1", "TRUE", "O", "공용"),
         state="폐기" if state == "폐기" else "사용",
         **vals,
     )
@@ -378,16 +400,15 @@ def replace_versioned_rows(
 # 표마다 "행을 가리키는 키"와 "비교할 칸"이 다르다. 키는 담당자가 표에서 행을 찾는 방법과 같아야
 # 한다(부서코드 · 과제코드 · device) — 서버 id로 남기면 이력을 읽는 사람이 어느 행인지 모른다.
 CHANGE_SPECS = {
-    "cost_element": ("code", ("gb", "code", "a1", "a2", "a3", "a4", "name")),
+    "cost_element": ("code", ("gb", "code", "a1", "a2", "a3", "a4", "name", "account_key")),
     "asset_class": ("asset_class", ("asset_class", "class_text", "code", "name")),
     "dept": ("code", ("code", "job_category", "name", "budget_unit", "team_s", "team_m", "team_l",
-                      "functional_area", "fam3", "is_rep", "state", "updated_on")),
+                      "functional_area", "fam3", "is_rep", "is_shared", "state", "updated_on")),
     "plm": ("task_code", ("task_code", "product", "name", "nickname", "status", "plan_start", "plan_end",
                           "stage", "target_type", "target_subtype", "stage_start", "stage_end",
                           "project_manager", "project_leader", "owner", "created_on")),
     "product": ("device", ("device", "yyyy", "sel_code", "section", "sale_device", "gr_device",
                            "fam1_code", "fam2_code", "fam3_code", "fam4_code")),
-    "close_dept_rule": ("_cc_acct", ("cost_center", "account_code", "account_key", "is_shared", "note")),
 }
 # 표 이름 → 화면에서 부르는 이름. 요약 문장에 그대로 들어간다.
 CHANGE_LABELS = {
@@ -402,8 +423,6 @@ def snapshot(table: str, rows: list) -> list[dict]:
     out = []
     for r in rows:
         d = {f: getattr(r, f) for f in fields}
-        if table == "close_dept_rule":
-            d["_cc_acct"] = f"{d['cost_center']}|{d['account_code']}"
         out.append({k: ("" if v is None else v) for k, v in d.items()})
     return out
 

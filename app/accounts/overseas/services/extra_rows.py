@@ -16,6 +16,7 @@ from app.shared.core import row_match
 from app.shared.core.values import n
 from app.accounts.overseas.models import OverseasLab
 from app.shared.core.periods import ym_month, ym_year
+from app.db.session import FINAL_VIEW
 from app.shared.models.common import CostEntry, CostEntryDetail
 from app.accounts.overseas.schemas import ExtraRowIn, ExtraRowOut
 from app.accounts.overseas.services.entries import entry_months_bulk
@@ -60,7 +61,7 @@ def months_by_category(db: Session, lab_pk: str, version: str, yyyymm: int) -> d
     lab_pk가 ALL_SCOPE면 전체 연구소를 계정별로 합산한다(집계 화면의 파생 행이 쓰는 범위) —
     비율은 연구소별로 따로 계산해서 더하면 뜻이 없어지므로, 재료를 먼저 다 더한 뒤 계산해야 한다."""
     stmt = select(CostEntry).where(
-        CostEntry.account_code == ACCOUNT_KEY,
+        CostEntry.account_key == ACCOUNT_KEY,
         CostEntry.version == version,
         CostEntry.yyyymm == yyyymm,
         CostEntry.is_derived.is_(False),
@@ -75,7 +76,8 @@ def months_by_category(db: Session, lab_pk: str, version: str, yyyymm: int) -> d
         stmt = stmt.where(
             CostEntry.scope_code.in_(summable_pks(db, f"{ym_year(yyyymm):04d}-{ym_month(yyyymm):02d}"))
         )
-    entries = list(db.scalars(stmt))
+    # 파생 행의 재료는 확정 버전의 최종값이다(집계 화면이 쓰는 값).
+    entries = list(db.scalars(stmt.execution_options(**{FINAL_VIEW: True})))
     months_by_entry = entry_months_bulk(db, entries)
     out: dict[str, list[float]] = {}
     for e in entries:
@@ -220,20 +222,25 @@ def read_extra_rows(
     version: str | None = None,
     lab_pk: str | None = None,
     rate: list[float] | None = None,
+    values: str = "final",
 ) -> list[ExtraRowOut]:
-    """추가 행 목록. rate(원/$ 월별)를 주면 **파생 행만** 원화로 계산해서 돌려준다 —
+    """추가 행 목록. values는 entry_months_bulk와 같다 — 기본은 최종(원본 + 조정)이고, 취합 화면이
+    원본 칸을 그릴 때만 orig를 준다. rate(원/$ 월별)를 주면 **파생 행만** 원화로 계산해서 돌려준다 —
     재료를 환산한 뒤 계산식을 평가하므로(scale_materials) 금액 행은 원화가 되고 비율 행은
     그대로 남는다. 원시 행의 v는 손대지 않는다($로 저장된 값이고, 환산은 호출부가 한다)."""
     stmt = select(CostEntry).where(
-        CostEntry.account_code == ACCOUNT_KEY, CostEntry.label.is_not(None), CostEntry.yyyymm == yyyymm,
+        CostEntry.account_key == ACCOUNT_KEY, CostEntry.label.is_not(None), CostEntry.yyyymm == yyyymm,
     )
     if version:
         stmt = stmt.where(CostEntry.version == check_version(version))
     if lab_pk:
         stmt = stmt.where(CostEntry.scope_code == check_lab_pk(db, lab_pk, allow_all=True))
 
+    # 최종(기본)은 최종 시나리오의 행, 원본(orig)은 원본(ORG)의 행 — 취합 화면만 원본을 본다.
+    if values == "final":
+        stmt = stmt.execution_options(**{FINAL_VIEW: True})
     entries = list(db.scalars(stmt))
-    months_by_entry = entry_months_bulk(db, entries)
+    months_by_entry = entry_months_bulk(db, entries, values)
     # 파일에 적혀 온 1Q~4Q·연간(QUARTER·YEAR 디테일). 고정 계정과 같은 이유로 월 합 대신 이 값을
     # 그대로 보여줘야 해서 함께 내려준다 — 추가 행의 QUARTER·YEAR 디테일은 업로드가 per를 보냈을
     # 때만 생기므로(resync 없음), 있으면 곧 "연구소가 직접 적은 값"이다.
@@ -392,7 +399,7 @@ def block_duplicate_label(db: Session, body: ExtraRowIn, existing: CostEntry | N
             e
             for e in db.scalars(
                 select(CostEntry).where(
-                    CostEntry.account_code == ACCOUNT_KEY,
+                    CostEntry.account_key == ACCOUNT_KEY,
                     CostEntry.scope_code == body.lab_pk,
                     CostEntry.version == body.version,
                     CostEntry.yyyymm == body.yyyymm,

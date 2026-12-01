@@ -37,7 +37,7 @@ def match_candidates(db: Session, yyyymm: int, version: str | None) -> list[dict
     ]
 
     stmt = select(CostEntry).where(
-        CostEntry.account_code == ACCOUNT_KEY,
+        CostEntry.account_key == ACCOUNT_KEY,
         CostEntry.label.is_not(None),
         CostEntry.yyyymm == yyyymm,
         CostEntry.is_derived.is_(False),

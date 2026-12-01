@@ -54,14 +54,13 @@ async def request_context(request: Request, call_next):  # type: ignore[no-untyp
 
     같은 dict를 요청 scope에도 걸어 둔다 — **미처리 500은 이 미들웨어 바깥**(Starlette의
     ServerErrorMiddleware)에서 처리되기 때문이다. 그래서 아래 finally가 ContextVar를 되돌린
-    뒤에야 핸들러가 돌고, ContextVar만 믿으면 500 로그의 요청 정보가 전부 비어 버린다
-    (실제로 그렇게 비어서 찾아낸 자리다). scope는 같은 요청 내내 같은 객체라 살아남는다.
+    뒤에야 핸들러가 돌고, ContextVar만 믿으면 500 로그의 요청 정보가 전부 비어 버린다.
+    scope는 같은 요청 내내 같은 객체라 살아남는다.
 
     요청 본문도 여기서 같이 읽어 둔다. 400 하나를 재현하려면 "어떤 값을 보냈나"가 거의 항상
     필요한데, 예외 핸들러에서 읽으려 하면 그때는 receive가 이미 소진돼 있어 500에서는 빈 값이
     나온다. 미들웨어에서 읽는 건 안전하다 — Starlette의 BaseHTTPMiddleware가 dispatch에
-    넘기는 request는 _CachedRequest라, 여기서 읽은 본문을 아래 엔드포인트에 그대로 재생해 준다
-    (그래서 "미들웨어에서 body를 읽으면 요청이 멈춘다"는 옛 제약은 이제 해당하지 않는다)."""
+    넘기는 request는 _CachedRequest라, 여기서 읽은 본문을 아래 엔드포인트에 그대로 재생해 준다."""
     started = time.monotonic()
     ctx = {
             "trace_id": uuid.uuid4().hex[:32],

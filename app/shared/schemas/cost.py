@@ -10,7 +10,7 @@ class CostEntryValueIn(BaseModel):
     - 커스텀 열 값: col_name!="" (q1~q4/annual 제외) · year=month=0
     """
 
-    account_code: str
+    account_key: str
     scope_code: str
     category_code: str
     yyyymm: int  # 편성 기준 연월 YYYYMM 6자리 정수 (예: 202609)
@@ -25,7 +25,7 @@ class CostEntryValueIn(BaseModel):
 
 
 class CostEntryOut(BaseModel):
-    account_code: str
+    account_key: str
     scope_code: str
     category_code: str
     yyyymm: int

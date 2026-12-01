@@ -73,8 +73,8 @@ class ErrorLog(Base):
 
     log4j 방식으로 적는다: 전역 예외 핸들러만이 아니라 `logger.warning()`/`logger.error()` 호출을
     DBLogHandler(shared/core/logging_db.py)가 가로채 저장한다. 그래서 미처리 500뿐 아니라
-    **의도적으로 거절한 4xx도 남는다** — 500만 적으면 저장이 400으로 조용히 거부되는 사고가
-    로그에 아무 흔적도 남기지 않는다."""
+    **의도적으로 거절한 4xx도 남는다** — 500만 적으면 저장이 400으로 조용히 거부돼도
+    로그에 아무 흔적도 남지 않는다."""
 
     __tablename__ = "error_logs"
     __table_args__ = {

@@ -40,14 +40,17 @@ _V_DESC = '버전 키 — "YYYY-MM-forecast" · "YYYY-MM-actual" · "YYYY-plan-N
 
 
 def _cost_row(r) -> CostElementRow:
-    return CostElementRow(gb=r.gb, code=r.code, a1=r.a1, a2=r.a2, a3=r.a3, a4=r.a4, name=r.name)
+    return CostElementRow(
+        gb=r.gb, code=r.code, a1=r.a1, a2=r.a2, a3=r.a3, a4=r.a4, name=r.name,
+        account_key=r.account_key or "",
+    )
 
 
 def _dept_row(r) -> DeptCodeRow:
     return DeptCodeRow(
         code=r.code, job=r.job_category, name=r.name, bu=r.budget_unit, team=r.team_s, t2=r.team_m,
         t3=r.team_l, fa=r.functional_area, fam3=r.fam3, upd=r.updated_on,
-        rep="Y" if r.is_rep else "N", state=r.state,
+        rep="Y" if r.is_rep else "N", shared="Y" if r.is_shared else "N", state=r.state,
     )
 
 

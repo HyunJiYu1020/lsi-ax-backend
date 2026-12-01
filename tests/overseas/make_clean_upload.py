@@ -5,7 +5,7 @@
 사람이 손으로 하면 매달 다시 해야 한다.
 
 기준 9개를 다 통과하려면 이렇게 적어야 한다:
-  급변 · 전실행에 없던 값 · 단위(배수) → 월 값을 **전월 속보와 똑같이**(변동 0)
+  급변 · 전실행에 없던 값 · 단위(배수) → 월 값을 **전실행과 똑같이**(변동 0)
   빈칸                        → 리프 계정 36개의 12개월을 전부 채운다(0도 숫자로 적는다)
   기간 합                      → 1Q~4Q · 연간 칸을 월 합과 정확히 같게
   합계 불일치                  → 소계 · 합계 행을 하위 합과 정확히 같게
@@ -25,11 +25,11 @@
     .venv/bin/python -m tests.overseas.make_clean_upload --lab DSRA --basis 2026-10
     .venv/bin/python -m tests.overseas.make_clean_upload --out ~/Desktop
 
-급변 · 단위 의심이 쓰는 비교 기준은 **전월 속보**다(속보 11월을 보고 있으면 속보 10월.
-core.js ovYyyymmPrevForecast와 같은 규칙) — 그래서 비용 시트의 월 값은 전월 속보를 그대로 베낀다.
-증감분석 시트의 세 열은 그것과 **다른 상대**를 본다(위 기준 목록 참고): 경영계획과 전실행(= 직전
-버전 · 실적 M-1)이다. 그래서 **올릴 때 화면에 띄워 둔 버전**과 --basis가 같아야 한다 — 다르면
-비교 상대가 전부 달라져서 급변과 증감분석 대조가 같이 뜬다.
+급변 · 단위 의심이 쓰는 비교 기준은 **전실행**(직전 버전 — 속보 11월이면 실적 10월)이고 서버가
+푼다(anomaly_rules.resolved_bases). 그래서 비용 시트의 월 값은 그 전실행을 그대로 베낀다
+(경고 문구가 "전실행 대비"다 — 전월 속보가 아니다). 증감분석 시트의
+전실행 열도 같은 버전을 본다. 그래서 **올릴 때 화면에 띄워 둔 버전**과 --basis가 같아야 한다 —
+다르면 비교 상대가 전부 달라져서 급변과 증감분석 대조가 같이 뜬다.
 
 파트가 나뉜 연구소(SARC)는 증감분석이 연구소 전체 기준이라(파트 합) 세 열의 상대도 파트를
 합쳐서 읽는다 — 검증과 같은 함수(anomaly_rules.scan_pks)를 쓴다. 다만 비용 시트는 한 장만
@@ -47,6 +47,7 @@ from app.accounts.overseas.endpoints.collect import months_by_category
 from app.accounts.overseas.services.anomaly_rules import scan_pks
 from app.accounts.overseas.services.versions import load_basis, resolve_bases
 from app.db.session import SessionLocal
+from app.shared.core.periods import yyyymm
 from tests.overseas.test_upload_to_grid import HDR, MONTHS, _xlsx
 
 # 파일에 적을 소계·합계 행. GROUP_CALC 전부가 아니라 양식에 실제로 있는 것만 넣는다 —
@@ -72,16 +73,16 @@ def _k(v, key="x"):
 
 def build(lab: str, basis: str, out_dir: Path) -> Path:
     y, m = basis.split("-")
-    # 화면이 업로드 검증의 비교 상대로 쓰는 버전·연월 — **전월 속보**다(core.js ovYyyymmPrevForecast).
-    pm = int(m) - 1
-    base_ym = (int(y) - 1) * 100 + 12 if pm < 1 else int(y) * 100 + pm
     db = SessionLocal()
     try:
-        base = months_by_category(db, lab, "forecast", base_ym)
-        # 증감분석 세 열의 상대. 검증과 **같은 층**에서 읽는다(여기서 베껴 계산하지 않는다).
-        # 파트가 나뉜 연구소는 파트를 합쳐서 본다 — 증감분석이 연구소 단위 시트라서다.
+        # 급변 · 단위 의심의 비교 상대와 증감분석 세 열의 상대. 검증과 **같은 층**에서 읽는다
+        # (여기서 베껴 계산하지 않는다). 파트가 나뉜 연구소는 증감분석이 연구소 단위 시트라 파트를
+        # 합쳐서 본다.
         pks = set(scan_pks(db, lab, True))
         by_key = {b.key: b for b in resolve_bases(db, int(y), int(m), "forecast").bases}
+        prev = by_key["prev"]
+        base_ym = yyyymm(prev.year, prev.month)
+        base = months_by_category(db, lab, prev.kind, base_ym) if prev.has_data else {}
 
         def basis_months(key: str, what: str) -> dict:
             b = by_key.get(key)
@@ -108,7 +109,7 @@ def build(lab: str, basis: str, out_dir: Path) -> Path:
         db.close()
     if not base:
         raise SystemExit(
-            f"{lab}의 전월 속보({base_ym}) 값이 DB에 없다 — 비교 기준이 없으면 급변·전실행에 없던"
+            f"{lab}의 전실행({prev.resolved_label}) 값이 DB에 없다 — 비교 기준이 없으면 급변·전실행에 없던"
             " 값을 통과했다고 말할 수 없다. --basis를 데이터가 있는 달로 바꿀 것."
         )
 
@@ -177,7 +178,7 @@ def build(lab: str, basis: str, out_dir: Path) -> Path:
     path = out_dir / f"해외연구소_{lab}_M{str(y)[2:]}{int(m):02d}A_검증통과.xlsx"
     _xlsx(path, [cost, rsn, outs])
     print(f"만들었다: {path}")
-    print(f"  연구소 {lab} · 올릴 화면 버전 {basis} 속보 · 급변 비교 기준 {base_ym} 속보(전월 속보)")
+    print(f"  연구소 {lab} · 올릴 화면 버전 {basis} 속보 · 급변 비교 기준 {prev.resolved_label}(전실행)")
     print(f"  증감분석 PLAN 열 = 경영계획 {by_key['plan'].resolved_label}"
           f" · M####A 열 = 전실행 {by_key['prev'].resolved_label} · 당월 열 = 이 파일의 비용 시트")
     print(f"  리프 계정 {len(leaves)}개 + 소계 {len(rows) - len(leaves)}개 · 증감분석 {len(a_rows)}행 · 외주용역 1행")

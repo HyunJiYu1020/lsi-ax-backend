@@ -13,7 +13,7 @@
 
 from sqlalchemy.orm import Session
 
-from app.shared.models.close import CloseDeptRule
+from app.shared.models.close import CloseAccountCriterion
 from app.shared.models.reference import (
     RefAssetClass,
     RefCostElement,
@@ -97,16 +97,16 @@ PLM_TASKS: list[dict[str, str]] = [
     {"plm": "S6E3HA-L01", "prod": "DISPLAY DRIVER IC", "name": "S6E3HA-L01", "nick": "Aurora", "st": "지연완료", "ps": "2025-04-01", "pe": "2026-09-30", "stg": "CS", "ty": "LSI", "ty2": "DDI", "ss": "2025-04-01", "se": "2026-10-31", "pm": "서준영 (jy.seo)", "pl": "신동혁 (dh.shin)", "own": "신동혁(dh.shin)", "cr": "2025-03-17"},
 ]
 
-# 전표 계정 자동 분류 기준정보(close_dept_rules) — (부서코드 × 비용계정) → 19개 계정 중 하나.
+# 1단계 전표 분류 조건(close_account_criteria) — "어떤 전표가 이 계정인가".
 # 비어 있으면 적재한 전표가 **전부 미분류**로 떨어져서, 1단계 계정별 요약과 챗봇은 "이 달 결산은
-# 아무 계정에도 안 붙었다"로 보인다(화면은 자기 코드 표로 따로 분류하니 화면만 정상으로 보인다 —
+# 아무 계정에도 안 붙었다"로 보인다(화면은 자기 조건 표로 따로 분류하니 화면만 정상으로 보인다 —
 # 그 어긋남이 이 표가 비어 있다는 걸 가장 늦게 알게 만든다).
 #
-# cost_center를 빈 문자열로 둔 행은 "그 비용계정 전체"를 뜻한다. 해외연구소는 같은 ERP 계정이
-# 국내 부서에서도 나오기 때문에 부서코드까지 봐야 하고, 그 행은 연구소 부서코드가 확정된 뒤에
-# 넣는다(지금 추측으로 넣으면 국내 비용이 해외연구소로 붙는다).
-# (account_code, account_key, note)
-CLOSE_DEPT_RULES: list[tuple[str, str, str]] = [
+# 한 코드 = 한 조건(group)이고 조건끼리는 OR이다. 부서코드까지 같이 봐야 하는 예외는 같은 group에
+# 줄을 더해 AND로 적는다 — 해외연구소는 같은 ERP 계정이 국내 부서에서도 나오기 때문에 그렇게 적어야
+# 하고, 그 조건은 연구소 부서코드가 확정된 뒤에 넣는다(지금 추측으로 넣으면 국내 비용이 해외로 붙는다).
+# (비용계정 코드, 계정 key, 설명)
+CRITERIA_SEED: list[tuple[str, str, str]] = [
     ("53790100", "market", "조사비-시장조사"),
     ("53810100", "cae", "CAE 사용료"),
     ("53720100", "outsource", "위탁용역비(화면 예시 코드)"),
@@ -210,12 +210,29 @@ def seed_reference(db: Session) -> dict[str, int]:
         db.add_all(RefProduct(**ver, **r) for r in PRODUCTS)
         made["products"] = len(PRODUCTS)
 
-    if not db.query(CloseDeptRule).count():
-        db.add_all(
-            CloseDeptRule(cost_center="", account_code=code, account_key=key, note=note)
-            for code, key, note in CLOSE_DEPT_RULES
-        )
-        made["close_dept_rules"] = len(CLOSE_DEPT_RULES)
+    if not db.query(CloseAccountCriterion).count():
+        # 코드마다 별개 조건(group_no)이다 — 조건끼리는 OR이므로 어느 하나만 맞으면 그 계정이 된다.
+        # group_no는 **계정 안에서** 0부터다(UNIQUE가 account_key+group_no+seq라 전역 번호를 쓰면
+        # 깨지지는 않지만 조건 번호가 띄워져서 화면이 "조건 1, 조건 5"처럼 보인다).
+        per_account: dict[str, int] = {}
+        rows = []
+        for code, key, note in CRITERIA_SEED:
+            g = per_account.get(key, 0)
+            per_account[key] = g + 1
+            rows.append(
+                CloseAccountCriterion(
+                    account_key=key,
+                    group_no=g,
+                    seq=0,
+                    voucher_field="account_code",
+                    match_op="equals",
+                    match_values=[code],
+                    ref_table="acct",
+                    note=note,
+                )
+            )
+        db.add_all(rows)
+        made["close_account_criteria"] = len(CRITERIA_SEED)
 
     # 기준 버전의 계정표 스냅샷도 같이 박아 둔다. 조회 시점에 자동으로 만들어지긴 하지만(첫
     # GET이 만든다), 시드 직후 DB를 들여다보는 사람에게 "이 버전은 어느 계정표를 보는가"가

@@ -1,9 +1,8 @@
 """19개 비용계정 레지스트리(대시보드 카드) 조회·수정.
 
-accounts·account_steps·account_progress 테이블은 처음부터 있었지만 이 엔드포인트가 없어서,
-대시보드의 계정 상태·비고·진행 단계를 읽거나 저장할 방법이 아예 없었다(해외연구소 단계만
-/overseas/step으로 따로 열려 있었다). 그래서 "어느 계정이 아직 미제출이야?" 같은 질문에 챗봇이
-답할 수 없었고, 화면이 상태를 고쳐도 서버에 남지 않았다.
+대시보드의 계정 상태·비고·진행 단계(accounts·account_steps·account_progress)를 읽고 저장하는
+경로다. 이게 있어야 "어느 계정이 아직 미제출이야?" 같은 질문에 챗봇이 답하고, 화면이 고친
+상태가 서버에 남는다(해외연구소 단계는 /overseas/step으로도 열려 있다).
 
 단계(account_steps)는 계정마다 개수·이름이 다르고 account_progress.current_step_order가
 복합 FK로 "그 계정에 실제로 있는 단계"만 가리키도록 강제돼 있다 — 그래서 단계 이동은 그 계정에
@@ -64,8 +63,8 @@ def _build_out(
         AccountOut(
             key=a.key,
             name=a.name,
-            data_type=a.data_type,
-            color=a.color,
+            close_scope_kind=a.close_scope_kind or "",
+            close_mapping_form=a.close_mapping_form or "",
             status=a.status,
             status_label=labels.get(a.status, a.status),
             owner=a.owner or "",
@@ -97,6 +96,22 @@ def list_accounts(db: Session = Depends(get_db)) -> list[AccountOut]:
     return _build_out(accounts, steps_by_account, step_by_account, _status_labels(db))
 
 
+# ---------- 전체 현황 대시보드 ----------
+@router.get("/dashboard")
+def get_dashboard(
+    basis_year: int, basis_month: int, kind: str = "forecast", plan_no: str | None = None, db: Session = Depends(get_db)
+) -> dict:
+    """계정별 진행 단계와 편성 숫자(원) — 그 버전 · 전실행 · 경영계획 · 누적 실적 · 전년 실적. 서버에 계산이 있는
+    계정(지금은 해외연구소)만 숫자가 있고, 나머지는 linked=False · 숫자 null이다(services/dashboard.py)."""
+    from app.shared.services.dashboard import dashboard
+
+    if kind not in ("forecast", "actual", "plan"):
+        raise HTTPException(status_code=400, detail="kind는 forecast | actual | plan이어야 합니다.")
+    if not 1 <= basis_month <= 12:
+        raise HTTPException(status_code=400, detail="basis_month는 1~12여야 합니다.")
+    return dashboard(db, basis_year, basis_month, kind, plan_no)
+
+
 # ---------- 전체 현황판 숫자 ----------
 # 아래 두 경로는 /accounts/{key}보다 **먼저** 선언해야 한다 — 경로 매칭은 선언 순서라서,
 # 뒤에 두면 "summaries"가 계정 key로 잡혀 404가 된다.
@@ -110,7 +125,7 @@ PRIOR_CATEGORY = "prior"
 def _summary_header(db: Session, key: str, yyyymm: int, version: str, category: str) -> CostEntry | None:
     return db.scalar(
         select(CostEntry).where(
-            CostEntry.account_code == key,
+            CostEntry.account_key == key,
             CostEntry.scope_code == SUMMARY_SCOPE,
             CostEntry.category_code == category,
             CostEntry.yyyymm == yyyymm,
@@ -187,7 +202,7 @@ def put_account_summary(
         head = _summary_header(db, key, body.yyyymm, body.version, category)
         if head is None:
             head = CostEntry(
-                account_code=key, scope_code=SUMMARY_SCOPE, category_code=category,
+                account_key=key, scope_code=SUMMARY_SCOPE, category_code=category,
                 yyyymm=body.yyyymm, version=body.version,
             )
             db.add(head)

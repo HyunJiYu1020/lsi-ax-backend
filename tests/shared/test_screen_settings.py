@@ -29,7 +29,7 @@ def test_krw_and_dollar_units_are_separate_axes():
     assert "display_unit" not in krw, "원화만 바꿨는데 달러 칸 설정이 따라왔다"
 
     usd = _run(m.set_display_unit(unit="dollar"))
-    # 저장값이 $라서 $ 모드는 배수 1이다(K$ 모드가 1000으로 나눈다 — 2026-11-18 단위 전환).
+    # 저장값이 $라서 $ 모드는 배수 1이다(K$ 모드가 1000으로 나눈다).
     assert usd["display_unit"] == "dollar" and usd["factor"] == 1
     assert "krw_unit" not in usd
 

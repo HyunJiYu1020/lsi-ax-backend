@@ -131,7 +131,7 @@ def test_lab_groups_follow_the_screen_order(db):
 
 
 def test_basis_month_and_kind_pick_the_version(db):
-    """연구소별 표도 전체 계정 표와 같은 파라미터로 버전을 받는다(2026-11-17) — 한쪽만 버전을
+    """연구소별 표도 전체 계정 표와 같은 파라미터로 버전을 받는다 — 한쪽만 버전을
     따라가면 같은 화면의 ① 탭과 ④ 탭이 서로 다른 버전을 그린다."""
     f = get_lab_tables(basis_year=BASIS_YEAR, basis_month=9, kind="forecast", db=db)
     a = get_lab_tables(basis_year=BASIS_YEAR, basis_month=8, kind="actual", db=db)

@@ -32,6 +32,7 @@ class Version(Base):
         comment="진행 상태. common_codes(group_code='VERSION_STATUS')의 code 값(drafting|done)",
     )
     confirmed_at: Mapped[date | None] = mapped_column(Date, comment="완료(확정) 처리일")
+    reopened_at: Mapped[date | None] = mapped_column(Date, comment="완료됐다가 작성 중으로 돌아간 날 (마지막 한 번)")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="생성 시각")
     created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="이 버전을 연 사용자 (users.id)")
     updated_at: Mapped[datetime] = mapped_column(
@@ -56,7 +57,7 @@ class VersionAccountStatus(Base):
 
     __tablename__ = "version_account_status"
     __table_args__ = (
-        UniqueConstraint("version_id", "account_code", name="uq_version_account_status_key"),
+        UniqueConstraint("version_id", "account_key", name="uq_version_account_status_key"),
         CheckConstraint("status IN ('drafting', 'done')", name="ck_version_account_status_status"),
         {"comment": "버전×계정의 계정 확정 상태·확정 일시·확정 당시 단서(note). 행이 없으면 작성 중."},
     )
@@ -65,7 +66,7 @@ class VersionAccountStatus(Base):
     version_id: Mapped[int] = mapped_column(
         ForeignKey("versions.id", ondelete="CASCADE"), comment="versions.id (버전을 지우면 계정 상태도 같이 지운다)"
     )
-    account_code: Mapped[str] = mapped_column(String(32), comment="accounts.key (overseas, dep, outsource ...)")
+    account_key: Mapped[str] = mapped_column(String(32), comment="accounts.key (overseas, dep, outsource ...)")
     status: Mapped[str] = mapped_column(String(10), default="drafting", comment="drafting(작성 중) | done(완료)")
     confirmed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), comment="완료로 바꾼 시각. 작성중으로 되돌리면 NULL로 지운다"

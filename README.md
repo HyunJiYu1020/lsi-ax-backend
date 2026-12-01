@@ -48,6 +48,9 @@ uv run python -m app.db.seed_overseas_sheets
 같은 "버전"인데 테이블마다 값이 다르다 — 섞어 쓰면 조회가 비게 된다.
 
 - `cost_entries` · `extra_cols`: `forecast`(속보) | `actual`(실적) + `yyyymm`(편성 기준 연월, `202609` 같은 6자리 정수)
+- 같은 회차 안의 시나리오: `cost_scenarios` 한 줄 = 시나리오 하나(`ORG` 원본 | `SV01` · `SV02` …, 이름, 최종 `is_final` — 달마다 하나).
+  `cost_entries` · `cost_adjustments` · `overseas_reason_rows` · `overseas_vendor_rows`가 (계정 · 연월 · 속보/실적 · `scenario_code`)로
+  그 줄을 가리킨다(FK). 자세한 규칙은 API.md의 "시나리오 — cost_scenarios" 절
 - `overseas_reason_rows` · `overseas_vendor_rows` · `uploads` · `notes` ·
   `sheet_rows`: `cur`(당월 속보) | `prev`(전실행) | `prior`(전년 실적) | `plan`(경영계획)
 
@@ -59,6 +62,11 @@ uv run python -m app.db.seed_overseas_sheets
 (`app/shared/core/periods.py`의 `ym_year`·`ym_month`)과 DB CHECK 제약이 같은 식을 쓴다.
 예외가 하나 있다: `uploads.yyyymm`만 NULL을 받는다 — 경영계획 업로드는 달이 없고, 그때는
 `version`이 그 해의 차수(`P02`)를 가리킨다.
+
+## 모든 테이블의 공통 칸
+
+모든 테이블에 `created_at` · `created_by_id` · `updated_at` · `updated_by_id`가 있다(`app/db/session.AuditColumns`,
+모델 공통 부모). 일시는 DB가 채우고, `*_by_id`는 로그인이 붙기 전까지 비어 있다.
 
 ## Docker로 전체(API + Postgres) 띄우기
 
@@ -85,7 +93,7 @@ app/
 │   │                           row_aliases·carry_defs·anomaly_rules·variance_* 등)
 │   │                           close(실적결산) fx account plan version user system
 │   │                           reference(기준정보: 비용계정·자산Class·부서코드·PLM과제·제품정보
-│   │                           + 변경 이력 ref_change_logs/rows)
+│   │                           + 변경 이력 mst_change_logs/rows)
 │   ├── schemas/                close cost fx account plan version system reference guideline sheet
 │   ├── services/               fx_rates(적용 환율 계산)
 │   └── endpoints/              cost fx account plan version system health chat

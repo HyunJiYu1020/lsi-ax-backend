@@ -8,7 +8,6 @@
 - 바뀐 행만 before/after로 남는다(추가는 before 없음, 삭제는 after 없음)
 - 상한을 넘으면 **생략했다는 사실**을 남긴다(상세 없음과 안 바뀜은 다르다)
 - 같은 Cost Elem.이 두 줄 있어도 둘을 구분한다
-- 전표 분류 기준(close_dept_rules)도 같은 이력에 들어간다
 """
 
 import pytest
@@ -152,17 +151,3 @@ def test_label_and_bad_table(db):
     assert e.value.status_code == 404
 
 
-def test_close_dept_rule_change_is_logged(db):
-    """전표 분류 기준도 같은 이력에 들어간다 — 바뀌면 그 달 전표가 다른 계정으로 간다."""
-    from app.accounts.overseas.endpoints import close as cl
-    from app.shared.schemas.close import DeptRule
-
-    # 시드에 없는 계정코드로 '추가'를 본다(시드에 있는 코드로 하면 note만 바뀌어 '변경'이 된다 —
-    # 그것도 맞는 동작이지만 추가 경로를 확인하려면 새 코드가 필요하다).
-    cl.put_dept_rule(DeptRule(cost_center="", account_code="99999999", account_key="market", note="테스트"), db=db)
-    logs = list_changes(table="close_dept_rule", db=db)
-    assert logs and logs[0].added == 1 and logs[0].table_label == "전표 분류 기준"
-    assert get_change(logs[0].id, db=db).rows[0].after["account_key"] == "market"
-
-    cl.delete_dept_rule(account_code="99999999", cost_center="", db=db)
-    assert list_changes(table="close_dept_rule", db=db)[0].removed == 1

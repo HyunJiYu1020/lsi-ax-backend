@@ -15,7 +15,7 @@ from app.accounts.overseas.cost_groups import (
     resolve_leaves,
 )
 from app.shared.core import anomaly
-from app.shared.core.periods import ym_month, ym_year
+from app.shared.core.periods import ym_month, ym_year, yyyymm
 from app.shared.models.generic import AnomalyRule, AnomalyRuleLog
 from app.accounts.overseas.schemas import (
     AnomalyFinding,
@@ -23,6 +23,7 @@ from app.accounts.overseas.schemas import (
     AnomalyRuleOut,
     AnomalyScanIn,
     AnomalyScanResult,
+    VarianceBasisOut,
 )
 from app.accounts.overseas.services.extra_rows import check_lab_pk, check_version, months_by_category
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, all_labs
@@ -139,14 +140,28 @@ def _sum_by_category(parts: list[dict[str, list]]) -> dict[str, list[float]]:
     return out
 
 
-def analysis_bases(db: Session, body: AnomalyScanIn) -> tuple[dict[str, dict | None], list[tuple[str, str]]]:
+def resolved_bases(db: Session, body: AnomalyScanIn) -> dict[str, VarianceBasisOut] | None:
+    """이 검사의 비교 기준(prev · prior · plan)을 증감분석과 **같은 해석기**로 푼다. 기준 연월을 읽을
+    수 없으면 None — 지어내지 않는다.
+
+    전실행은 직전 버전이다: 속보는 전월 실적(1월 속보는 전년 12월 실적), 실적은 같은 달 속보.
+    화면이 이 매핑을 따로 들고 있으면 실적 버전에서 엉뚱한 달과 비교하게 되므로 서버가 정한다."""
+    ym = body.yyyymm or 0
+    if not (2000 <= ym_year(ym) <= 2999 and 1 <= ym_month(ym) <= 12):
+        return None
+    return {b.key: b for b in resolve_bases(db, ym_year(ym), ym_month(ym), body.version).bases}
+
+
+def analysis_bases(
+    db: Session, body: AnomalyScanIn, by_key: dict[str, VarianceBasisOut] | None
+) -> tuple[dict[str, dict | None], list[tuple[str, str]]]:
     """증감분석 세 열(PLAN · 전실행 · 당월)을 맞대볼 본사 값 + 못 구한 것의 이유.
 
     **비교 기준은 서버가 정한다**(API.md "비교 기준을 화면이 추측하면 안 된다") — 전실행은 직전
     버전이고 가리키는 대상이 달마다 바뀐다(11월 속보의 전실행 = 10월 실적, 1월 속보는 전년 12월
     실적). 경영계획은 "적용 차수"로 푼다(entries.pick_plan_no와 같은 규칙을 resolve_bases가 쓴다).
-    급변 검사가 쓰는 base_vals(전월 **속보**)와는 다른 값이다 — 그쪽은 "지난번 편성과 얼마나
-    달라졌나"를 보고, 이쪽은 연구소가 시트에 옮겨 적은 칸이 본사 장부와 같은지를 본다.
+    급변 검사(base_vals)도 같은 전실행과 비교한다 — 읽는 단위만 다르다(급변은 그 카드의 자리,
+    이쪽은 연구소 단위 시트라 파트 합).
 
     당월 열은 저장된 값이 아니라 **같은 파일로 온 비용 시트**(body.cost_vals)와 맞댄다. 반영 전
     검사라 비용 값은 아직 DB에 없고, 보려는 것도 "한 파일 안에서 두 시트가 같은 말을 하는가"다.
@@ -155,13 +170,10 @@ def analysis_bases(db: Session, body: AnomalyScanIn) -> tuple[dict[str, dict | N
     skipped: list[tuple[str, str]] = []
     if not body.analysis:
         return out, skipped
-    ym = body.yyyymm or 0
-    if not (2000 <= ym_year(ym) <= 2999 and 1 <= ym_month(ym) <= 12):
+    if by_key is None:
         return out, [("analysis_prev", "증감분석 대조 — 기준 연월(yyyymm)을 읽을 수 없습니다")]
-    year, month = ym_year(ym), ym_month(ym)
     pks = set(scan_pks(db, body.lab_pk, body.base_lab_wide))
 
-    by_key = {b.key: b for b in resolve_bases(db, year, month, body.version).bases}
     for key, rule_key in (("plan", "analysis_plan"), ("prev", "analysis_prev")):
         b = by_key.get(key)
         label = anomaly.DEFAULTS[rule_key]["label"]
@@ -186,7 +198,7 @@ def analysis_bases(db: Session, body: AnomalyScanIn) -> tuple[dict[str, dict | N
 
 
 def base_months(db: Session, lab_pk: str, version: str, ym: int, lab_wide: bool) -> dict[str, list[float]]:
-    """급변·단위 검사가 비교할 전월 속보 값. lab_wide면 파트를 전부 더한다(scan_pks와 같은 이유)."""
+    """급변·단위 검사가 비교할 전실행 값. lab_wide면 파트를 전부 더한다(scan_pks와 같은 이유)."""
     if not lab_wide:
         return months_by_category(db, lab_pk, version, ym)
     pks = scan_pks(db, lab_pk, True)
@@ -206,28 +218,36 @@ def scan(db: Session, body: AnomalyScanIn) -> AnomalyScanResult:
     """업로드 값(또는 이미 저장된 값)을 기준에 걸어 본다. 반영을 막지 않고 목록만 돌려준다.
 
     vals를 주면 그 값으로 검사하고(반영 대기 중인 파일), 안 주면 DB에 저장된 값으로 검사한다
-    ([계정 확정] 전에 "아직 남아 있는 이상"을 세는 경로). 비교할 전실행(base_*)을 안 주면
-    급변·단위(배수) 검사는 건너뛰고 그 사실을 skipped로 알린다 — 조용히 빠지면 "이상 없음"으로
-    읽힌다."""
+    ([계정 확정] 전에 "아직 남아 있는 이상"을 세는 경로). 급변·단위(배수)의 비교 상대인 전실행은
+    서버가 푼다(resolved_bases). 전실행에 값이 없으면 그 검사는 건너뛰고 그 사실을 skipped로
+    알린다 — 조용히 빠지면 "이상 없음"으로 읽힌다."""
     check_lab_pk(db, body.lab_pk, allow_all=True)
     check_version(body.version)
     vals = body.vals
     if vals is None:
         vals = months_by_category(db, body.lab_pk, body.version, body.yyyymm)
+    by_key = resolved_bases(db, body)
+    prev = (by_key or {}).get("prev")
     base_vals = None
     skipped: list[str] = []
-    if body.base_yyyymm and body.base_version:
-        check_version(body.base_version)
-        base_vals = base_months(db, body.lab_pk, body.base_version, body.base_yyyymm, body.base_lab_wide)
-        if not base_vals:
-            base_vals = None
+    if prev is not None and prev.has_data:
+        base_vals = base_months(
+            db, body.lab_pk, prev.kind, yyyymm(prev.year, prev.month), body.base_lab_wide
+        ) or None
+    # 전실행이 무엇이었는지 응답에 싣는다 — "전실행 대비 +12%"만 보면 담당자는 그게 몇 월 무엇과
+    # 비교한 건지 알 수 없다. 그 버전에 데이터가 없으면 다른 버전으로 대신하지 않는다(versions.prev_spec).
+    base_label = prev.resolved_label if prev is not None and prev.has_data else ""
+    no_base = (
+        (prev.fallback_note if prev is not None and not prev.has_data else "")
+        or (f"비교할 전실행({base_label}) 값이 없습니다" if base_label else "비교할 전실행 값이 없습니다")
+    )
     if base_vals is None:
-        skipped.append("급변·단위(배수) — 비교할 전월 속보 값이 없습니다")
+        skipped.append(f"급변·단위(배수) — {no_base}")
 
     rules = anomaly.merged_rules(rule_rows(db), body.overrides)
     # 증감분석 세 열의 비교 상대. 못 구한 열은 그 이유를 skipped로 올린다 — 조용히 빼면
     # "증감분석 대조 이상 없음"으로 읽힌다(이 엔드포인트의 공통 약속).
-    abases, abase_skipped = analysis_bases(db, body)
+    abases, abase_skipped = analysis_bases(db, body, by_key)
     skipped += [msg for rule_key, msg in abase_skipped if rules[rule_key]["enabled"]]
     findings = anomaly.detect(
         vals={k: list(v or []) for k, v in vals.items()},
@@ -284,7 +304,7 @@ def scan(db: Session, body: AnomalyScanIn) -> AnomalyScanResult:
         # 당월 블록은 "기준월 한 칸"과 맞대므로 몇 월인지 모르면 검사할 수 없다(연간 블록만 본다).
         skipped.append("증감분석 당월 블록 대조 — 기준월(basis_month)이 오지 않았습니다")
     if base_vals is None and rules["new_category"]["enabled"]:
-        skipped.append(f"{rules['new_category']['label']} — 비교할 전월 속보 값이 없습니다")
+        skipped.append(f"{rules['new_category']['label']} — {no_base}")
     counts: dict[str, int] = {}
     for f in findings:
         counts[f["rule"]] = counts.get(f["rule"], 0) + 1
@@ -294,4 +314,5 @@ def scan(db: Session, body: AnomalyScanIn) -> AnomalyScanResult:
         counts=counts,
         rules=[rule_out(k, rules[k]) for k in anomaly.RULE_KEYS],
         skipped=skipped,
+        base_label=base_label,
     )

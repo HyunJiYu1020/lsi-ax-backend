@@ -4,7 +4,7 @@ from fastapi import HTTPException
 from app.accounts.overseas.endpoints.aggregate import check_overseas_confirm, get_cp_contract, get_labor_ratio
 
 BASIS_YEAR = 2026
-# CP 계약은 이제 시점별 스냅샷이라 "어느 버전에서 보는가"를 같이 줘야 한다(services/cp.py).
+# CP 계약은 시점별 스냅샷이라 "어느 버전에서 보는가"를 같이 줘야 한다(services/cp.py).
 AS_OF = f"{BASIS_YEAR:04d}-12"
 
 
@@ -100,10 +100,10 @@ def test_labor_ratio_rejects_bad_arguments(db):
     assert e.value.status_code == 400
 
 
-# ---------- 인건비율도 "어느 버전인가"를 받는다 (2026-11-17) ----------
+# ---------- 인건비율도 "어느 버전인가"를 받는다 ----------
 def test_labor_ratio_takes_the_version(db):
-    """집계표와 같은 파라미터(basis_month · kind)로 버전을 고른다 — 전에는 기준월을 DB 최신
-    속보로 혼자 정해서 과거 버전의 인건비율을 낼 수 없었다."""
+    """집계표와 같은 파라미터(basis_month · kind)로 버전을 고른다 — 기준월을 DB 최신 속보로
+    혼자 정하면 과거 버전의 인건비율을 낼 수 없다."""
     from app.accounts.overseas.endpoints.aggregate import get_labor_ratio
 
     f = get_labor_ratio(basis_year=BASIS_YEAR, basis_month=9, kind="forecast", db=db)

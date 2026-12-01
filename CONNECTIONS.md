@@ -217,8 +217,11 @@ PLM 과제 전체 + 상태)에 맞춰 서버(`/api/v1/reference/*`)로 옮겼다
 | 데이터 | 어디에 | 비고 |
 |---|---|---|
 | 해외연구소 비용·증감사유·외주업체 (`ov.VD[버전].d/R/U`) | 서버 | `cost_entries` · `overseas_reason_rows` · `overseas_vendor_rows` |
+| 편성표 조정값 · 최종 시나리오 | 서버 | `cost_adjustments` · `cost_scenarios`(`is_final`). 조정 · 최종 · 소계 · 분기 · 연간은 `/overseas/cost-adjust`가 계산 |
+| 비용 표 수정 중 고친 값 (`OV_ADJ_EDIT` · `OV_ORIG_EDIT` · `OV_EDIT_QUEUE`) | 브라우저 | [저장] 전 임시값. 다시 계산은 `/overseas/cost-adjust/preview`(서버) |
+| 원본 · 조정 · 최종 보기 체크 (`ov.adjCols`) | 브라우저 | 그 사람 화면 설정 |
 | 연구소 기준정보 (`ov.labs`) | 서버 | `overseas_labs` + 시점 이력 |
-| 환율 3종 (`fx2`) | 서버 | `fx_rates` · `fx_applied_rates` |
+| 환율 3종 (`fx2`) | 서버 | `mst_fx_rates` · `fx_applied_rates` |
 | 버전 목록·상태 (`vers`) | 서버 | `versions` · `management_plan_versions` |
 | 기준정보 4표 (`acct` `depCls` `dept` `osDrop`) | 서버 | `ref_*` (2-4절) |
 | 19계정 상태·편성 주체·비고·월별 금액 (`accts`) | 서버 | `accounts` · `cost_entries`(scope="ALL") |
@@ -228,9 +231,9 @@ PLM 과제 전체 + 상태)에 맞춰 서버(`/api/v1/reference/*`)로 옮겼다
 | 감가상각비 수정·확정 흔적 (`ovr` `snap` `confirmed` `shared` `status` `up` `reasons`) | 서버 | `sheet_rows`(account=dep, sheet=state) |
 | 위탁용역비·생소비 편성값 (`os*` `cs*`) + 변경사유·확정 | 서버 | `sheet_rows`(account=outsource·consum, version=cur/prev/prior/plan) |
 | 정률기술료 요율·규칙·조정·상신 이력 (`rt`) | 서버 | `sheet_rows`(account=ratetech). 화면 보기 상태(`rt.tab` 등)는 브라우저 |
-| 제품정보 (`prodm`) | 서버 | `ref_products` — 버전별(부서코드·PLM과 같은 규칙) |
+| 제품정보 (`prodm`) | 서버 | `mst_products` — 버전별(부서코드·PLM과 같은 규칙) |
 | 증감사유 (`reasons` `depNote` `osNote` `csNote`) | 서버 | `variance_reasons` — 계정 공용 경로(`/variance-reasons`)로 저장. 감가상각비 `state` 시트에서는 빼냈다(한 값을 두 곳에 쓰면 어느 쪽이 진실인지 알 수 없다) |
-| 기준정보 변경 이력 | 서버 | `ref_change_logs` · `ref_change_rows` — 저장할 때 서버가 직접 남긴다(화면의 `refY.hist`는 쓰지 않는다). 기준정보 화면 맨 아래 "최근 변경" 줄이 이걸 읽는다 |
+| 기준정보 변경 이력 | 서버 | `mst_change_logs` · `mst_change_rows` — 저장할 때 서버가 직접 남긴다(화면의 `refY.hist`는 쓰지 않는다). 기준정보 화면 맨 아래 "최근 변경" 줄이 이걸 읽는다 |
 | 화면 위치·보기 (`step` `visited` `view` `tab` `dash*` `mapFlt` `unit` `ov.tab` `rt.tab` `vers.sel` …) | 브라우저 | 그대로 — 사람마다 달라야 하는 값 |
 | 저장 전 임시값·메시지 (`draft` `pending` `uMsg` `log` `lastUpload`) | 브라우저 | 그대로 |
 | 다시 만들 수 있는 캐시 (`fxm`, `refY.snap`, 서버에서 받은 달의 전표, 실적결산 AI 추천) | 브라우저(메모리만) | `save()`가 저장에서 뺀다(`savePruned`). `ov.VD`는 **일부러 남긴다** — 취합 그리드가 서버 응답을 기다리는 동안 입력값을 보여 주는 캐시다. 집계·증감분석 표는 이 캐시로 계산하지 않는다(폴백 금지) |
@@ -241,8 +244,8 @@ PLM 과제 전체 + 상태)에 맞춰 서버(`/api/v1/reference/*`)로 옮겼다
 
 - `save()`는 **파생 캐시를 뺀 사본**을 저장한다(`savePruned` — `fxm` · `refY.snap` · 실적결산 AI
   추천 · 서버에서 받은 달의 전표 원본 · 옛 잔재 `_oldAcct`).
-- 저장이 실패하면 **상단 표시와 작업 로그에 남긴다**. 예전에는 `catch`로 삼켜서, 한도를 넘긴 뒤에도
-  담당자는 저장된 줄 알고 창을 닫았다(서버에 올라가는 값은 살아 있지만 화면 위치·임시 입력은 사라진다).
+- 저장이 실패하면 **상단 표시와 작업 로그에 남긴다** — 조용히 삼키면 한도를 넘긴 뒤에도 담당자는 저장된 줄
+  알고 창을 닫는다(서버에 올라가는 값은 살아 있지만 화면 위치·임시 입력은 사라진다).
 
 `ov.VD`를 저장에서 빼지 않은 것은 의도다 — **취합 그리드**는 사람이 칸을 채우는 화면이라 새로고침
 했을 때 서버 응답이 오기 전까지 빈 표를 보여 주면 "값이 날아갔다"로 읽힌다. 다만 이 캐시로
@@ -253,11 +256,15 @@ PLM 과제 전체 + 상태)에 맞춰 서버(`/api/v1/reference/*`)로 옮겼다
 
 | 자리 | 함수 | 왜 남아 있나 |
 |---|---|---|
-| 취합 그리드의 소계·분기·연간·비율 | `ovPartEl` · `ov17` · `ovPct17` | **저장 전 입력값**이라 서버가 모른다 — 칸을 채우는 즉시 소계가 움직여야 한다 |
+| 취합 그리드의 소계 원본값(저장용) | `ovCostEdit`(`ovPartEl`) | 원본 칸을 고치면 그 위 소계 줄의 원본값을 화면이 더해 [저장] 때 같이 보낸다. **표에 그리는 숫자는 서버 미리보기**(`POST /overseas/cost-adjust/preview`)가 계산한 값이다 — 저장 전에도 서버가 계산한다 |
 | 외주용역 증감분석 (`#/a/overseas` 분석 탭) | `ovFxSplit` · `ovOutsAnalysis` | 서버 API가 없다 — 옮겨야 할 자리(PLAN.md 2절) |
 | 증감사유 초안·AI 요약에 쓰는 증감 문장 | `ovAnaEl` · `ovLaborSplit` (`ovRsnDraft` · `ovRsnAi`) | 표 숫자는 서버에서 오는데 **문장**은 브라우저가 만든다. 두 값이 어긋나면 안 되므로 서버로 옮길 자리 |
 | 취합 추가 열(원시 열)의 값 | `ovAggXCols` | 계산이 아니다 — 연구소가 적어 보낸 **원문을 모으기만** 한다(더하지 않는다 · `ovXRawCell`). 같은 이름을 두 연구소 이상이 쓰면 연구소마다 한 열로 가른다. 저장된 행 키는 집계 줄 키로 번역해서 모은다(`rowKeyOf`). 숫자를 %로 그릴지는 서버에 저장된 열 형식(`extra_cols.fmt`)이 정한다 — 화면이 값을 보고 추측하지 않는다 |
 | 환율 배열 | `ovRate` · `ovRateOV` | 요율(`rt*`) · 일반(`g*`) 계정이 같이 쓴다 — 그 계정들은 `app/accounts/`에 백엔드가 없다 |
+
+서버로 옮긴 자리: 업로드 미리보기의 소계 · 분기 · 연간(`anomaly-scan`의 `preview`), 외주용역 대사
+(`GET /overseas/vendor-reconcile`), 실적결산 전표 원화 환산(`POST /close/vouchers`), MARK UP %(저장하지 않고
+읽는 쪽이 계산), 전체 현황 대시보드 숫자(`GET /dashboard` — 해외연구소만 연동, 나머지 "미연동").
 
 
 ## 3. 설정값 (`.env`)

@@ -108,9 +108,8 @@ def _cells_with_rates(monkeypatch, labs, cur_d, base_d, rate_cur, rate_base, ix=
 def test_extra_rows_count_in_variance_like_in_the_aggregate_table(monkeypatch):
     """추가 행(사용자가 [+ 행 추가]로 만든 행)은 집계표와 **똑같이** 증감분석에도 더해진다.
 
-    고치기 전에는 집계표(agg_months)만 추가 행을 더하고 증감분석 서버 계산은 리프만 더해서, 같은
-    화면에서 위(연구소별 요약, 브라우저 계산)와 아래(계정별 상세, 서버 계산)가 다른 금액을 보여줬다.
-    실제 데이터에서 그 차이가 176억이었다 — 숫자가 틀린 게 아니라 두 표가 다른 걸 세고 있었다.
+    집계표(agg_months)만 추가 행을 더하고 증감분석은 리프만 더하면, 같은 화면의 위(연구소별 요약)와
+    아래(계정별 상세)가 다른 금액을 보여준다 — 숫자가 틀린 게 아니라 두 표가 다른 걸 세는 것이다.
 
     자리(anchor_key)가 가리키는 집계와 그 상위 합계에만 올라가야 한다: 전산비에 얹은 행은
     전산비·개발비·개발비(매출)에 들어가고 인건비에는 안 들어간다.
@@ -162,7 +161,7 @@ def test_usd_lab_has_no_local_fx_step(monkeypatch):
     sal = cells["sal"]
     assert sal["fx_local"] == 0
     # 금액은 안 변했고 환율만 100원 올랐다 → 전부 환차($→원)다.
-    # 저장값이 $라 환차는 `$ × 환율차`다(전환 전에는 K$라 ×1000이 더 붙었다).
+    # 저장값이 $라 환차는 `$ × 환율차`다.
     assert sal["fx_usd"] == pytest.approx(100 * 100)
     assert sal["fx_outside"] == pytest.approx(0)
 
@@ -182,6 +181,44 @@ def test_local_currency_lab_splits_fx_into_two_steps(monkeypatch):
     assert sal["fx_usd"] != 0
     diff = sal["cur"] - sal["base"]
     assert diff == pytest.approx(sal["fx_local"] + sal["fx_usd"] + sal["fx_outside"])
+
+
+def test_usd_to_krw_is_taken_first_v3_order(monkeypatch):
+    """v3 목업 순서: $→원을 먼저 떼고, 현지→$는 **비교** 원/$로 값을 매긴다.
+
+    그래야 증감 − $→원 = ($당월 − $비교) × 비교 원/$ — 화면의 '환차外($→원화 기준)'가 $ 증감을
+    비교 환율로 원화 환산한 값과 정확히 같아진다. 순서가 뒤집히면(현지→$를 당월 원/$로) 이 등식이 깨진다."""
+    labs = {"SIRC": _lab("SIRC", "ILS")}
+    rc, rb, lrc, lrb = 1400.0, 1300.0, 3.6, 3.0
+    uc, ub = 120.0, 100.0  # $
+    cells = _cells_with_rates(
+        monkeypatch, labs,
+        cur_d={"SIRC": {"sal": [uc]}}, base_d={"SIRC": {"sal": [ub]}},
+        rate_cur={"USD": [rc], "ILS": [lrc]}, rate_base={"USD": [rb], "ILS": [lrb]},
+    )
+    sal = cells["sal"]
+    L = uc * lrc  # 당월 현지금액
+    assert sal["fx_usd"] == pytest.approx(uc * (rc - rb))
+    assert sal["fx_local"] == pytest.approx((L / lrc - L / lrb) * rb)
+    diff = sal["cur"] - sal["base"]
+    # 환차外($→원화 기준) = 증감 − $→원 = $ 증감 × 비교 원/$
+    assert diff - sal["fx_usd"] == pytest.approx((uc - ub) * rb)
+    assert diff - sal["fx_usd"] == pytest.approx(sal["fx_outside"] + sal["fx_local"])
+
+
+def test_rows_carry_usd_basis_outside(monkeypatch):
+    """계정 행은 환차外($→원화 기준)을 같이 준다 — 화면이 직접 더하지 않게(모든 계산은 서버)."""
+    labs = {"SIRC": _lab("SIRC", "ILS"), "DSRA": _lab("DSRA", "USD")}
+    cells = _cells_with_rates(
+        monkeypatch, labs,
+        cur_d={"SIRC": {"sal": [120.0]}, "DSRA": {"sal": [50.0]}},
+        base_d={"SIRC": {"sal": [100.0]}, "DSRA": {"sal": [40.0]}},
+        rate_cur={"USD": [1400.0], "ILS": [3.6]}, rate_base={"USD": [1300.0], "ILS": [3.0]},
+    )
+    for row in varsvc.variance_rows(cells):
+        if row.unit != "krw":
+            continue
+        assert row.fx_outside_usd_basis == pytest.approx(row.diff - row.fx_usd, abs=1e-6), row.category_key
 
 
 def test_mixed_currencies_still_add_up(monkeypatch):
@@ -522,6 +559,9 @@ def test_first_converts_local_currency_to_dollar(db):
     # ILS/$ 환율은 3~4 사이라 1,200만 ILS는 $3,000,000~4,500,000 범위다(= 3,000~4,500 K$).
     assert 2_000_000 < sirc.usd_amount < 6_000_000
     assert sirc.diff == pytest.approx(sirc.fx + sirc.fx_outside, abs=1.0)
+    # 환차外($→원화 기준) = 증감 − $→원 (2차와 같은 v3 순서: $→원을 먼저 뗀다)
+    assert sirc.fx_outside_usd_basis == pytest.approx(sirc.diff - sirc.fx_usd, abs=1.0)
+    assert res.total.fx_outside_usd_basis == pytest.approx(res.total.diff - res.total.fx_usd, abs=1.0)
 
 
 def test_first_prefers_erp_supplied_dollar_amount(db):
@@ -590,8 +630,7 @@ def test_lab_table_total_matches_the_category_table(db):
     """연구소별 요약의 "전체 연구소" 줄 = 계정별 표의 개발비(매출) 줄.
 
     두 표는 같은 화면에 위·아래로 같이 떠 있다. 축만 반대(연구소 × 기간 / 계정 × 기간)지 같은
-    금액을 다르게 자른 것이라 합이 어긋나면 둘 중 하나가 틀린 것이다. 2026-11-19 전에는 위 표만
-    브라우저가 계산해서 실제로 연간 개발비가 25억 벌어져 있었다 — 그 재발을 막는 계약이다.
+    금액을 다르게 자른 것이라 합이 어긋나면 둘 중 하나가 틀린 것이다.
     """
     try:
         labs = ov.get_variance_labs(basis_year=2026, base_version="prev", basis_month=9, db=db)
@@ -610,6 +649,12 @@ def test_lab_table_total_matches_the_category_table(db):
         assert cell.labor_outside + cell.non_labor_outside == pytest.approx(tot.fx_outside, abs=1.0)
         # 인건비 칸은 계정별 표의 인건비 줄과 같아야 한다
         assert cell.labor_outside == pytest.approx(rows["labor"].fx_outside, abs=1.0), f"{period}: 인건비"
+        # 환차外($→원화 기준) = 증감 − $→원 — 계 · 인건비가 계정별 표와 같고, 두 칸 합이 계다
+        assert cell.fx_outside_usd_basis == pytest.approx(tot.fx_outside_usd_basis, abs=1.0)
+        assert cell.fx_outside_usd_basis == pytest.approx(cell.diff - cell.fx_usd, abs=1.0)
+        assert cell.labor_outside_usd_basis == pytest.approx(rows["labor"].fx_outside_usd_basis, abs=1.0)
+        assert cell.labor_outside_usd_basis + cell.non_labor_outside_usd_basis == pytest.approx(
+            cell.fx_outside_usd_basis, abs=1.0)
 
 
 def test_lab_rows_add_up_to_the_total_row(db):
@@ -624,6 +669,7 @@ def test_lab_rows_add_up_to_the_total_row(db):
     each = [r for r in labs.labs if not r.is_total]
     assert each, "연구소 줄이 하나도 없다"
     for period in ("y", "m9"):
-        for field in ("diff", "fx_local", "fx_usd", "labor_outside", "non_labor_outside"):
+        for field in ("diff", "fx_local", "fx_usd", "labor_outside", "non_labor_outside",
+                      "labor_outside_usd_basis", "non_labor_outside_usd_basis"):
             got = sum(getattr(r.cells[period], field) for r in each)
             assert got == pytest.approx(getattr(total.cells[period], field), abs=1.0), f"{period}/{field}"

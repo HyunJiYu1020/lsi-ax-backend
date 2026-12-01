@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 
 class SaveMeta(BaseModel):
-    """저장 한 번의 단서 — 이력(ref_change_logs)에 그대로 들어간다.
+    """저장 한 번의 단서 — 이력(mst_change_logs)에 그대로 들어간다.
 
     `how`를 화면이 보내는 이유: 서버는 PUT만 보고는 "표에서 고친 것"과 "엑셀을 올린 것"과
     "전월 복사"를 구분할 수 없다. 그 셋은 사고의 성격이 다르다(한 줄 오타 vs 표 통째로 갈림).
@@ -32,6 +32,9 @@ class CostElementRow(BaseModel):
     a3: str = ""
     a4: str = ""
     name: str = ""
+    # **대상계정** — 이 ERP 코드가 들어가는 편성 계정(accounts.key). 양식의 그 열이다.
+    # 빈 문자열이면 미지정이고 오류가 아니다(담당자가 채운다).
+    account_key: str = ""
 
 
 class CostElementsOut(BaseModel):
@@ -75,6 +78,8 @@ class DeptCodeRow(BaseModel):
     fam3: str = ""
     upd: str = ""
     rep: str = "N"  # "Y" | "N" — 화면 select 값 그대로
+    # 공용 부서코드(NRE 공용 등). 실적결산 2단계가 이 코드 전표를 적요의 CP 표시로 가린다.
+    shared: str = "N"  # "Y" | "N"
     state: str = "사용"  # 사용 | 폐기
 
 

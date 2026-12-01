@@ -64,7 +64,9 @@ def test_total_rows_are_excluded_from_the_sum(db):
     """SARC의 'TOTAL' 파트는 합계에서 빠진다 —
     넣으면 SARC가 CPU+GPU+TOTAL로 두 번 세어져 금액이 두 배가 된다."""
     t = get_aggregate_table(basis_year=BASIS_YEAR, mode="usd", db=db)
-    labs = lab_views(db)
+    # 연구소 수는 **표가 보는 버전 시점**의 기준정보로 센다 — 지금 값으로 세면, 나중에 미사용으로
+    # 바꾼 연구소(예: 2027-01부터 미사용)가 빠져서 그 버전 당시 합산한 연구소 수와 어긋난다.
+    labs = lab_views(db, f"{t.basis_year:04d}-{t.basis_month:02d}")
     n_counted = len([
         l for l in labs
         if l.is_active and (l.part_code or "").upper() != "TOTAL"
@@ -90,10 +92,10 @@ def test_bad_arguments_are_rejected(db, bad):
     assert e.value.status_code == 400
 
 
-# ---------- 어느 버전의 표인가 (2026-11-17) ----------
-# 화면이 상단에서 "26.08 실적"을 골라도 집계표만 최신 속보 숫자를 그렸다 — 연도만 보내고
-# 기준월·종류를 안 보내서, 서버가 기준월을 "DB에 있는 가장 최근 속보"로 혼자 정했기 때문이다.
-# 이제 basis_month · kind로 받는다. 안 보내면 종전과 같이 최신 속보로 떨어진다(기존 호출 호환).
+# ---------- 어느 버전의 표인가 ----------
+# 연도만 받으면 서버가 기준월을 "DB에 있는 가장 최근 속보"로 혼자 정해서, 화면이 상단에서
+# "26.08 실적"을 골라도 집계표만 최신 속보 숫자를 그린다. 그래서 basis_month · kind로 받는다.
+# 안 보내면 최신 속보로 떨어진다(기존 호출 호환).
 def test_basis_month_and_kind_pick_the_version(db):
     """기준월·종류를 주면 그 버전을 읽는다 — 속보와 실적은 다른 슬롯이라 값도 라벨도 달라야 한다."""
     f = get_aggregate_table(basis_year=BASIS_YEAR, basis_month=9, kind="forecast", mode="usd", db=db)
@@ -124,7 +126,7 @@ def test_base_versions_resolve_like_the_variance_screen(db):
     """version=prev는 "전실행"이고, 그게 무엇인지는 증감분석과 같은 층(resolve_bases)이 푼다 —
     두 화면이 다르게 풀면 같은 자리에서 다른 숫자가 나온다."""
     # 기준월을 적어 준다 — 안 적으면 "DB의 최신 속보월"로 떨어져서, 속보가 하나 더 들어오는
-    # 것만으로 이 테스트가 다른 버전을 비교하게 된다(26.10 속보가 생겼을 때 실제로 그랬다).
+    # 것만으로 이 테스트가 다른 버전을 비교하게 된다.
     prev = get_aggregate_table(
         basis_year=BASIS_YEAR, basis_month=9, kind="forecast", version="prev", mode="usd", db=db
     )
@@ -145,3 +147,42 @@ def test_rejects_bad_month_and_kind(db):
     with pytest.raises(HTTPException) as e:
         get_aggregate_table(basis_year=BASIS_YEAR, kind="sok", db=db)
     assert e.value.status_code == 400
+
+
+def test_custom_rows_are_converted_on_the_server(db):
+    """연구소가 추가한 행(라벨로 합친 줄)도 서버가 계산해 내려준다 — 원화 표의 그 줄은
+    달러 표의 같은 줄 × 그 버전의 원/$ 적용 환율(fx_applied_rates · 말일/월평균 규칙)이다.
+    화면이 브라우저 환율로 곱하면 45행과 다른 환율이 섞일 수 있다."""
+    from app.accounts.overseas.services.fxcalc import rate_arrays
+
+    try:
+        usd = get_aggregate_table(basis_year=BASIS_YEAR, basis_month=10, kind="forecast", mode="usd", db=db)
+        krw = get_aggregate_table(basis_year=BASIS_YEAR, basis_month=10, kind="forecast", mode="krw", db=db)
+    except HTTPException as e:
+        pytest.skip(f"10월 속보 표를 낼 수 없다 — {e.detail}")
+    if not usd.custom_rows:
+        pytest.skip("추가 행이 없다")
+    rate = rate_arrays(db, BASIS_YEAR, krw.basis_month, "forecast", set(), ())["USD"]
+    by_label = {c.label: c for c in krw.custom_rows}
+    for u in usd.custom_rows:
+        k = by_label[u.label]
+        assert len(u.values) == len(k.values) == 17
+        assert (u.format, k.format) == ("usd", "krw")
+        for j in range(12):
+            assert k.values[j] == pytest.approx((u.values[j] or 0) * rate[j]), f"{u.label} {j + 1}월"
+        assert k.values[16] == pytest.approx(sum(k.values[:12])), f"{u.label}: 연간은 월 합"
+
+
+def test_confirm_check_reports_local_currency_gaps(db):
+    """확정 검사는 원/$뿐 아니라 현지통화 연구소가 쓰는 통화(ILS · INR …)의 환율 없는 달도 막는다 —
+    판정은 서버가 fx_applied_rates로 한다."""
+    from app.accounts.overseas.endpoints.aggregate import check_overseas_confirm
+
+    r = check_overseas_confirm(basis_year=BASIS_YEAR, basis_month=10, kind="forecast", db=db)
+    local = {(lab.currency or "").upper() for lab in lab_views(db, f"{BASIS_YEAR}-10") if lab.is_active} - {"", "USD", "KRW"}
+    assert set(r.local_fx_missing_months) <= local  # 연구소가 안 쓰는 통화는 묻지 않는다
+    for c, months in r.local_fx_missing_months.items():
+        assert months and all(1 <= m <= 12 for m in months)
+        assert any(c in b for b in r.blocking), f"{c}: 막는 문구가 없다"
+    if r.local_fx_missing_months or r.fx_missing_months:
+        assert not r.can_confirm

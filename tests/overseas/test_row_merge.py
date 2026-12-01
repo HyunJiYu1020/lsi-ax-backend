@@ -3,7 +3,7 @@
 별칭(row_aliases)과 짝이지만 하는 일이 다르다 — 별칭은 "앞으로 올라올" 파일의 이름을 맞추고,
 합치기는 "이미 들어간" 금액을 옮긴다. 그래서 테스트도 그 쪽을 지킨다:
 ① 총액이 보존되는가(옮긴 금액이 사라지거나 두 번 세지지 않는가)
-② 분기·연간 행을 건드리지 않는가(그 칸은 연구소가 적어 보낸 값만 담는다 — 2026-11-24 규칙)
+② 분기·연간 행을 건드리지 않는가(그 칸은 연구소가 적어 보낸 값만 담는다)
 ③ 되돌릴 수 없는 작업이라 dry_run이 정말 아무것도 안 바꾸는가
 ④ 지나간 칸·집계 그룹 행처럼 **건드리면 안 되는 곳**을 거절하는가
 """
@@ -40,7 +40,7 @@ def _add(db, ym, key, label, monthly, lab=PK):
 def _entry(db, ym, category_code, lab=PK):
     return db.scalar(
         select(CostEntry).where(
-            CostEntry.account_code == "overseas", CostEntry.scope_code == lab,
+            CostEntry.account_key == "overseas", CostEntry.scope_code == lab,
             CostEntry.version == VER, CostEntry.yyyymm == ym,
             CostEntry.category_code == category_code,
         )
@@ -99,7 +99,7 @@ def test_label_is_matched_after_normalizing(db, ym):
 
 
 def test_quarter_and_year_are_left_alone(db, ym):
-    """분기·연간 행은 합친 뒤에도 **건드리지 않는다** (2026-11-24에 규칙이 뒤집혔다).
+    """분기·연간 행은 합친 뒤에도 **건드리지 않는다**.
 
     그 칸은 연구소가 파일에 적어 보낸 값만 담는 자리다 — 서버가 월에서 계산해 덮으면 보고값이
     사라진다(tests/overseas/test_quarter_year_resync.py 머리 주석). 합친 결과 월 합과 어긋나게
@@ -247,7 +247,7 @@ def test_merge_unconfirms_the_account(db, ym):
         a for a in __import__(
             "app.shared.endpoints.version", fromlist=["x"]
         ).list_version_accounts(year, month, VER, db)
-        if a.account_code == "overseas"
+        if a.account_key == "overseas"
     )
     assert after.status == "drafting"
     assert after.confirmed_at is None

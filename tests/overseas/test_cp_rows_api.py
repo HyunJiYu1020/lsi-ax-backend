@@ -3,7 +3,7 @@
 CP는 연 1회 올리는 파일이라 "연도 단위 전체 교체"다 — 사라진 POC·직급은 지워야 한다.
 외주용역과 같이, 전용 API와 일괄 저장(PUT /state)이 같은 서비스 함수를 부르는지가 핵심이다.
 
-여기에 적용 시점(effective_from)이 붙었다: 분기 정산액은 저장된 값이 아니라 조회할 때마다 다시
+적용 시점(effective_from)이 붙는 이유: 분기 정산액은 저장된 값이 아니라 조회할 때마다 다시
 계산되는 값이라, 시점이 없으면 계약을 고치는 순간 이미 마감한 과거 버전의 분기 정산액까지 새
 계약액으로 다시 계산된다. "9월에 바꾸면 9월 이후 버전만, 8월 이하는 옛 값"이 성립하는지를 못 박는다.
 """
@@ -19,6 +19,10 @@ from app.accounts.overseas.endpoints.collect import (
 from app.accounts.overseas.schemas import CpRow, CpRowsIn
 from app.accounts.overseas.services.aggregate import cp_quarter_amounts
 from app.accounts.overseas.services.cp import cp_rows_at
+from app.accounts.overseas.services.labs import current_basis_ym
+
+# 여러 달에 걸쳐 저장하는 테스트 — 그 달이 편성 기준월이었던 것으로 흉내 낸다(tests/conftest.py).
+pytestmark = pytest.mark.usefixtures("saves_at_requested_month")
 
 
 # 이 엔드포인트들은 BackgroundTasks를 받는다 — 증감사유 번역을 응답 뒤로 미루기 때문이다
@@ -51,11 +55,17 @@ def _row(year: str, title: str, total: float = 100.0, proj: str = "P1") -> CpRow
     )
 
 
-def _stored(db, year: str, as_of: str = f"{BASIS_YEAR:04d}-12") -> list[tuple[str, str, float]]:
-    """그 시점 버전이 보는 계약 세트. 시점을 안 주면 기준연도 말 — 방금 저장한 세트가 보인다.
+def _stored(db, year: str, as_of: str | None = None) -> list[tuple[str, str, float]]:
+    """그 시점 버전이 보는 계약 세트. 시점을 안 주면 **지금 편성 중인 기준월**이다.
 
-    테이블을 통째로 읽지 않는 이유: 이제 같은 연도에 시점별 세트가 여러 벌 있을 수 있어서,
-    전부 읽으면 "한 버전이 보는 계약"이 아니라 "지금까지의 모든 계약"이 나온다."""
+    테이블을 통째로 읽지 않는 이유: 같은 연도에 시점별 세트가 여러 벌 있을 수 있어서,
+    전부 읽으면 "한 버전이 보는 계약"이 아니라 "지금까지의 모든 계약"이 나온다.
+
+    기본값을 "기준연도 말"(2026-12)로 박아 두면 안 된다 — 적용 시점을 안 주고 저장하면
+    `check_effective_from`이 지금 편성 중인 기준월을 쓰는데, 개발 DB의 편성이 2027-01로 넘어간
+    순간 방금 저장한 세트가 2026-12 시점에서는 아직 없는 계약이 되어 전부 빈 목록으로 보였다.
+    저장이 쓰는 시점과 읽기가 쓰는 시점을 같은 함수에서 가져오면 해가 바뀌어도 어긋나지 않는다."""
+    as_of = as_of or current_basis_ym(db)
     return sorted(
         (r.poc_proj, r.title, float(r.poc_total)) for r in cp_rows_at(db, year, as_of)
     )
@@ -163,7 +173,7 @@ def test_quarter_amount_follows_the_version(db):
     before, _ = cp_quarter_amounts(db, int(ASOF_YEAR), f"{ASOF_YEAR}-08")
     after, _ = cp_quarter_amounts(db, int(ASOF_YEAR), f"{ASOF_YEAR}-09")
 
-    # 계약도 비용도 $ 단위라 분기 분할(÷4)만 한다(전환 전에는 집계가 K$라 ÷1000이 더 붙었다).
+    # 계약도 비용도 $ 단위라 분기 분할(÷4)만 한다.
     assert before == pytest.approx(4000.0 / 4)
     assert after == pytest.approx(8000.0 / 4)
 
@@ -185,10 +195,9 @@ def test_same_month_change_overwrites_that_set(db):
 
 
 # ---------- 가드: 깨진 세트와 줄어드는 교체 ----------
-# 2026-11-16에 실제로 일어난 사고를 못 박는다. 업로드 파싱이 머리글만 맞추고 본문을 한 줄로 읽어서
-# (Type="P" · Projects="J" · Job Title="VP" · Total=$1) POC 3개·직급 행 11개($14,643,313)가 그 한 줄로
-# 바뀌었다. CP 저장이 연도 단위 전체 교체라 나머지는 지워졌고, 숫자가 0이 된 자리는 CP 계약 화면이
-# 아니라 집계 ② 개발비 탭이라 이틀 뒤에야 "값이 왜 없어졌냐"로 발견됐다.
+# 업로드 파싱이 머리글만 맞추고 본문을 한 줄로 읽으면(Type="P" · Projects="J" · Job Title="VP" ·
+# Total=$1) 계약 전체가 그 한 줄로 바뀐다. CP 저장이 연도 단위 전체 교체라 나머지는 지워지고, 숫자가
+# 0이 된 자리는 CP 계약 화면이 아니라 집계 ② 개발비 탭이라 바로 눈에 띄지 않는다. 그걸 저장에서 막는다.
 #
 # 가드는 두 가지를 따로 본다:
 #  1) 데이터가 깨졌나 — 양식 안에서 합이 맞는지(validate_cp_rows). 금액 크기는 안 본다.

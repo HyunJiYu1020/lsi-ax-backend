@@ -195,7 +195,10 @@ def test_the_text_form_puts_a_marker_line_and_a_blank_line_between_blocks():
     r = run_js(None, file="해외연구소_업로드양식_SIRC_M2611A.txt", lab="SIRC", form="txt")
     lines = r["form"]["text"].lstrip("﻿").split("\n")
     assert lines[0] == "비용", lines[:3]
-    assert "증감사유" in lines and "외주용역" in lines, [x for x in lines if x and "\t" not in x]
+    # 블록 이름은 공통코드(OVERSEAS_SHEET_TYPE)의 시트명이다 — 화면 탭과 같은 글자를 쓰고,
+    # 이름을 바꾸려면 공통코드를 바꾼다(화면에 하드코딩하지 않는다).
+    # 읽는 쪽(ovSheetKind)은 증감분석 · 증감사유 둘 다 받으므로 옛 양식으로 보낸 파일도 읽힌다.
+    assert "증감분석" in lines and "외주용역업체" in lines, [x for x in lines if x and "\t" not in x]
     # 구분자 앞에는 빈 줄이 있다(그게 구분자로 인정받는 조건이다).
     for i, line in enumerate(lines):
         if line in ("증감사유", "외주용역"):
@@ -211,7 +214,7 @@ def test_the_part_split_form_names_its_cost_blocks_by_part():
     lines = r["form"]["text"].lstrip("﻿").split("\n")
     marks = [x for i, x in enumerate(lines)
              if x and "\t" not in x and (i == 0 or lines[i - 1] == "")]
-    assert marks == ["CPU", "GPU (ACL)", "총계", "증감사유", "외주용역"], marks
+    assert marks == ["CPU", "GPU (ACL)", "총계", "증감분석", "외주용역업체"], marks
     assert [p["pk"] for p in r["pends"]] == ["SARC:CPU", "SARC:GPU", "SARC:TOTAL", "SARC"], \
         [p["pk"] for p in r["pends"]]
 

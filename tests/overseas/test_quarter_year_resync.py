@@ -2,9 +2,8 @@
 
 월 값을 쓸 때마다 분기·연간을 12개월 합으로 재계산해서 저장하지 않는 이유:
 
-- 월에서 계산할 수 있는 값을 DB에 복사해 두면 **그 복사본만 틀어진다.** 실제로 인력(명)을 합으로
-  재계산해서 분기가 3배·연간이 12배가 된 행이 전체의 96%였고, 취합 그리드가 그 값을 그대로
-  그리고 있었다(core.js withPer).
+- 월에서 계산할 수 있는 값을 DB에 복사해 두면 **그 복사본만 틀어진다.** 예컨대 인력(명)을 합으로
+  재계산하면 분기가 3배·연간이 12배가 되고, 취합 그리드가 그 값을 그대로 그린다(core.js withPer).
 - 분기·연간 칸이 저장돼야 할 이유는 하나뿐이다 — **연구소가 파일에 월 합과 다르게 적어 보낸
   공식 분기값을 보존**하는 것. 그건 periods 인자로 들어오고 그대로 저장된다.
 - 보는 쪽은 저장된 칸이 있으면 그 값을, 없으면 월에서 계산한 값을 그린다(core.js withPer →
@@ -45,7 +44,7 @@ HC = "hc"
 def _details(db, period_type: str, cat: str = CAT) -> dict[int, float]:
     entry = db.scalar(
         select(CostEntry).where(
-            CostEntry.account_code == ACCOUNT_KEY,
+            CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.scope_code == PK,
             CostEntry.category_code == cat,
             CostEntry.yyyymm == YYYYMM,
@@ -96,8 +95,8 @@ def test_uploaded_periods_are_stored_as_they_came(db):
 def test_a_later_save_does_not_overwrite_reported_periods(db):
     """월 값을 고쳐 다시 저장해도 연구소가 적어 보낸 분기·연간은 건드리지 않는다.
 
-    전에는 저장이 분기를 월 합으로 다시 계산해서, 담당자가 화면에서 [저장]만 눌러도 연구소
-    보고값이 사라졌다."""
+    저장이 분기를 월 합으로 다시 계산하면, 담당자가 화면에서 [저장]만 눌러도 연구소 보고값이
+    사라진다."""
     bulk_upsert_cost_entries(
         db,
         [(PK, "forecast", CAT, YYYYMM, [1.0] * 12)],
@@ -143,7 +142,7 @@ def test_periods_alone_are_enough_to_save(db):
 
 
 def test_headcount_is_not_summed_into_quarters(db):
-    """인력(명)도 분기·연간을 만들지 않는다 — 전에는 월 합으로 저장해서 분기가 3배가 됐다."""
+    """인력(명)도 분기·연간을 만들지 않는다 — 월 합으로 저장하면 분기가 3배가 된다."""
     bulk_upsert_cost_entries(db, [(PK, "forecast", HC, YYYYMM, [65.0] * 12)])
     db.flush()
 

@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { refEpilogue } from "./ref_inject.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "../../..");  // tests/overseas/ → tests → backend → S.LSI
@@ -39,16 +40,17 @@ function browserStub() {
 
 // 없는 이름을 적으면 VM 스텁 프록시가 잡혀서 **무조건 truthy**가 된다 — 테스트가 통과한 것처럼
 // 보이므로, 이름을 바꿀 때는 여기도 같이 고쳐야 한다(ovHasS를 지웠을 때 실제로 그랬다).
-const EXPORTS = ["S", "ovEnsure", "ovVD", "ovBind", "ovSrvHasS", "ovHas", "ovStateQ",
+const EXPORTS = ["S", "ovEnsure", "ovVD", "ovBind", "ovSrvHasS", "ovHas", "ovStateQ", "ovRefApply",
   "ovDropLocalData", "verSelect", "verCreate", "verGet", "fxYM", "OV_LABS", "OV_SHEETS", "ovPks", "ovL"];
 const src = fs.readFileSync(CORE_JS, "utf8");
-const C = vm.runInContext(src + `\n;({ ${EXPORTS.join(", ")} })`,
+const C = vm.runInContext(src + refEpilogue() + `\n;({ ${EXPORTS.join(", ")} })`,
   vm.createContext(browserStub()), { filename: CORE_JS });
 
 let fails = 0;
 const ok = (cond, msg) => { console.log((cond ? "  PASS  " : "  FAIL  ") + msg); if (!cond) fails++; };
 
 C.ovEnsure();
+C.ovRefApply();   // ovEnsure가 S.ov를 새로 세워 연구소 목록을 비우므로 다시 꽂는다
 
 // ---------- 1) 월 버전을 고르면 /overseas/state에 그 달을 같이 보낸다 ----------
 console.log("\n[1] ovStateQ — 보고 있는 달을 서버에 알려준다");
@@ -58,9 +60,13 @@ const q11 = C.ovStateQ();
 ok(/basis_year=2026/.test(q11), `연도를 보낸다: ${q11}`);
 ok(/basis_month=11/.test(q11), `11월을 보낸다: ${q11}`);
 
+// 버전 목록은 "지금"으로 세워져 당월만 들어 있다 — 지난달·경영계획은 만들어서 써야 한다
+// (verSelect는 없는 버전을 조용히 무시해서, 안 만들면 당월 질의가 그대로 나온다).
+if (!C.verGet("2026-09-S")) C.verCreate({ y: 2026, m: 9, kind: "forecast" });
 C.verSelect("2026-09-S");
 ok(/basis_month=9(&|$)/.test(C.ovStateQ()), `9월로 바꾸면 9를 보낸다: ${C.ovStateQ()}`);
 
+if (!C.S.vers.list.some(v => v.kind === "plan")) C.verCreate({ y: 2026, kind: "plan", plan_no: "P01" });
 const planId = (C.S.vers.list.find(v => v.kind === "plan") || {}).id;
 C.verSelect(planId);
 ok(!/basis_month/.test(C.ovStateQ()), `경영계획은 달을 안 보낸다: ${C.ovStateQ()}`);
@@ -115,6 +121,10 @@ ok(C.S.ov.nolocal === 1 && Object.keys(C.ovVD("2026-07-S").d).length === 1,
 // 화면 버킷(d)은 [반영]만 눌러도 채워진다 — 그걸로 ✓를 켜면 cost_entries에 한 행도 없는 달이
 // 전 연구소 ✓로 보인다. 그래서 판정은 ovApplyApiState가 서버 응답으로 적어 두는 srv만 본다.
 console.log("\n[4] ovSrvHasS — ✓는 서버가 준 자리에만 켜진다");
+// 버전을 **먼저 만들고** 고른다 — verSelect는 없는 버전을 조용히 무시하므로(sel이 그대로 남는다)
+// 만들지 않고 고르면 아래에서 srv를 적는 버킷과 ovSrvHas가 읽는 버킷이 갈린다. 버전 목록은
+// "지금"을 기준으로 세워져 당월만 들어 있다 — 지난달을 쓰려면 이렇게 만들어야 한다.
+if (!C.verGet("2026-07-S")) C.verCreate({ y: 2026, m: 7, kind: "forecast" });
 C.verSelect("2026-07-S");
 C.ovBind();
 const anyChecked = C.OV_LABS.some(L => C.ovSrvHasS("cost", "cur", L.c));

@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { refEpilogue } from "./ref_inject.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "../../..");  // tests/overseas/ → tests → backend → S.LSI
@@ -24,7 +25,7 @@ const CORE_JS = path.join(REPO, "frontend-html/shared/core.js");
 // 조용히 넘어가면 안 된다).
 const CORE_EXPORTS = [
   "num", "ovL", "ovLcOf", "ovPks", "OV_LABS", "OV_EL", "OV_ELK", "OVQ",
-  "ovPartEl", "ovLaborSplit", "ov17", "ovPct17",
+  "ovPartEl", "ov17", "ovPct17",
 ];
 
 // core.js를 실행시키기 위한 가짜 브라우저. 무슨 속성을 읽어도 "호출해도 되고 또 아무 속성이나
@@ -55,22 +56,13 @@ function browserStub() {
   });
 }
 
-// labs를 주면 core.js의 OV_LABS를 그걸로 바꿔치운다. 실제 화면도 ovLabsFromApi로 서버 목록을 받아
-// 덮어쓰므로(core.js의 하드코딩 OV_LABS0는 오프라인 초기값일 뿐), 대조할 때도 같은 목록을 넣어야
-// "수식이 다른 것"과 "초기값 상수가 낡은 것"을 구분할 수 있다.
-//
-// OV_LABS는 let 선언이라 epilogue에서 재대입할 수 있고, ovL·ovPks가 그 바인딩을 클로저로 잡고
-// 있어서 재대입이 그대로 먹는다. (2026-11-18: ovAgg 대조를 떼면서 전역 캐시를 꽂던 setCache도
-// 같이 지웠다 — 남은 대조 함수들은 캐시를 인자로 받는 순수 함수다.)
+// 기준정보(연구소 · 비용계정)를 꽂고 core.js를 돌린다 — core.js는 둘 다 서버에서 받고(그래서
+// 코드에는 없다) vm 하네스에는 네트워크가 없다. 자세한 이유는 ref_inject.mjs 머리주석.
+// labs를 주면 그 목록으로, 안 주면 시드 목록(ref_fixture.mjs)으로 꽂는다 — 모양은 둘 다
+// GET /overseas/labs 응답(LabOut)과 같다.
 function loadCore(labs) {
   const src = fs.readFileSync(CORE_JS, "utf8");
-  // OV_TBL_ORDER도 같이 바꾼다 — 집계 행 순서와 `ex()`(특정 연구소 제외)가 이 배열을 훑으므로,
-  // OV_LABS만 바꾸면 없는 연구소를 찾다가 터진다(ovSyncLabs가 실제로 셋을 한꺼번에 맞춘다).
-  const inject = labs
-    ? `\n;OV_LABS = ${JSON.stringify(labs)};OV_TBL_ORDER = OV_LABS.map((L) => L.c);` +
-      `OV_ALLPK = [].concat(...OV_LABS.map(ovPks));`
-    : "";
-  const epilogue = `${inject}
+  const epilogue = `${refEpilogue(labs)}
 ;({ ${CORE_EXPORTS.join(", ")} })`;
   return vm.runInContext(src + epilogue, vm.createContext(browserStub()), { filename: CORE_JS });
 }
@@ -92,16 +84,6 @@ const CASES = {
   part_el({ pd, keys }, core) {
     const pick = (el) => Object.fromEntries(keys.map((k) => [k, mon12(el[k])]));
     return { core: pick(core.ovPartEl(pd)) };
-  },
-
-  // ovLaborSplit: 인건비 증감을 인원 효과 · 단가 효과로 나눈다. 캐시(Cc/Cb)를 인자로 받는
-  // 순수 함수라 고정 입력으로 바로 비교된다.
-  labor_split({ pks, ix, cur, base }, core) {
-    return {
-      core: core.ovLaborSplit(
-        pks, ix, buildCache(core, cur.d, cur.rate), buildCache(core, base.d, base.rate)
-      ),
-    };
   },
 
   // ov17: 12개월 → 17칸(월 12 + 분기 4 + 연간). 백엔드 to_17과 짝이다.

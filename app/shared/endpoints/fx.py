@@ -16,6 +16,8 @@ from app.shared.services.fx_rates import (
     applied_rows,
     avg_krw,
     currency_coverage,
+    check_not_locked,
+    is_frozen,
     materialize_applied_rates,
     write_applied_rows,
     compute_applied_rows,
@@ -93,6 +95,13 @@ def get_fx_state(db: Session = Depends(get_db)) -> FxState:
 @router.put("/fx/state")
 def save_fx_state(state: FxState, db: Session = Depends(get_db)) -> dict[str, str]:
     now = datetime.now(timezone.utc)
+    # 완료된 달의 환율을 바꾸는 칸이 하나라도 있으면 전부 막는다(일부만 들어가면 파일과 DB가 어긋난다).
+    check_not_locked(
+        db,
+        [(ym, c, "actual_avg", v) for ym, u in state.actual.items() for c, v in u.avg.items()]
+        + [(ym, c, "actual_eom", v) for ym, u in state.actual.items() for c, v in u.eom.items()]
+        + [(ym, c, "forecast", v) for ym, u in state.forecast.items() for c, v in u.rows.items()],
+    )
 
     # 실적: avg와 eom은 서로 다른 파일에서 다른 시점에 올라올 수 있다 — 각자 자기 kind 행만
     # upsert하므로 한쪽을 안 보내도 다른 kind 행엔 영향이 없다.
@@ -149,6 +158,7 @@ def save_fx_rate(body: FxRateIn, db: Session = Depends(get_db)) -> FxCurrencyCov
         # 애쓰는 이유가 그것이다(models/fx.py FxAppliedRate.rate 주석).
         raise HTTPException(400, f"환율은 0보다 커야 한다(받은 값: {body.rate}). 단위는 {rate_unit(currency)}다.")
 
+    check_not_locked(db, [(body.year_month, currency, kind, body.rate)])
     upsert_rate(db, body.year_month, currency, kind, body.rate, body.source_file)
     materialize_applied_rates(db)
     db.commit()
@@ -166,6 +176,12 @@ def recompute_applied_rates(body: FxAppliedRecomputeRequest, db: Session = Depen
     rows = compute_applied_rows(cache, body.basis_year, body.basis_month, body.basis_kind, body.rule)
     if body.dry_run:
         return rows
+    if is_frozen(db, body.basis_year, body.basis_month, body.basis_kind):
+        raise HTTPException(
+            409,
+            f"{body.basis_year}년 {body.basis_month}월 {'실적' if body.basis_kind == 'actual' else '속보'}은 완료된 달이라 "
+            "적용 환율을 다시 계산하지 않습니다(그 달 보고에 쓴 환율을 지킨다). 완료를 풀면 다시 계산할 수 있습니다.",
+        )
     write_applied_rows(db, body.basis_year, body.basis_month, body.basis_kind, body.rule, rows)
     db.commit()
     return rows
@@ -216,7 +232,7 @@ def set_overseas_fx_rule_override(
 def set_overseas_fx_rule_default(body: OverseasFxRuleDefaultIn, db: Session = Depends(get_db)) -> OverseasFxRuleState:
     """기본값 자체를 바꾼다(= "앞으로 계속"). effective_from보다 이전 달들은 바뀌기 전 기본값으로
     예외를 심어서 고정한다 — 그래야 이미 마감해서 보고된 과거 달 숫자가 소급해서 바뀌지 않는다.
-    고정 대상은 실제로 환율 데이터가 있는 달(fx_rates의 연월)로 한정하고, 이미 예외가 있는 달은
+    고정 대상은 실제로 환율 데이터가 있는 달(mst_fx_rates의 연월)로 한정하고, 이미 예외가 있는 달은
     사용자가 명시적으로 정한 값이라 건드리지 않는다."""
     old_default = overseas_fx_default(db)
 

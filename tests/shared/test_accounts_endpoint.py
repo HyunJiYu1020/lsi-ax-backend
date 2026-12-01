@@ -29,7 +29,7 @@ def test_status_label_is_resolved_from_common_codes(db):
 def test_steps_only_for_accounts_with_a_real_screen(db):
     """전용 편성 화면이 있는 4개 계정만 단계가 있고, 나머지는 빈 배열 + current_step_order=None."""
     by_key = {a.key: a for a in list_accounts(db=db)}
-    assert len(by_key["overseas"].steps) == 3
+    assert [s.tag for s in by_key["overseas"].steps] == ["취합", "집계"]
     assert len(by_key["dep"].steps) == 5
     assert [s.step_order for s in by_key["dep"].steps] == [1, 2, 3, 4, 5]
 

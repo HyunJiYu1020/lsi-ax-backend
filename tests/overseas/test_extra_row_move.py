@@ -115,7 +115,7 @@ def test_amount_follows_the_row_to_the_new_anchor(db):
 
 def test_mcp_move_omits_amount_instead_of_sending_empty(db):
     """MCP 도구가 v를 생략할 때 빈 배열([])을 보내면 안 된다 — 서버가 "빈 배열을 보냈다"로 읽어서
-    400으로 막고, 문서화된 '행 옮기기' 흐름 자체가 죽는다(실제로 그 버그가 있었다)."""
+    400으로 막고, 문서화된 '행 옮기기' 흐름 자체가 죽는다."""
     import inspect
 
     from app import mcp_server

@@ -14,6 +14,9 @@ from app.accounts.overseas.endpoints.collect import change_cp_contract_amount, s
 from app.accounts.overseas.schemas import CpContractAmountIn, CpRow, CpRowsIn
 from app.accounts.overseas.services.cp import contract_at, cp_rows_at
 
+# 여러 달에 걸쳐 저장하는 테스트 — 그 달이 편성 기준월이었던 것으로 흉내 낸다(tests/conftest.py).
+pytestmark = pytest.mark.usefixtures("saves_at_requested_month")
+
 # 개발 DB의 실제 계약과 안 겹치는 가짜 연도.
 YEAR = 2097
 YS = str(YEAR)
@@ -52,7 +55,7 @@ def test_year_total_change_moves_the_quarter_amount(db):
     assert r.after.year_total == pytest.approx(5.2 * M)
     assert r.before.quarter_total == pytest.approx(1.0 * M)
     assert r.after.quarter_total == pytest.approx(1.3 * M)
-    assert r.effective_from == SEP
+    assert r.yyyymm == int(SEP.replace("-", ""))
     # 사람이 승인 전에 읽는 문장 — 저장 단위($)와 집계 표 단위(K$)를 같이 보여줘야 한다.
     assert "1,000,000$ → 1,300,000$" in r.note
     assert "1,000.0K$ → 1,300.0K$" in r.note

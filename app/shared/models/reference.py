@@ -1,9 +1,9 @@
 """기준정보 — 비용계정(Cost Elem.) · 자산 Class 매핑 · 부서코드 · PLM 과제.
 
 화면(기준정보 › 비용계정 / 부서코드 / PLM 과제, 감가상각비 [기준정보] 팝업)이 쓰는 마스터다.
-여태 이 네 표만 브라우저(localStorage)에 있었다. 그러면 ① 옆자리 담당자는 다른 부서코드표를
+서버에 두는 이유: 브라우저(localStorage)에 두면 ① 옆자리 담당자는 다른 부서코드표를
 보고, ② 브라우저를 비우면 표가 사라지고, ③ 챗봇·집계가 서버에서 계정명·FA를 못 찾는다.
-그래서 화면 양식(2026-11 개편)대로 서버에 옮긴다.
+열 구성은 화면 양식을 그대로 따른다.
 
 **적용 시점 규칙**(공통 RULE: "기준정보 변경은 변경한 버전부터, 지난 버전은 그대로")을 표마다
 다르게 푼다 — 화면이 그렇게 갈라 놓았고, 그 이유가 표마다 다르다:
@@ -23,7 +23,20 @@
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    false,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -48,11 +61,11 @@ class RefCostElement(Base):
     중복 code를 어떤 줄로 보내는지 가릴 수 없다.
     """
 
-    __tablename__ = "ref_cost_elements"
+    __tablename__ = "mst_cost_elements"
     __table_args__ = (
-        UniqueConstraint("year", "sort_order", name="uq_ref_cost_elements_key"),
-        CheckConstraint("code <> ''", name="ck_ref_cost_elements_code_not_empty"),
-        Index("ix_ref_cost_elements_year_code", "year", "code"),
+        UniqueConstraint("year", "sort_order", name="uq_mst_cost_elements_key"),
+        CheckConstraint("code <> ''", name="ck_mst_cost_elements_code_not_empty"),
+        Index("ix_mst_cost_elements_year_code", "year", "code"),
         {
             "comment": "기준정보 › 비용계정(Cost Elem.) 연 단위 마스터. 표 순서가 키라 연도 전체를 "
             "교체해서 쓴다 — 같은 Cost Elem.이 구분만 달리 두 줄 있을 수 있다."
@@ -69,6 +82,13 @@ class RefCostElement(Base):
     a3: Mapped[str] = mapped_column(String(40), default="", comment='계정(3)("21 감가상각비")')
     a4: Mapped[str] = mapped_column(String(40), default="", comment='계정(4)("36 감가상각비")')
     name: Mapped[str] = mapped_column(String(100), comment='계정(5) = 계정명("감가상각비-기계장치"). 표·엑셀에 찍히는 이름')
+    account_key: Mapped[str] = mapped_column(
+        String(32), default="", index=True,
+        comment="**대상계정** — 이 ERP 코드가 들어가는 편성 계정(accounts.key). 양식의 그 열이다. "
+        "빈 문자열이면 미지정이고 오류가 아니다(담당자가 기준정보 화면에서 채운다) — FK를 걸지 "
+        "않는 이유가 그 빈 문자열이다(close_vouchers.account_key와 같은 모양). 같은 code가 두 줄 "
+        "있을 수 있으므로 (year, code)로 조회할 때 두 줄의 account_key가 다르면 모순이다 — 쓰기 쪽에서 막는다",
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
     )
@@ -86,13 +106,13 @@ class RefCostElementSnapshot(Base):
     만들었을 때) "어느 연도 표에서 떠 온 사본인지"가 화면 안내문에 그대로 나가야 한다.
     """
 
-    __tablename__ = "ref_cost_element_snapshots"
+    __tablename__ = "mst_cost_element_snapshots"
     __table_args__ = (
         UniqueConstraint(
-            "basis_year", "version_kind", "version_seq", "sort_order", name="uq_ref_cost_element_snapshots_key"
+            "basis_year", "version_kind", "version_seq", "sort_order", name="uq_mst_cost_element_snapshots_key"
         ),
-        CheckConstraint(_CK_KIND, name="ck_ref_cost_element_snapshots_kind"),
-        CheckConstraint(_CK_SEQ, name="ck_ref_cost_element_snapshots_seq"),
+        CheckConstraint(_CK_KIND, name="ck_mst_cost_element_snapshots_kind"),
+        CheckConstraint(_CK_SEQ, name="ck_mst_cost_element_snapshots_seq"),
         {
             "comment": "버전(연·종류·월/P번호)을 처음 열 때 복사한 비용계정 사본. 연도표를 나중에 "
             "고쳐도 지난 버전 계정명이 소급해 바뀌지 않게 한다."
@@ -112,6 +132,10 @@ class RefCostElementSnapshot(Base):
     a3: Mapped[str] = mapped_column(String(40), default="", comment="복사 시점의 계정(3)")
     a4: Mapped[str] = mapped_column(String(40), default="", comment="복사 시점의 계정(4)")
     name: Mapped[str] = mapped_column(String(100), comment="복사 시점의 계정(5) = 계정명")
+    account_key: Mapped[str] = mapped_column(
+        String(32), default="", comment="복사 시점의 대상계정. 계정 체계가 연중에 바뀌면 코드→계정 대응도 "
+        "같이 바뀌므로, 확정된 버전이 그때의 대응을 유지해야 지난달 보고 숫자가 소급해서 흔들리지 않는다",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="사본을 만든 시각(=그 버전을 처음 연 시각)"
     )
@@ -128,10 +152,10 @@ class RefAssetClass(Base):
     고정이라, 달마다 다른 값일 이유가 없다(그래서 화면도 이 표만 버전 선택 없이 보여준다).
     """
 
-    __tablename__ = "ref_asset_classes"
+    __tablename__ = "mst_asset_classes"
     __table_args__ = (
-        UniqueConstraint("asset_class", name="uq_ref_asset_classes_key"),
-        CheckConstraint("asset_class <> ''", name="ck_ref_asset_classes_class_not_empty"),
+        UniqueConstraint("asset_class", name="uq_mst_asset_classes_key"),
+        CheckConstraint("asset_class <> ''", name="ck_mst_asset_classes_class_not_empty"),
         {
             "comment": "자산 Class → 비용계정(Cost Elem.) 매핑. 감가상각비만 쓴다. 신규 투자는 Asset "
             "Class가 없어 '신규투자' 한 줄을 약속된 키로 둔다."
@@ -164,12 +188,12 @@ class RefDeptCode(Base):
     fam3는 화면 표에 없지만 생소비·정률기술료가 쓰는 제품군 코드라 데이터로는 남긴다.
     """
 
-    __tablename__ = "ref_dept_codes"
+    __tablename__ = "mst_dept_codes"
     __table_args__ = (
-        UniqueConstraint("basis_year", "version_kind", "version_seq", "code", name="uq_ref_dept_codes_key"),
-        CheckConstraint(_CK_KIND, name="ck_ref_dept_codes_kind"),
-        CheckConstraint(_CK_SEQ, name="ck_ref_dept_codes_seq"),
-        CheckConstraint("state IN ('사용', '폐기')", name="ck_ref_dept_codes_state"),
+        UniqueConstraint("basis_year", "version_kind", "version_seq", "code", name="uq_mst_dept_codes_key"),
+        CheckConstraint(_CK_KIND, name="ck_mst_dept_codes_kind"),
+        CheckConstraint(_CK_SEQ, name="ck_mst_dept_codes_seq"),
+        CheckConstraint("state IN ('사용', '폐기')", name="ck_mst_dept_codes_state"),
         {
             "comment": "기준정보 › 부서코드(Cost Center) — 버전별. 조직 개편이 지난 버전 검증 결과를 "
             "바꾸지 않도록 버전마다 따로 둔다. 새 버전은 직전 버전을 복사해 시작한다."
@@ -189,6 +213,11 @@ class RefDeptCode(Base):
     team_l: Mapped[str] = mapped_column(String(60), default="", comment='팀실 大("System LSI사업부")')
     functional_area: Mapped[str] = mapped_column(String(10), default="", comment='Functional Area("6000"). 집계·분석의 FA 묶음 키')
     fam3: Mapped[str] = mapped_column(String(30), default="", comment="제품군 FAM3 코드(화면 표에는 없지만 생소비·정률기술료가 쓴다)")
+    is_shared: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(),
+        comment="공용 부서코드 여부(NRE 공용 등). True면 전표만 보고 연구소를 가를 수 없어 실적결산 "
+        "2단계가 적요의 CP 표시까지 본다 — 있으면 CP(미청구 NRE), 없으면 해외연구소 실적 제외",
+    )
     is_rep: Mapped[bool] = mapped_column(
         default=False, comment="대표코드 여부. 팀실 小 하나당 하나여야 한다(둘 이상이면 화면이 경고 — DB는 막지 않는다)"
     )
@@ -206,18 +235,17 @@ class RefPlmTask(Base):
     계약" 목록을 바꾼다. 지난 버전을 지금 Drop 목록으로 다시 검증하면 이미 확정한 편성안이 오류로
     바뀐다.
 
-    예전 화면은 이 표를 'Drop 과제 목록'으로만 들고 있었다. 2026-11 개편으로 PLM 과제 전체를
-    받아 status로 Drop을 가려내는 방식이 됐다 — Drop만 받으면 "Drop이 아닌데 왜 안 보이냐"를
+    PLM 과제 전체를 받아 status로 Drop을 가려낸다 — Drop만 받으면 "Drop이 아닌데 왜 안 보이냐"를
     담당자가 확인할 방법이 없다(목록에 없는 과제와 정상 과제가 구분되지 않는다).
     """
 
-    __tablename__ = "ref_plm_tasks"
+    __tablename__ = "mst_plm_tasks"
     __table_args__ = (
-        UniqueConstraint("basis_year", "version_kind", "version_seq", "task_code", name="uq_ref_plm_tasks_key"),
-        CheckConstraint(_CK_KIND, name="ck_ref_plm_tasks_kind"),
-        CheckConstraint(_CK_SEQ, name="ck_ref_plm_tasks_seq"),
-        CheckConstraint("task_code <> ''", name="ck_ref_plm_tasks_code_not_empty"),
-        Index("ix_ref_plm_tasks_status", "basis_year", "version_kind", "version_seq", "status"),
+        UniqueConstraint("basis_year", "version_kind", "version_seq", "task_code", name="uq_mst_plm_tasks_key"),
+        CheckConstraint(_CK_KIND, name="ck_mst_plm_tasks_kind"),
+        CheckConstraint(_CK_SEQ, name="ck_mst_plm_tasks_seq"),
+        CheckConstraint("task_code <> ''", name="ck_mst_plm_tasks_code_not_empty"),
+        Index("ix_mst_plm_tasks_status", "basis_year", "version_kind", "version_seq", "status"),
         {
             "comment": "기준정보 › PLM 과제 — 버전별. status='Drop'인 과제가 위탁용역비 [검증]의 "
             "Drop 과제 판정에 쓰인다(과제 코드 기준)."
@@ -264,12 +292,12 @@ class RefProduct(Base):
     여러 device가 같은 값을 가질 수 있어 키가 될 수 없다.
     """
 
-    __tablename__ = "ref_products"
+    __tablename__ = "mst_products"
     __table_args__ = (
-        UniqueConstraint("basis_year", "version_kind", "version_seq", "device", name="uq_ref_products_key"),
-        CheckConstraint(_CK_KIND, name="ck_ref_products_kind"),
-        CheckConstraint(_CK_SEQ, name="ck_ref_products_seq"),
-        CheckConstraint("device <> ''", name="ck_ref_products_device_not_empty"),
+        UniqueConstraint("basis_year", "version_kind", "version_seq", "device", name="uq_mst_products_key"),
+        CheckConstraint(_CK_KIND, name="ck_mst_products_kind"),
+        CheckConstraint(_CK_SEQ, name="ck_mst_products_seq"),
+        CheckConstraint("device <> ''", name="ck_mst_products_device_not_empty"),
         {
             "comment": "기준정보 › 제품정보(SC_FMMS). 제품 → 제품군(fam1~fam4) 매핑을 여러 계정이 "
             "같이 쓴다. 버전별이고 새 버전은 직전 버전을 복사해 시작한다."
@@ -319,16 +347,16 @@ class RefChangeLog(Base):
     기록에 거짓 주체가 들어간다(빈칸보다 나쁘다). 인증이 붙으면 users.id로 승격한다.
     """
 
-    __tablename__ = "ref_change_logs"
+    __tablename__ = "mst_change_logs"
     __table_args__ = (
         CheckConstraint(
             "table_key IN ('cost_element', 'asset_class', 'dept', 'plm', 'product', 'close_dept_rule')",
-            name="ck_ref_change_logs_table_key",
+            name="ck_mst_change_logs_table_key",
         ),
-        CheckConstraint("how IN ('screen', 'upload', 'copy', 'seed', 'chat')", name="ck_ref_change_logs_how"),
-        Index("ix_ref_change_logs_table_scope", "table_key", "scope", "changed_at"),
+        CheckConstraint("how IN ('screen', 'upload', 'copy', 'seed', 'chat')", name="ck_mst_change_logs_how"),
+        Index("ix_mst_change_logs_table_scope", "table_key", "scope", "changed_at"),
         {
-            "comment": "기준정보 변경 이력 헤더(저장 한 번 = 한 행). 바뀐 행 상세는 ref_change_rows. "
+            "comment": "기준정보 변경 이력 헤더(저장 한 번 = 한 행). 바뀐 행 상세는 mst_change_rows. "
             "변경이 없는 저장은 기록하지 않는다."
         },
     )
@@ -380,15 +408,15 @@ class RefChangeRow(Base):
     after가 비어 있다.
     """
 
-    __tablename__ = "ref_change_rows"
+    __tablename__ = "mst_change_rows"
     __table_args__ = (
-        CheckConstraint("change IN ('add', 'del', 'chg')", name="ck_ref_change_rows_change"),
-        Index("ix_ref_change_rows_log", "log_id"),
+        CheckConstraint("change IN ('add', 'del', 'chg')", name="ck_mst_change_rows_change"),
+        Index("ix_mst_change_rows_log", "log_id"),
         {"comment": "기준정보 변경에서 바뀐 행의 before/after(바뀐 칸만). 상한을 넘으면 행이 없다."},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    log_id: Mapped[int] = mapped_column(ForeignKey("ref_change_logs.id", ondelete="CASCADE"), comment="ref_change_logs.id")
+    log_id: Mapped[int] = mapped_column(ForeignKey("mst_change_logs.id", ondelete="CASCADE"), comment="mst_change_logs.id")
     row_key: Mapped[str] = mapped_column(
         String(80), comment='그 표에서 행을 가리키는 키(부서코드 · 과제코드 · device · "Cost Elem.|구분#n")'
     )

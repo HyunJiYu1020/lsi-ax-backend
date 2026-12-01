@@ -41,11 +41,14 @@ from app.accounts.overseas.services.aggregate import (
     cp_quarter_amounts,
     extra_row_months,
     krw_months,
+    to_17,
 )
 
+from app.accounts.overseas.endpoints.scenario_pick import scenario_pick
 from app.db.session import get_db
 from app.shared.models.common import CostEntry, CostEntryDetail, ExtraCol
 from app.accounts.overseas.schemas import (
+    AggregateCustomRow,
     AggregateDerivedCol,
     AggregateRow,
     AggregateTable,
@@ -99,7 +102,7 @@ def _uploaded_lab_pks(db: Session, ym: int, version: str) -> set[str]:
         select(CostEntry.scope_code)
         .join(CostEntryDetail, CostEntryDetail.cost_entry_id == CostEntry.id)
         .where(
-            CostEntry.account_code == ACCOUNT_KEY,
+            CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.version == version,
             CostEntry.yyyymm == ym,
             CostEntry.label.is_(None),
@@ -133,25 +136,37 @@ def check_overseas_confirm(
     # rate_arrays가 "없는 달"로 실패하지 않고 12개월 값을 그대로 돌려준다(여기서 직접 판정한다).
     # 적용 환율 조합 자체가 없으면(그 연도 환율이 업로드된 적 없음) rate_arrays가 404로 멈추는데,
     # 이 엔드포인트는 "무엇이 없는지 보고하는 게 일"이라 멈추지 않고 12개월 전부 미등록으로 담는다.
-    try:
-        rates = rate_arrays(db, basis_year, month, version, set(), ())["USD"]
-        fx_missing = [m for m, v in enumerate(rates, start=1) if not v]
-    except HTTPException as e:
-        if e.status_code != 404 or not str(e.detail).startswith(APPLIED_MISSING_PREFIX):
-            raise
-        fx_missing = list(range(1, 13))
-    if fx_missing:
-        blocking.append(
-            f"적용 환율(원/$)이 없는 달이 있다({', '.join(f'{m}월' for m in fx_missing)}) — "
-            "기준정보 › 환율에 그 달 값을 넣어야 확정할 수 있다."
-        )
-
-    # ② 미업로드 연구소 — 합계는 올라온 것만 더하므로 금액은 그대로지만, 그 사실을 단서로 남긴다.
     labs = [
         lab
         for lab in lab_views(db, f"{basis_year:04d}-{month:02d}")
         if lab.is_active and (lab.part_code or "").upper() != "TOTAL"
     ]
+    # 현지통화 연구소(ILS · INR …)는 현지통화 → $ 환산이 한 번 더 필요해서 그 통화 환율도 봐야 한다.
+    # 원화(KRW)·달러(USD) 연구소는 따로 볼 환율이 없다(rate_arrays도 둘은 만들지 않는다).
+    local_curs = sorted({(lab.currency or "").upper() for lab in labs} - {"", "USD", "KRW"})
+    try:
+        arrays = rate_arrays(db, basis_year, month, version, set(local_curs), ())
+        fx_missing = [m for m, v in enumerate(arrays["USD"], start=1) if not v]
+        local_fx_missing = {
+            c: miss for c in local_curs if (miss := [m for m, v in enumerate(arrays[c], start=1) if not v])
+        }
+    except HTTPException as e:
+        if e.status_code != 404 or not str(e.detail).startswith(APPLIED_MISSING_PREFIX):
+            raise
+        fx_missing = list(range(1, 13))
+        local_fx_missing = {c: list(range(1, 13)) for c in local_curs}
+    if fx_missing:
+        blocking.append(
+            f"적용 환율(원/$)이 없는 달이 있다({', '.join(f'{m}월' for m in fx_missing)}) — "
+            "기준정보 › 환율에 그 달 값을 넣어야 확정할 수 있다."
+        )
+    for c, miss in local_fx_missing.items():
+        blocking.append(
+            f"{c} 환율이 없는 달이 있다({', '.join(f'{m}월' for m in miss)}) — 그 통화를 쓰는 연구소는 "
+            "현지통화 → $ 환산이 안 된다. 기준정보 › 환율에 그 달 값을 넣어야 확정할 수 있다."
+        )
+
+    # ② 미업로드 연구소 — 합계는 올라온 것만 더하므로 금액은 그대로지만, 그 사실을 단서로 남긴다.
     uploaded_pks = _uploaded_lab_pks(db, ym, version)
     by_code: dict[str, list] = {}
     for lab in labs:
@@ -209,6 +224,7 @@ def check_overseas_confirm(
         warnings=warnings,
         note=note,
         fx_missing_months=fx_missing,
+        local_fx_missing_months=local_fx_missing,
         missing_labs=missing_labs,
         lab_count=lab_count,
         uploaded=lab_count - len(missing_labs),
@@ -234,8 +250,8 @@ def get_labor_ratio(
     기준은 /overseas/summary와 같다: 원화 환산 + CP는 계약 금액을 분기 말에 넣는다. 분기·연간은
     기간 합계끼리 나눈다 — 분모가 0이면 비율이 없으므로 0이 아니라 null로 돌려준다(화면 '—').
 
-    basis_month · kind(· plan_no)는 집계표와 같은 "어느 버전인가"다 — 전에는
-    기준월을 DB 최신 속보로 혼자 정해서 과거 버전의 인건비율을 낼 수 없었다. 재료 읽기는
+    basis_month · kind(· plan_no)는 집계표와 같은 "어느 버전인가"다 — 기준월을
+    DB 최신 속보로 혼자 정하면 과거 버전의 인건비율을 낼 수 없다. 재료 읽기는
     집계표와 **같은 함수**(table_inputs)를 쓴다: 연구소 추리기·추가 행·환율 규칙이 갈리면
     같은 화면의 집계표와 인건비율이 다른 분모를 쓴다."""
     ix = PERIOD_IX.get(period)
@@ -331,7 +347,7 @@ def _lab_groups(labs: dict, pks: list[str]) -> list[LabGroup]:
     return groups
 
 
-@router.get("/overseas/lab-tables", response_model=LabTablesOut)
+@router.get("/overseas/lab-tables", response_model=LabTablesOut, dependencies=[Depends(scenario_pick)])
 def get_lab_tables(
     basis_year: int,
     version: str = "cur",
@@ -374,7 +390,7 @@ def get_lab_tables(
     )
 
 
-@router.get("/overseas/aggregate-table", response_model=AggregateTable)
+@router.get("/overseas/aggregate-table", response_model=AggregateTable, dependencies=[Depends(scenario_pick)])
 def get_aggregate_table(
     basis_year: int,
     version: str = "cur",
@@ -437,13 +453,42 @@ def get_aggregate_table(
         rows=[AggregateRow(**r) for r in rows],
         derived_cols=[AggregateDerivedCol(**c) for c in derived_cols],
         derived_rows=derived_rows,
+        custom_rows=[
+            AggregateCustomRow(
+                label=c["label"], label_en=c["label_en"], anchor_key=c["anchor_key"],
+                format="usd" if mode == "usd" else "krw", values=to_17(c["months"], "sum"),
+            )
+            for c in _custom_label_rows(inp, mode)
+        ],
     )
 
 
 
+def _custom_label_rows(inp, mode: str) -> list[dict]:
+    """취합에서 연구소가 추가한 원시 행을 **라벨로 합친 한 줄**씩 만든다 — 집계 ①에 끼워 넣는 줄이다.
+    원화 표면 그 버전의 원/$ 적용 환율(fx_applied_rates · 말일/월평균 규칙 적용)로 환산해서 더한다.
+    서버가 계산해 내려준다 — 같은 표 안에서
+    45행은 서버 환율, 추가 행은 브라우저 환율로 환산되면 둘이 어긋날 수 있다.
+
+    anchor_key는 그 라벨의 행 중 처음으로 자리를 지정한 것을 쓴다(화면이 끼워 넣을 위치)."""
+    by_label: dict[str, dict] = {}
+    for row in inp.extra_rows:
+        if row.is_derived or row.lab_pk == ALL_SCOPE:
+            continue
+        label = (row.label or "").strip() or "(이름 없음)"
+        g = by_label.setdefault(
+            label, {"label": label, "label_en": row.label_en or "", "anchor_key": row.anchor_key, "months": [0.0] * 12}
+        )
+        if not g["anchor_key"] and row.anchor_key:
+            g["anchor_key"] = row.anchor_key
+        for j, v in enumerate((row.v or [])[:12]):
+            g["months"][j] += n(v) * inp.rate[j] if (mode == "krw" and inp.rate) else n(v)
+    return list(by_label.values())
+
+
 def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: list) -> list[dict]:
     """집계 ① 표의 파생 열 값. 열 자체는 DB에 있고(extra_cols · formula) 칸 값은 저장하지 않아
-    매번 계산한다 — 프런트 ovXVal이 하던 계산을 옮긴 것이다.
+    매번 계산한다.
 
     행 세 종류를 모두 담는다. 화면이 표를 그릴 때 45행 사이에 추가 행·파생 행을 끼워 넣는데
     (그 끼워 넣기는 **배치**라 화면에 남겨 뒀다), 그래서 값은 순서가 아니라 **행 키로** 찾게 준다:
@@ -473,18 +518,9 @@ def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: l
         ("k:" + r["key"], list(r["values"][:12]), r["format"], None) for r in rows if r.get("key")
     ]
 
-    # ② 취합에서 연구소가 추가한 원시 행 — 집계표에서는 **라벨로 합친 한 줄**이다(프런트
-    # ovPLCustomRows와 같은 규칙). 원화 표에서는 그 연구소 환율로 환산해서 더한다.
-    by_label: dict[str, list[float]] = {}
-    for row in inp.extra_rows:
-        if row.is_derived or row.lab_pk == ALL_SCOPE:
-            continue
-        label = (row.label or "").strip() or "(이름 없음)"
-        acc = by_label.setdefault(label, [0.0] * 12)
-        for j, v in enumerate((row.v or [])[:12]):
-            acc[j] += n(v) * inp.rate[j] if (mode == "krw" and inp.rate) else n(v)
+    # ② 취합에서 연구소가 추가한 원시 행 — 집계표 응답의 custom_rows와 같은 값(_custom_label_rows).
     fmt = "usd" if mode == "usd" else "krw"
-    key_rows += [("l:" + label, mon, fmt, None) for label, mon in by_label.items()]
+    key_rows += [("l:" + c["label"], c["months"], fmt, None) for c in _custom_label_rows(inp, mode)]
 
     # ③ 집계에서 추가한 파생 행 — 비율이면 "구간 분자 합 ÷ 구간 분모 합"이라 근거(basis)를 같이 넘긴다.
     # 값과 근거는 호출부가 이미 이 표의 단위로 평가해서 넘겨준다(원화면 재료를 환산한 뒤 계산한
@@ -500,7 +536,7 @@ def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: l
     return derived_columns(cols, key_rows)
 
 
-@router.get("/overseas/labor-ratio-table", response_model=LaborRatioTable)
+@router.get("/overseas/labor-ratio-table", response_model=LaborRatioTable, dependencies=[Depends(scenario_pick)])
 def get_labor_ratio_table(
     basis_year: int,
     version: str = "cur",
@@ -537,7 +573,7 @@ def get_labor_ratio_table(
     )
 
 
-@router.get("/overseas/lab-monthly", response_model=LabMonthlyOut)
+@router.get("/overseas/lab-monthly", response_model=LabMonthlyOut, dependencies=[Depends(scenario_pick)])
 def get_lab_monthly(
     basis_year: int,
     version: str = "cur",

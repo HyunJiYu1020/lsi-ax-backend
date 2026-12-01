@@ -82,7 +82,7 @@ def list_errors(
     limit: int = 100,
     db: Session = Depends(get_db),
 ) -> list[ErrorLogOut]:
-    """서버 로그 조회. 이제 미처리 500(log_level=ERROR)과 서버가 거절한 4xx(WARNING)가 같이
+    """서버 로그 조회. 미처리 500(log_level=ERROR)과 서버가 거절한 4xx(WARNING)가 같이
     쌓이므로, 한쪽만 보려면 log_level로 거른다. 파라미터 이름(status_code·path)은 호출하는
     쪽을 깨지 않으려고 그대로 두고 안에서 표준 컬럼(http_status·api_url)에 맞춘다."""
     stmt = select(ErrorLog).order_by(ErrorLog.occurred_at.desc()).limit(min(limit, 500))

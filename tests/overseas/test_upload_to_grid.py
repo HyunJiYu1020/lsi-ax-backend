@@ -216,7 +216,9 @@ def test_file_lands_in_the_pending_card_before_anything_changes(result):
     # '–'인 표는 "0으로 채워진 실제 값"으로 읽히고, 바로 위 업로드 현황표의 '미'와 화면이 서로
     # 다른 말을 하게 된다. 그 연구소에 이미 올라온 값이 있는 DB에서 돌 수도 있으니 둘 다 받는다.
     if result["before"] is None:
-        assert "아직 올라온 비용 시트가 없습니다" in result["beforeEmpty"], result["beforeEmpty"]
+        # 문구는 core.js의 ovNoUpSay가 만든다. 이 분기는 SIRC에 값이 없는 DB에서만 타므로,
+        # 기대 문구가 core.js와 어긋나도 값이 있는 DB에서는 드러나지 않는다.
+        assert "업로드 된 비용 데이터가 없습니다" in result["beforeEmpty"], result["beforeEmpty"]
     else:
         before = [c["txt"] for c in _row(result["before"], "Salaries & Wages")["cells"][:12]]
         assert before != [str(v) for v in SAL], "반영 전에 이미 파일 값이 그리드에 들어가 있다"
@@ -303,9 +305,8 @@ def test_grid_computes_a_subtotal_rows_quarter_and_flags_the_gap(result):
 def test_grid_tells_a_reported_zero_apart_from_a_blank(result):
     """0으로 보고한 달은 "0", 아직 안 올라온 달만 "–" — 그리드도 미리보기와 같은 구분을 한다.
 
-    업로드 파싱(null ≠ 0) · 서버 저장(missing_cell) · 미리보기(ovModVal)가 전부 지켜 온 구분인데
-    취합 그리드만 ovF.usd를 그대로 써서 0을 "–"로 적고 있었다(2026-11-19 고침). 마지막 표시에서
-    뭉개지면 담당자 입장에서는 "연구소가 0을 냈다"와 "아직 안 냈다"가 같은 화면이 된다.
+    업로드 파싱(null ≠ 0) · 서버 저장(missing_cell) · 미리보기(ovModVal)가 전부 지키는 구분이다.
+    취합 그리드가 ovF.usd를 그대로 쓰면 0을 "–"로 적는다. 마지막 표시에서 뭉개지면 담당자 입장에서는 "연구소가 0을 냈다"와 "아직 안 냈다"가 같은 화면이 된다.
     """
     welf = _row(result["grid"], "Welfare, Health Insurance")
     assert [c["txt"] for c in welf["cells"][:12]] == ["0"] * 12, "0으로 보고한 달이 –로 보인다"
@@ -366,3 +367,13 @@ def test_that_mismatching_total_is_painted_and_explains_itself_on_hover(result):
         assert "ovf-err" in c["flag"], f"{j+1}월 칸에 이상값 표시가 없다(flag={c['flag']!r})"
         assert str(FILE_TOT[j]) in c["title"], f"{j+1}월 안내에 올라온 값이 없다: {c['title']!r}"
         assert str(LABOR[j]) in c["title"], f"{j+1}월 안내에 집계한 값이 없다: {c['title']!r}"
+
+
+def test_preview_modal_saves_all_labs_with_one_origin_button(result):
+    """미리보기 창에는 연구소별 [반영]이 없고, 우하단 [원본 저장] 하나가 올린 연구소 전부를 저장한다.
+    [이 파일 버리기]는 연구소(파일)별로 남는다."""
+    acts = result["modalActs"]
+    assert not [a for a in acts if a["act"] == "pendApply"]
+    save = [a for a in acts if a["act"] == "pendApplyAll"]
+    assert len(save) == 1 and save[0]["txt"] == "원본 저장"
+    assert [a for a in acts if a["act"] == "pendDrop"]

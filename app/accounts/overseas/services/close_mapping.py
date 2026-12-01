@@ -17,7 +17,14 @@ from app.shared.core.periods import month_value, yyyymm
 from app.shared.core.values import n
 from app.shared.core.voucher_match import match_rule, normalize, suggest_lab, suggest_rules
 from app.shared.models.account import Account
-from app.shared.models.close import CloseAccountStage, CloseDeptRule, CloseMatchRule, CloseVoucher, CloseVoucherMap
+from app.shared.models.close import (
+    CloseAccountCriterion,
+    CloseAccountStage,
+    CloseMatchRule,
+    CloseVoucher,
+    CloseVoucherMap,
+)
+from app.shared.models.reference import RefDeptCode
 from app.shared.models.version import Version, VersionAccountStatus
 from app.shared.schemas.close import (
     AccountSummaryRow,
@@ -44,31 +51,93 @@ def account_names(db: Session) -> dict[str, str]:
 
 
 # ---------- 1단계 취합: 전표 적재 · 계정 자동 분류 ----------
-def dept_rules(db: Session) -> list[CloseDeptRule]:
-    """분류 기준정보. 부서코드를 채운 행이 먼저 오게 정렬한다 — 구체적인 기준이 이겨야 "이 비용계정은
-    전부 A계정, 단 이 부서코드만 B계정"을 두 줄로 적을 수 있다."""
-    rows = list(db.scalars(select(CloseDeptRule)))
-    return sorted(rows, key=lambda r: (0 if r.cost_center else 1, r.cost_center, r.account_code))
+def shared_centers(db: Session) -> set[str]:
+    """공용 부서코드(NRE 공용 등) 집합. 2단계 AI가 "전표만 보고 연구소를 가를 수 없다"를 알아야
+    적요의 CP 표시까지 보기 때문에 필요하다.
+
+    부서코드 기준정보(mst_dept_codes)에서 읽는다. 연도를 가리지 않는 이유: '공용이다'는 그 부서코드의
+    성질이고 버전마다 달라지는 값이 아니다. 버전 사본이 여러 벌이라 DISTINCT로 모은다."""
+    rows = db.scalars(
+        select(RefDeptCode.code).where(RefDeptCode.is_shared, RefDeptCode.code != "").distinct()
+    )
+    return {c for c in rows if c}
 
 
-def classify(voucher: CloseVoucher, rules: list[CloseDeptRule]) -> tuple[str, str, str]:
-    """(계정 key, 근거, 설명). 못 찾으면 빈 문자열 — 오류가 아니라 "기준정보에 아직 없는 조합"이고,
-    화면이 알림으로 띄워 담당자가 기준정보를 고치거나 직접 지정한다."""
-    code = (voucher.account_code or "").strip()
-    center = (voucher.cost_center or "").strip()
-    for rule in rules:
-        if rule.account_code != code:
-            continue
-        if rule.cost_center and rule.cost_center != center:
-            continue
-        if rule.cost_center:
-            note = rule.note or f"부서코드 {rule.cost_center} + 비용계정 {code}"
-            return rule.account_key, "rule", note
-        # 부서코드 없는 기준은 "비용계정만으로 분류"다 — 맞기는 하지만 부서 확인이 안 된 분류라서
-        # 화면이 따로 셀 수 있게 근거를 구분해 둔다(weak_count).
-        note = rule.note or f"비용계정 {code} (부서코드 기준 없음)"
-        return rule.account_key, "account", note
-    return "", "", f"부서코드 {center or '–'} + 비용계정 {code or '–'} 조합이 기준정보에 없다"
+# 조건이 가리킬 수 있는 전표 열 — close_vouchers의 실제 컬럼만 허용한다. 화면이 보낸 이름을
+# getattr로 바로 쓰면 없는 컬럼 이름이 들어와도 조용히 "빈 값"으로 비교되어 아무것도 안 걸린다.
+CRITERIA_FIELDS = frozenset(
+    {
+        "posted_on", "voucher_no", "line_no", "account_code", "account_name", "cost_center",
+        "cost_center_name", "project_code", "vendor", "text", "currency", "fc_amount",
+        "krw_amount", "ref_no", "assignment", "samsung_doc_no", "business", "doc_type",
+        "job_category", "local_currency", "user_name", "doc_date", "functional_area",
+        "customer", "ver",
+    }
+)
+
+
+def criteria_rows(db: Session, account_key: str | None = None) -> list[CloseAccountCriterion]:
+    stmt = select(CloseAccountCriterion)
+    if account_key is not None:
+        stmt = stmt.where(CloseAccountCriterion.account_key == account_key)
+    return sorted(db.scalars(stmt), key=lambda r: (r.account_key, r.group_no, r.seq))
+
+
+def _cmp(value: str, needle: str, op: str) -> bool:
+    """비교는 둘이다 — equals(같음) · contains(포함). 부정은 negate가 뒤집는다(화면 연산자 4종).
+
+    starts_with를 두지 않은 이유: 앞자리로 거는 규칙이 지금 자료에 없고, 필요하면
+    "포함 X AND 포함하지 않음 Y"로 좁힐 수 있다. equals는 남긴다 — 코스트센터·계정코드는 코드
+    목록이라 포함으로 비교하면 짧은 코드가 긴 코드에 걸린다(C10I381이 C10I3810을 집는다)."""
+    return value == needle if op == "equals" else needle in value
+
+
+def criterion_hit(voucher: CloseVoucher, rule: CloseAccountCriterion) -> bool:
+    """조건 한 줄이 이 전표에 맞나.
+
+    **부정(negate)은 값 목록 전체에 한 번만 붙인다(드모르간).** 값마다 뒤집으면 뜻이 달라진다:
+    미포함 ["해외법인", "CP"]를 any(not contains)로 쓰면 "해외법인 분담금"이 CP를 안 가졌다는
+    이유로 참이 되어, 값이 둘 이상인 부정 조건은 **언제나 참**이 된다(조건이 아무 역할을 안 하는데
+    화면에는 걸려 있는 것으로 보인다). 긍정은 "하나라도 맞으면"(OR), 부정은 "전부 아니어야"(AND)다.
+    """
+    values = [normalize(v) for v in (rule.match_values or [])]
+    values = [v for v in values if v]
+    if not values or rule.voucher_field not in CRITERIA_FIELDS:
+        return False
+    raw = getattr(voucher, rule.voucher_field, None)
+    value = normalize(raw if raw is not None else "")
+    hit = any(_cmp(value, needle, rule.match_op) for needle in values)
+    return (not hit) if rule.negate else hit
+
+
+def classify_by_criteria(
+    voucher: CloseVoucher, criteria: list[CloseAccountCriterion]
+) -> tuple[str, str, str]:
+    """(계정 key, 근거, 설명). 조건 안의 줄은 AND, 조건끼리는 OR이다.
+
+    구체적인 조건이 먼저 이긴다 — 비용계정만 보는 조건보다 코스트센터 등을 같이 보는 조건을 앞세운다.
+    해외연구소 코스트센터에서 나온 전표는 계정코드가 감가 코드여도 해외연구소 몫이기 때문이다.
+    """
+    groups: dict[tuple[str, int], list[CloseAccountCriterion]] = {}
+    for r in criteria:
+        groups.setdefault((r.account_key, r.group_no), []).append(r)
+
+    def specific(rules: list[CloseAccountCriterion]) -> bool:
+        return any(r.voucher_field != "account_code" for r in rules)
+
+    for want_specific in (True, False):
+        for (account_key, group_no), rules in sorted(groups.items()):
+            usable = [r for r in rules if (r.match_values or []) and r.voucher_field in CRITERIA_FIELDS]
+            if not usable or specific(usable) is not want_specific:
+                continue
+            if all(criterion_hit(voucher, r) for r in usable):
+                fields = " + ".join(dict.fromkeys(r.voucher_field for r in usable))
+                note = next((r.note for r in usable if r.note), "") or f"조건 {group_no + 1} ({fields})"
+                # 비용계정만 보는 조건은 부서 확인이 안 된 분류라 근거를 가른다(화면 weak_count).
+                return account_key, ("rule" if want_specific else "account"), note
+    return "", "", "분류 조건에 걸리는 계정이 없다 (1단계 기준정보 탭에서 조건을 확인하세요)"
+
+
 
 
 def map_rows(db: Session, year: int, month: int, account_key: str | None = None) -> dict[tuple[str, int], CloseVoucherMap]:
@@ -145,7 +214,7 @@ def hints(db: Session, year: int, month: int, account_key: str) -> dict:
     out: dict[str, dict[str, str]] = {}
     for field, table in by_key.items():
         out[field] = {value: next(iter(pks)) for value, pks in table.items() if len(pks) == 1}
-    out["shared_centers"] = {r.cost_center for r in dept_rules(db) if r.is_shared and r.cost_center}
+    out["shared_centers"] = shared_centers(db)
     return out
 
 
@@ -379,7 +448,7 @@ def account_done(db: Session, year: int, month: int, account_key: str) -> bool:
             Version.year == year,
             Version.month == month,
             Version.kind == "actual",
-            VersionAccountStatus.account_code == account_key,
+            VersionAccountStatus.account_key == account_key,
         )
     )
     return status == "done"

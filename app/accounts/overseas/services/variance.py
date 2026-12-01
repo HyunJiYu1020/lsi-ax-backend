@@ -168,14 +168,16 @@ def variance_cells(
     base_extras: dict | None = None,
     rates: tuple[dict[str, list[float]], dict[str, list[float]]] | None = None,
 ) -> dict[str, dict[str, float]]:
-    """계정 키 → {cur, base, fx_local, fx_usd, fx_outside} (원). 화면 core.js의 ovAnaEl과 같은 식.
+    """계정 키 → {cur, base, fx_local, fx_usd, fx_outside} (원). 화면 v3 목업(ovAnaEl)과 같은 식.
 
-    환차 분해(현지통화 연구소):
+    환차 분해(현지통화 연구소) — **$→원을 먼저 뗀다**(보고 기준과 같은 순서):
       현지금액 L = K$ × (현지/$)
-      ① 현지→$ 환차 = (L당월 ÷ 현지환율당월 − L당월 ÷ 현지환율비교) × 원/$당월
-      ② $→원 환차  = (L당월 ÷ 현지환율비교) × (원/$당월 − 원/$비교)
+      ① $→원 환차  = $당월 (= L당월 ÷ 현지환율당월) × (원/$당월 − 원/$비교)
+      ② 현지→$ 환차 = (L당월 ÷ 현지환율당월 − L당월 ÷ 현지환율비교) × 원/$비교
       환차外       = (L당월 − L비교) ÷ 현지환율비교 × 원/$비교
-    USD 연구소는 ①이 없어 fx_local = 0이고, 환차는 K$당월 × (원/$당월 − 원/$비교) 하나뿐이다.
+    그래서 증감 − ① = ($당월 − $비교) × 원/$비교 = **환차外($→원화 기준)**이다 — 현지→$ 효과가
+    들어 있는 환차外다(= ② + 환차外). 순서를 바꾸면(현지→$를 먼저 떼면) 이 값이 $ 증감과 맞지 않는다.
+    USD 연구소는 ②가 없어 fx_local = 0이고, 환차는 $당월 × (원/$당월 − 원/$비교) 하나뿐이다.
     통화가 섞여 있어도 두 칸을 각각 더하면 합이 환차 계와 맞는다 — 그래서 전체 연구소로 봐도 된다.
     """
     local_curs = {
@@ -241,8 +243,8 @@ def fx_amounts(
     if lc and lrc > 0 and lrb > 0:
         local_cur = uc * lrc
         local_base = ub * lrb
-        out["fx_local"] = (local_cur / lrc - local_cur / lrb) * rc
-        out["fx_usd"] = (local_cur / lrb) * (rc - rb)
+        out["fx_usd"] = (local_cur / lrc) * (rc - rb)
+        out["fx_local"] = (local_cur / lrc - local_cur / lrb) * rb
         out["fx_outside"] = ((local_cur - local_base) / lrb) * rb
     else:
         out["fx_usd"] = uc * (rc - rb)
@@ -277,9 +279,8 @@ def variance_rows(cells: dict[str, dict[str, float]]) -> list[VarianceRow]:
             #
             # 분모는 **개발비(매출)=tot**이다(개발비 A가 아니다). 근거는 화면이 사용자에게 적어
             # 주는 문장이다 — "합계 화면은 MARK UP ÷ 개발비(매출) 계산값"(core.js 집계표 안내).
-            # 집계표(aggregate.pl_rows)도 tot을 쓴다. 2026-11-16까지 여기만 A를 써서, MARK UP이
-            # 0이 아닌 데이터에서는 챗봇이 화면과 다른 %를 말하게 되어 있었다(개발 데이터는 B가
-            # 0이라 두 값이 같아서 드러나지 않았다).
+            # 집계표(aggregate.pl_rows)도 tot을 쓴다. 여기만 A를 쓰면 MARK UP이 0이 아닌
+            # 데이터에서 챗봇이 화면과 다른 %를 말한다.
             d, b = cells["tot"], cells["B"]
             cur = (b["cur"] / d["cur"] * 100) if d["cur"] else 0.0
             base = (b["base"] / d["base"] * 100) if d["base"] else 0.0
@@ -308,6 +309,7 @@ def variance_rows(cells: dict[str, dict[str, float]]) -> list[VarianceRow]:
                 fx_local=fx_local,
                 fx_usd=fx_usd,
                 fx_outside=c["fx_outside"],
+                fx_outside_usd_basis=c["fx_outside"] + fx_local,
             )
         )
     return rows
@@ -380,6 +382,7 @@ def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict) -> list[Var
                 base=acc["base"], cur=acc["cur"], diff=acc["cur"] - acc["base"],
                 fx=acc["fx_local"] + acc["fx_usd"], fx_local=acc["fx_local"],
                 fx_usd=acc["fx_usd"], fx_outside=acc["fx_outside"],
+                fx_outside_usd_basis=acc["fx_outside"] + acc["fx_local"],
             )
         out.append(VarianceExtraRow(
             label=label, label_en=g["label_en"],
@@ -451,7 +454,7 @@ def _variance_setup(
     lab_pks = set(labs)
 
     cur_spec = (
-        (basis_year, basis_month, "plan", resolved.default_plan_no)
+        (basis_year, basis_month, "plan", resolved.cur_plan_no or resolved.default_plan_no)
         if kind == "plan"
         else (basis_year, basis_month, kind, "")
     )
@@ -1072,6 +1075,11 @@ def compute_variance_labs(
                 fx_outside=tot["fx_outside"],
                 labor_outside=lab_cell["fx_outside"],
                 non_labor_outside=tot["fx_outside"] - lab_cell["fx_outside"],
+                # 환차外($→원화 기준) = 증감 − $→원 = 환차外 + 현지→$ (인건비도 같은 식으로 따로 낸다)
+                fx_outside_usd_basis=tot["fx_outside"] + tot["fx_local"],
+                labor_outside_usd_basis=lab_cell["fx_outside"] + lab_cell["fx_local"],
+                non_labor_outside_usd_basis=(tot["fx_outside"] + tot["fx_local"])
+                - (lab_cell["fx_outside"] + lab_cell["fx_local"]),
                 splittable=sp is not None,
                 hc_base=sp.hc_base if sp else 0.0, hc_cur=sp.hc_cur if sp else 0.0,
                 per_head_base=sp.per_head_base if sp else 0.0,

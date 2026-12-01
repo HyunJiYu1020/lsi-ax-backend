@@ -147,15 +147,13 @@ def test_cp_only_contains_basis_year(db, state):
 def test_prev_follows_the_version_order_like_the_server_does(db):
     """전실행(prev)은 **버전 순서상 바로 앞 버전**이다 — 속보 M → 실적 M-1, 실적 M → 속보 M.
 
-    2026-11-19까지는 여기서만 따로 "그 해 actual 중 yyyymm 최댓값"으로 골랐다. 실적 버전이
-    하나뿐일 땐 우연히 같았는데, 26.09·26.10 실적이 생기자 /overseas/state가 주는 전실행과
-    집계·증감분석이 쓰는 전실행이 다른 달이 됐다(26.09 속보를 열어도 전실행이 26.10 실적).
-    같은 화면에서 위(브라우저 계산)와 아래(서버 계산)가 다른 달을 비교하던 원인이라, 이제
-    resolve_bases 하나로 푼다. PUT은 prev·prior를 쓰지 않으므로 읽기 규칙만 고정한다."""
+    "그 해 actual 중 yyyymm 최댓값"으로 따로 고르면 실적 버전이 여럿일 때 /overseas/state가 주는
+    전실행과 집계·증감분석이 쓰는 전실행이 다른 달이 된다(26.09 속보를 열어도 전실행이 26.10 실적).
+    그래서 resolve_bases 하나로 푼다. PUT은 prev·prior를 쓰지 않으므로 읽기 규칙만 고정한다."""
     cost = {
         (e.version, e.yyyymm)
         for e in db.scalars(
-            select(CostEntry).where(CostEntry.account_code == "overseas")
+            select(CostEntry).where(CostEntry.account_key == "overseas")
         )
     }
     if ("forecast", f"{BASIS_YEAR}09") not in cost or ("actual", f"{BASIS_YEAR}08") not in cost:
@@ -183,7 +181,7 @@ def test_unregistered_months_survive_the_round_trip(db):
     건너뛰는 이유).
 
     미등록 칸을 테스트가 직접 만든다 — 시드 데이터는 12개월을 다 채우기 때문에 DB에 있는 걸
-    그대로 쓰면 None 쪽은 한 번도 확인되지 않는다(실제로 처음엔 그래서 0.0만 검사하고 있었다).
+    그대로 쓰면 None 쪽은 한 번도 확인되지 않는다.
     detail 행을 지우는 게 "아직 안 올라온 달"의 실제 모양이다."""
     state = get_overseas_state(basis_year=BASIS_YEAR, db=db)
     if not state.basis_month:
@@ -210,7 +208,7 @@ def test_unregistered_months_survive_the_round_trip(db):
         select(CostEntryDetail)
         .join(CostEntry, CostEntry.id == CostEntryDetail.cost_entry_id)
         .where(
-            CostEntry.account_code == "overseas",
+            CostEntry.account_key == "overseas",
             CostEntry.version == "forecast",
             CostEntry.yyyymm == yyyymm(BASIS_YEAR, state.basis_month),
             CostEntry.scope_code == pk,
@@ -247,10 +245,9 @@ def test_unregistered_months_survive_the_round_trip(db):
 def test_put_clears_a_month_back_to_blank(db, state):
     """PUT으로 None을 보내면 그 달은 **미등록으로 되돌아간다**(저장된 행을 지운다).
 
-    2026-11에 바뀐 동작이다. 전에는 None인 달을 건너뛰기만 해서(0으로 저장하지 않으려고) 한 번
-    들어간 값을 빈칸으로 되돌릴 방법이 없었다. 업로드 양식에서 연구소가 칸을 비워 다시 보내면
-    그게 "미제출"이라는 보고인데, 옛 동작에서는 지난달 숫자가 그대로 남아 화면이 거짓으로 채워져
-    있었다(0으로 덮어쓰는 것도 답이 아니다 — 그건 "0으로 보고"가 된다).
+    None인 달을 건너뛰기만 하면 한 번 들어간 값을 빈칸으로 되돌릴 방법이 없다. 업로드 양식에서
+    연구소가 칸을 비워 다시 보내면 그게 "미제출"이라는 보고인데, 지난달 숫자가 그대로 남으면
+    화면이 거짓으로 채워진다(0으로 덮어쓰는 것도 답이 아니다 — 그건 "0으로 보고"가 된다).
 
     0.0은 지워지지 않는다 — 그건 "0으로 올라온 달"이라는 보고다(test_unregistered_months_survive_the_round_trip)."""
     target = next(
@@ -314,16 +311,19 @@ def test_edited_month_is_saved(db, state):
     # 고친 칸 하나 말고는 그대로여야 한다.
     before["V"]["cur"]["d"][pk][key][j] = pytest.approx(new_value)
     # per(분기·연간)는 **연구소가 파일에 적어 보낸 칸**이라 월을 고쳐도 서버가 따라 바꾸지 않는다
-    # (2026-11-24에 규칙이 뒤집혔다 — test_quarter_year_resync 머리 주석). 월 합과 어긋나게 되면
+    # (test_quarter_year_resync 머리 주석). 월 합과 어긋나게 되면
     # 업로드 미리보기가 색으로 알리고, 값은 사람이 다시 올려서 고친다.
     assert after["V"]["cur"] == before["V"]["cur"]
 
 
-def test_step_round_trips(db, state):
-    """진행 단계(step)는 상태와 같이 저장된다(overseas.py:896-901)."""
-    state.step = 2
+def test_save_does_not_move_step(db, state):
+    """[저장](PUT /overseas/state)은 진행 단계를 건드리지 않는다 — 단계는 [다음] · [이전]이
+    PUT /overseas/step으로 옮긴다(tests/overseas/test_step_current_month.py). 지난 달을 보다가 저장해도 계정의
+    현재 진행 상황이 바뀌면 안 된다."""
+    before = get_overseas_state(basis_year=BASIS_YEAR, db=db).step
+    state.step = before + 1
     save_overseas_state(state=state, db=db)
-    assert get_overseas_state(basis_year=BASIS_YEAR, db=db).step == 2
+    assert get_overseas_state(basis_year=BASIS_YEAR, db=db).step == before
 
 
 # ---------- 거부해야 하는 입력 ----------
@@ -410,7 +410,9 @@ def test_stale_token_is_rejected_with_409(db, state):
     with pytest.raises(HTTPException) as e:
         save_overseas_state(state=state, db=db)
     assert e.value.status_code == 409
-    assert "다시 불러온" in str(e.value.detail)
+    # 문구는 "무엇을 눌러 어떻게 되돌리는지"까지 적어야 한다 — 충돌만 알려 주면 담당자가 다음에
+    # 뭘 할지 모른다.
+    assert "[다시 불러오기]" in str(e.value.detail)
 
 
 def test_conflict_saves_nothing(db, state):
@@ -517,13 +519,13 @@ def test_month_with_no_rows_comes_back_empty_not_substituted(db):
     """아직 아무것도 안 올린 달을 열면 cur가 **비어서** 와야 한다 — 다른 달로 대체하지 않는다.
 
     화면이 속보 2026년 11월을 열었는데 `select * from cost_entries where yyyymm='202611'`이
-    0행이면, 업로드 현황은 전 연구소 "미"가 맞다. 전에는 build_state가 기준월을
-    current_basis_month(DB의 최신 속보월)로 **짐작**해서 직전 달 데이터를 cur로 내려줬고,
-    화면은 그걸 11월 버킷에 써넣어 ✓가 켜졌다. 그 짐작을 없앤 것을 고정한다."""
+    0행이면, 업로드 현황은 전 연구소 "미"가 맞다. build_state가 기준월을
+    current_basis_month(DB의 최신 속보월)로 **짐작**하면 직전 달 데이터를 cur로 내려주고,
+    화면은 그걸 11월 버킷에 써넣어 ✓가 켜진다. 짐작하지 않는 것을 고정한다."""
     empty_month = 11
     rows = db.scalars(
         select(CostEntry).where(
-            CostEntry.account_code == "overseas",
+            CostEntry.account_key == "overseas",
             CostEntry.version == "forecast",
             CostEntry.yyyymm == yyyymm(BASIS_YEAR, empty_month),
         )
@@ -542,7 +544,7 @@ def test_month_with_rows_still_comes_back_filled(db):
 
     "행이 있는 달"은 **합산 대상 연구소 행이 있는 달**이다(filled_cost_yyyymm). max(yyyymm)으로
     고르면 안 된다 — 합산에서 빠지는 행(합계 시트 등) 한 줄만 들어간 달이 집히고, 그 달의 cur는
-    당연히 비어 있어서 이 테스트가 "빈 응답 버그"라고 잘못 외친다(2026-11-23에 실제로 그랬다).
+    당연히 비어 있어서 이 테스트가 "빈 응답 버그"라고 잘못 외친다.
     기준월을 정하는 코드도 같은 판정을 쓴다."""
     latest = filled_cost_yyyymm(db, "forecast")
     if not latest:

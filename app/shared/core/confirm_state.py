@@ -39,7 +39,7 @@ def unconfirm_account(db: Session, yyyymm: int, version: str, account_key: str) 
         return False
     row = db.scalar(
         select(VersionAccountStatus).where(
-            VersionAccountStatus.version_id == v.id, VersionAccountStatus.account_code == account_key
+            VersionAccountStatus.version_id == v.id, VersionAccountStatus.account_key == account_key
         )
     )
     if row is None or row.status != "done":

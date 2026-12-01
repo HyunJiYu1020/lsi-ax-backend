@@ -48,7 +48,7 @@ _REF_ONLY_ANCHORS = tuple(sorted(k for k in ANCHORABLE if k not in TOT_TREE and 
 ANCHOR_REF_ONLY = " · ".join(f"{k}({CATEGORY_LABELS[k]})" for k in _REF_ONLY_ANCHORS)
 
 # 계정 한글명·집계 그룹 정의는 app/core/cost_groups.py가 단일 원본이다(API의 파생 행/열 계산식
-# 평가에서도 같은 정의가 필요해 공용 모듈로 옮겼다). chat.py가 CATEGORY_LABELS를 여기서 import해
+# 평가에서도 같은 정의가 필요하다). chat.py가 CATEGORY_LABELS를 여기서 import해
 # 쓰고 있어 이름을 그대로 재노출한다.
 _resolve_leaves = resolve_leaves
 
@@ -101,10 +101,9 @@ async def list_labs(as_of: str | None = None) -> Any:
         "제안해라(단, list_labs로 같은 연구소가 이미 있는지는 반드시 먼저 확인해라). "
         "그 연구소가 어떤 시트(비용·증감사유·외주용역)를 내는지 바꾸는 건 이 도구가 아니라 "
         "upsert_lab_sheet/delete_lab_sheet다.\n"
-        "기준정보 변경은 '변경한 버전부터' 적용되고 지난 버전은 바뀌지 않는다 — effective_from을 "
-        "비워 두면 지금 편성 중인 기준월부터 적용되고, 이미 마감한 과거 달은 바뀌기 전 값으로 "
-        "그대로 남는다(통화를 바꿔도 지난달 보고 숫자가 소급해서 달라지지 않는다). 사용자가 "
-        "'예전 것도 다 바꿔줘'라고 하면 그때만 effective_from에 더 이른 \"YYYY-MM\"을 넣어라.\n"
+        "기준정보는 지금 편성 기준월에만 저장된다 — effective_from은 비워 둬라. 지난 달은 조회 전용이라 "
+        "바뀌기 전 값으로 그대로 남는다(통화를 바꿔도 지난달 보고 숫자가 소급해서 달라지지 않는다). "
+        "사용자가 '예전 것도 다 바꿔줘'라고 해도 지난 달은 고칠 수 없다고 알려라.\n"
         "(통화를 넣거나 바꿀 때는 환율을 같이 챙겨라) 연구소 통화는 환율표와 따로 관리돼서, 환율이 "
         "없는 통화로 등록해도 아무것도 막히지 않는다 — 집계가 멈추는 게 아니라 조용히 환산을 "
         "건너뛴다. 그래서 통화를 처음 넣거나 바꾸는 요청이면 먼저 get_fx_currency_coverage로 그 "
@@ -203,9 +202,10 @@ def _summarize_cost_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         g["query"] = (
             "SELECT ced.period, ced.amount\n"
             "FROM cost_entries ce JOIN cost_entry_details ced ON ced.cost_entry_id = ce.id\n"
-            f"WHERE ce.account_code = 'overseas' AND ce.scope_code = '{g['lab_pk']}'\n"
+            "  JOIN cost_scenarios cs USING (account_key, yyyymm, version, scenario_code)\n"
+            f"WHERE ce.account_key = 'overseas' AND ce.scope_code = '{g['lab_pk']}'\n"
             f"  AND ce.version = '{g['version']}' AND ce.category_code = '{g['category_key']}'\n"
-            f"  AND ce.yyyymm = {g['yyyymm']} AND ced.period_type = 'MONTH'\n"
+            f"  AND ce.yyyymm = {g['yyyymm']} AND cs.is_final AND ced.period_type = 'MONTH'\n"
             "ORDER BY ced.period;"
         )
         out.append(g)
@@ -483,8 +483,9 @@ async def delete_row_alias(alias_label: str) -> Any:
         "target_kind: category(고정 계정으로 합침 — target_key에 비용항목 키, 기타경비는 misc) | "
         "extra_row(이미 있는 추가 행으로 합침 — target_label에 그 행의 정식 이름). 집계로 계산되는 "
         "그룹 행(개발비(A)·일반운영비 등)에는 합칠 수 없다.\n"
-        "lab_pk를 비우면 전체 연구소에서 그 이름을 찾아 연구소별로 각각 합친다(연구소를 섞어 더하지 "
-        "않는다). 사용자가 특정 연구소만 말했으면 그 pk를 넣어라."
+        "합치기는 **항상 모든 연구소**에 적용된다(연구소마다 자기 행을 자기 대상 행으로 합친다 — 연구소를 섞어 "
+        "더하지 않는다). 한 연구소만 합칠 수는 없다 — 사용자가 특정 연구소만 말했으면 미리보기를 보여 주며 "
+        "'모든 연구소에 적용된다'고 먼저 알리고 그래도 합칠지 물어라."
     )
 )
 async def merge_rows(
@@ -494,7 +495,6 @@ async def merge_rows(
     target_kind: str,
     target_key: str = "",
     target_label: str = "",
-    lab_pk: str = "",
     dry_run: bool = True,
 ) -> Any:
     return await _post(
@@ -502,7 +502,7 @@ async def merge_rows(
         {
             "yyyymm": yyyymm, "version": version, "source_labels": source_labels,
             "target_kind": target_kind, "target_key": target_key, "target_label": target_label,
-            "lab_pk": lab_pk, "dry_run": dry_run,
+            "dry_run": dry_run,
         },
     )
 
@@ -1091,9 +1091,8 @@ async def get_cp_contract(year: int, as_of: str) -> Any:
         "(해외-6의 usd_unit)와도 무관하다 — 화면이 K$ 모드든 $ 모드든 계약서 금액을 그대로 "
         "넣어라. 지금 금액이 얼마인지 모르겠으면 get_cp_contract로 먼저 확인해라(그 응답도 "
         "$ 단위라 자릿수를 맞춰 보면 바로 안다).\n"
-        "effective_from(\"YYYY-MM\")은 생략해라 — 그러면 지금 편성 중인 기준월부터 적용되고, 이미 "
-        "마감한 지난 버전의 분기 정산액은 바뀌지 않는다. 사용자가 '예전 것도 바꿔줘'라고 할 때만 "
-        "더 이른 달을 넣어라.\n"
+        "effective_from은 생략해라 — 지금 편성 기준월에만 저장되고, 이미 마감한 지난 버전의 분기 "
+        "정산액은 바뀌지 않는다. 지난 달 계약은 고칠 수 없다(조회 전용).\n"
         "응답에는 before/after와 note(전후 요약)가 들어 있다. 사용자에게는 note를 그대로 옮기지 말고 "
         "'얼마에서 얼마로, 분기 정산은 얼마에서 얼마로, 언제 버전부터'를 네 말로 풀어서 전해라."
     )
@@ -1215,15 +1214,15 @@ async def list_version_accounts(year: int, month: int, kind: str) -> Any:
 @mcp.tool(
     description=(
         "한 계정의 '계정 확정'을 처리하거나 취소한다. status: done(확정 — 확정 시각이 찍힌다) | "
-        "drafting(확정 취소 — 확정 시각과 note가 지워진다). account_code는 계정 코드(overseas 등).\n"
+        "drafting(확정 취소 — 확정 시각과 note가 지워진다). account_key는 계정 코드(overseas 등).\n"
         "해외연구소는 화면에서 확정 전에 환율 누락·미업로드를 검사한다 — 네가 이 도구로 바로 확정하면 "
         "그 검사를 건너뛴다. 그래서 사용자가 분명히 확정해달라고 한 경우에만 부르고, 미업로드가 있는 "
         "걸 알고 있다면 note에 '미업로드 N개 포함 확정'처럼 남겨라."
     )
 )
-async def update_version_account(year: int, month: int, kind: str, account_code: str, status: str, note: str = "") -> Any:
+async def update_version_account(year: int, month: int, kind: str, account_key: str, status: str, note: str = "") -> Any:
     """계정 확정 / 확정 취소."""
-    return await _put(f"/versions/{year}/{month}/{kind}/accounts/{account_code}", {"status": status, "note": note})
+    return await _put(f"/versions/{year}/{month}/{kind}/accounts/{account_key}", {"status": status, "note": note})
 
 
 @mcp.tool()
@@ -1272,8 +1271,9 @@ async def list_anomaly_rule_history(limit: int = 50) -> Any:
 @mcp.tool(
     description=(
         "저장된 값에 이상 감지 기준을 걸어 본다(아무것도 저장하지 않는다). lab_pk는 연구소 pk 또는 "
-        "'ALL', version은 forecast|actual, yyyymm은 \"YYYYMM\". 급변을 보려면 비교할 전실행도 "
-        "같이 줘라(base_yyyymm·base_version) — 없으면 급변·단위(배수) 검사를 건너뛰고 skipped에 "
+        "'ALL', version은 forecast|actual, yyyymm은 \"YYYYMM\". 급변·단위(배수)의 비교 상대인 전실행은 "
+        "서버가 정한다(속보는 전월 실적, 실적은 같은 달 속보) — 실제로 비교한 버전은 응답의 base_label에 "
+        "온다. 전실행에 값이 없으면 다른 버전으로 대신하지 않고 그 검사를 건너뛰며 skipped에 "
         "그 사실이 담겨 온다. 그때 findings가 비었다고 '이상 없음'이라고 답하지 마라.\n"
         "overrides로 이번 조회에만 다른 기준을 쓸 수 있다(예: {\"jump\": {\"pct\": 50}}) — "
         "'이번만 50%로 봐줘'가 이 경로다. 반영을 막는 기능이 아니라 알리는 기능이다."
@@ -1283,16 +1283,13 @@ async def scan_anomalies(
     lab_pk: str,
     version: str,
     yyyymm: int,
-    base_yyyymm: int | None = None,
-    base_version: str | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> Any:
     """이상 감지 검사(저장된 값 기준)."""
     return await _post(
         "/overseas/anomaly-scan",
         {
-            "lab_pk": lab_pk, "version": version, "yyyymm": yyyymm,
-            "base_yyyymm": base_yyyymm, "base_version": base_version, "overrides": overrides,
+            "lab_pk": lab_pk, "version": version, "yyyymm": yyyymm, "overrides": overrides,
         },
     )
 
@@ -1691,7 +1688,9 @@ async def combine_series(series: list[list[float]], op: str) -> Any:
         "코드('SARC'면 파트 합계) | pk('SARC:CPU'). plan_no: 경영계획 차수(생략하면 ★ 기본 차수).\n"
         "행마다 오는 값(금액은 전부 원, hc는 명, pct는 %): base(비교 기준) · cur(지금 버전) · diff(증감) · "
         "diff_pct(증감률 %, 기준이 0이면 null) · fx(환차 계) · fx_local(환차 현지→$) · fx_usd(환차 $→원) · "
-        "fx_outside(환차外 = 금액 자체의 증감). 행마다 diff = fx + fx_outside가 성립한다.\n"
+        "fx_outside(환차外 = 증감 − 환차 계) · fx_outside_usd_basis(환차外($→원화 기준) = 증감 − $→원, "
+        "현지→$ 효과가 들어 있다). 행마다 diff = fx + fx_outside가 성립한다. 환차는 $→원을 먼저 뗀다"
+        "($→원 = 당월 $ × 원/$ 변화, 현지→$ = 현지환율 변화분 × 비교 원/$).\n"
         "답할 때 반드시 환차와 환차外를 갈라서 말해라 — '환율 때문에 얼마, 실제 비용 증가로 얼마'가 "
         "이 질문의 핵심이다. USD가 아닌 통화를 쓰는 연구소만 fx_local이 0이 아니고, USD 연구소는 "
         "현지→$ 단계가 없어 항상 0이다. base_label은 '25.12 실적'처럼 실제 비교 대상이니 그 말을 써라 "
@@ -1725,13 +1724,13 @@ async def get_variance(
         "증감분석 화면의 비교 기준 세 칸이 실제로 무엇과 비교하는지 조회한다 — '전실행이 뭐랑 "
         "비교하는 거야?'·'경영계획 몇 차 기준이야?'처럼 비교 대상 자체를 묻는 질문에 쓴다.\n"
         "비교 기준은 이름만으로 뜻이 통하지 않는다: 전실행은 직전 버전이라 1월 속보에서는 전년 12월 "
-        "실적이고(연도를 넘어간다), 실적 버전에서는 같은 달 속보다. 전년은 전년 12월 실적인데 그게 "
-        "없으면 최근 실적/속보로 물러난다. 네가 '기준월 - 1'로 추측하지 말고 반드시 이 도구로 확인해라.\n"
+        "실적이고(연도를 넘어간다), 실적 버전에서는 같은 달 속보다. 전년은 전년 12월 실적이다. 그 버전에 "
+        "데이터가 없으면 다른 버전으로 대신하지 않는다(그 기준으로는 증감을 낼 수 없다). 네가 '기준월 - 1'로 추측하지 말고 반드시 이 도구로 확인해라.\n"
         "basis_year(필수)·basis_month에는 '현재 화면' 정보의 'year'·'month' 값을 넣어라. "
         "kind: forecast(기본값) | actual | plan.\n"
         "bases 배열의 각 항목: key(prev|prior|plan) · label(전실행|전년|경영계획) · resolved_label(실제 "
-        "비교 대상, 예 '25.12 실적') · has_data(그 버전에 데이터가 있는지) · fallback_note(원래 기준이 "
-        "없어 대체했을 때의 안내 문장). plan_revisions는 경영계획 차수 목록이고 ★(is_final)이 기본값이다.\n"
+        "비교 대상, 예 '25.12 실적') · has_data(그 버전에 데이터가 있는지) · fallback_note(데이터가 "
+        "없어 증감을 낼 수 없을 때의 안내 문장). plan_revisions는 경영계획 차수 목록이고 ★(is_final)이 기본값이다.\n"
         "사용자에게 말할 때는 resolved_label을 그대로 써라. has_data가 false면 그 기준으로는 증감을 "
         "낼 수 없다는 뜻이니, fallback_note를 풀어서 설명하고 숫자를 지어내지 마라."
     )
@@ -1857,6 +1856,7 @@ async def list_variance_drivers(
         "(ERP가 그것까지 주지 않는다. 계정별로 보려면 2차(PL) 쪽인 get_variance를 써라).\n"
         "행마다: currency(현지통화) · local_amount(현지통화 총액) · usd_amount($) · krw_amount(원) · "
         "base_krw(비교 기준, 원) · diff · fx_local(환차 현지→$) · fx_usd(환차 $→원) · fx_outside · "
+        "fx_outside_usd_basis(환차外($→원화 기준) = 증감 − $→원) · "
         "reason_text(1차 사유). 1차 사유는 2차 사유와 별도로 저장된다.\n"
         "stage.close_first_done이 false면 실적결산 1차가 아직 안 끝나서 가져올 ERP 값이 없다는 뜻이다. "
         "stage.first_locked가 true면 [1차 고정] 상태라 값·사유를 고칠 수 없다 — 그때 수정 요청이 오면 "

@@ -38,7 +38,7 @@ def test_bulk_upsert_cost_entries_inserts_header_and_details(db):
 
     entries = db.scalars(
         select(CostEntry).where(
-            CostEntry.account_code == ACCOUNT_KEY, CostEntry.yyyymm == TEST_YM, CostEntry.version == "forecast"
+            CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == TEST_YM, CostEntry.version == "forecast"
         )
     ).all()
     assert {(e.scope_code, e.category_code) for e in entries} == {("SARC:CPU", "hc"), ("SARC:GPU", "hc")}
@@ -67,7 +67,7 @@ def test_bulk_upsert_cost_entries_dedup_last_wins(db):
 
     entry = db.scalar(
         select(CostEntry).where(
-            CostEntry.account_code == ACCOUNT_KEY,
+            CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.scope_code == TEST_SCOPE,
             CostEntry.yyyymm == TEST_YM,
             CostEntry.version == "forecast",
@@ -90,7 +90,7 @@ def test_bulk_upsert_cost_entries_conflict_reuses_same_header(db):
     db.flush()
     first_id = db.scalar(
         select(CostEntry.id).where(
-            CostEntry.account_code == ACCOUNT_KEY,
+            CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.scope_code == "SARC:CPU",
             CostEntry.category_code == "hc",
             CostEntry.yyyymm == TEST_YM,
@@ -102,7 +102,7 @@ def test_bulk_upsert_cost_entries_conflict_reuses_same_header(db):
     db.flush()
     second_id = db.scalar(
         select(CostEntry.id).where(
-            CostEntry.account_code == ACCOUNT_KEY,
+            CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.scope_code == "SARC:CPU",
             CostEntry.category_code == "hc",
             CostEntry.yyyymm == TEST_YM,
@@ -131,7 +131,7 @@ def test_bulk_upsert_plan_entries(db):
 
     entry = db.scalar(
         select(ManagementPlanEntry).where(
-            ManagementPlanEntry.account_code == ACCOUNT_KEY,
+            ManagementPlanEntry.account_key == ACCOUNT_KEY,
             ManagementPlanEntry.scope_code == "SARC:CPU",
             ManagementPlanEntry.category_code == "hc",
             ManagementPlanEntry.year == TEST_YEAR,
@@ -196,7 +196,7 @@ def test_bulk_upsert_reason_rows(db):
             source_file="",
         )
     ]
-    # 기준월은 이제 필수다 — 행에 없으면 호출부가 기본값으로 준다(없으면 400).
+    # 기준월은 필수다 — 행에 없으면 호출부가 기본값으로 준다(없으면 400).
     upsert_reason_rows(db, reasons, {r.lab_code for r in reasons}, 202609)
     db.flush()
 
@@ -283,7 +283,7 @@ def test_blank_month_deletes_the_stored_row(db):
     )
     entry = db.scalars(
         select(CostEntry).where(
-            CostEntry.account_code == "overseas", CostEntry.scope_code == pk,
+            CostEntry.account_key == "overseas", CostEntry.scope_code == pk,
             CostEntry.version == "forecast", CostEntry.yyyymm == ym, CostEntry.category_code == cat,
         )
     ).one()

@@ -3,21 +3,21 @@
 **쓰기 경로를 한곳에 모으는 파일**이다 — 비용 값을 쓰는 길이 여기 하나다.
 
 분기·연간(QUARTER/YEAR) 행 규칙: **저장은 연구소가 파일에 적어 보낸 칸만 담고, 월에서 계산해
-만들어 두지 않는다.** 월에서 계산할 수 있는 값을 복사해 두면 그 복사본만 틀어진다 — 인력(명)을
-합으로 재계산해 분기가 3배·연간이 12배가 된 행이 전체의 96%였다. 보는 쪽은 저장된 칸이 있으면 그 값을,
+만들어 두지 않는다.** 월에서 계산할 수 있는 값을 복사해 두면 그 복사본만 틀어진다 — 예컨대 인력(명)을
+합으로 재계산하면 분기가 3배·연간이 12배가 된다. 보는 쪽은 저장된 칸이 있으면 그 값을,
 없으면 월에서 계산한 값을 그린다(core.js withPer → run17 · services/aggregate.to_17). 안 적어 보낸
 칸과 월 합이 안 맞는 칸은 업로드 미리보기가 색으로 알린다(shared/core/anomaly.py).
 """
 
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func, select, tuple_
+from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.cost_groups import AGGREGATE_ROWS
 from app.shared.core.periods import ym_month, ym_year
-from app.shared.models.common import CostEntry, CostEntryDetail
+from app.shared.models.common import CostAdjustment, CostEntry, CostEntryDetail
 from app.shared.models.plan import ManagementPlanEntry, ManagementPlanEntryDetail, ManagementPlanVersion
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, summable_pks
 
@@ -78,8 +78,19 @@ def writable_plan_no(db: Session, year: int) -> str:
     return drafts[-1].plan_no if drafts else ""
 
 
-def entry_months_bulk(db: Session, entries: list[CostEntry]) -> dict[int, list[float | None]]:
+# entry_months_bulk가 돌려주는 값의 종류. 편성표는 월마다 원본 · 조정 · 최종 세 칸이다(models.CostEntryDetail.adjust).
+#   final  — 원본 + 조정. **기본값** — 집계 · 증감분석 · 챗봇 · 결산처럼 편성 결과를 읽는 곳은 전부 이것이다.
+#   orig   — 연구소가 올린 원본(amount). 취합 화면이 원본 칸을 그리고 고칠 때, 버전 복사 · 수정표처럼
+#            원본 자체를 다루는 곳만 쓴다.
+#   adjust — 조정값만(조정 없는 달은 None).
+MONTH_VALUES = ("final", "orig", "adjust")
+
+
+def entry_months_bulk(
+    db: Session, entries: list[CostEntry], values: str = "final"
+) -> dict[int, list[float | None]]:
     """엔트리별 월 값을 한 번의 쿼리로 모아 돌려준다 (호출부가 엔트리마다 따로 조회하지 않도록).
+    values로 원본 · 조정 · 최종 중 무엇을 줄지 고른다(MONTH_VALUES — 기본은 최종 = 원본 + 조정).
     기본은 12개월(그 헤더의 yyyymm 연도)이지만, 다음 연도치(year+1)까지 저장돼 있으면 24개월(그다음도
     저장돼 있으면 36개월…, 항상 12의 배수)로 이어 붙여 돌려준다 — 기간을 12개월 너머로 늘려 받을 때
     쓰는 확장 지점.
@@ -87,20 +98,51 @@ def entry_months_bulk(db: Session, entries: list[CostEntry]) -> dict[int, list[f
     디테일 행이 아예 없는 달은 0이 아니라 None(미등록)으로 돌려준다 — 0으로 채우면 "0원으로 올라온
     달"과 "아직 안 올라온 달"이 구분되지 않는다(공통 RULE: 빈칸 처리). 계산에 쓸 때는 _n()으로 0으로
     바꿔 더한다."""
+    if values not in MONTH_VALUES:
+        raise ValueError(f"values는 {MONTH_VALUES} 중 하나: {values}")
     entry_ids = [e.id for e in entries]
     if not entry_ids:
         return {}
     base_year_by_id = {e.id: ym_year(e.yyyymm) for e in entries}
-    by_entry: dict[int, dict[int, float]] = {}
+    orig: dict[int, dict[int, float]] = {}
+    adj: dict[int, dict[int, float]] = {}
     max_idx_by_entry: dict[int, int] = {}
-    for r in db.scalars(
-        select(CostEntryDetail).where(
-            CostEntryDetail.cost_entry_id.in_(entry_ids), CostEntryDetail.period_type == "MONTH"
-        )
-    ):
-        idx = (r.year - base_year_by_id[r.cost_entry_id]) * 12 + (r.period - 1)  # 0-based: 0~11=1년차, 12~23=2년차…
-        by_entry.setdefault(r.cost_entry_id, {})[idx] = float(r.amount)
-        max_idx_by_entry[r.cost_entry_id] = max(max_idx_by_entry.get(r.cost_entry_id, -1), idx)
+    if values != "adjust":
+        for r in db.scalars(
+            select(CostEntryDetail).where(
+                CostEntryDetail.cost_entry_id.in_(entry_ids), CostEntryDetail.period_type == "MONTH"
+            )
+        ):
+            idx = (r.year - base_year_by_id[r.cost_entry_id]) * 12 + (r.period - 1)  # 0-based: 0~11=1년차, 12~23=2년차…
+            orig.setdefault(r.cost_entry_id, {})[idx] = float(r.amount)
+            max_idx_by_entry[r.cost_entry_id] = max(max_idx_by_entry.get(r.cost_entry_id, -1), idx)
+    if values != "orig":
+        # 조정은 cost_adjustments에 헤더와 같은 열쇠(+ 연도 · 월)로 있다. 원본이 없는 달의 조정도 있을 수 있다 —
+        # 그 달의 최종은 0 + 조정이다.
+        id_by_key = {
+            (e.account_key, e.scope_code, e.category_code, e.yyyymm, e.version, e.scenario_code): e.id for e in entries
+        }
+        for a in db.scalars(
+            select(CostAdjustment).where(
+                tuple_(
+                    CostAdjustment.account_key, CostAdjustment.scope_code, CostAdjustment.category_code,
+                    CostAdjustment.yyyymm, CostAdjustment.version, CostAdjustment.scenario_code,
+                ).in_(list(id_by_key))
+            )
+        ):
+            eid = id_by_key[(a.account_key, a.scope_code, a.category_code, a.yyyymm, a.version, a.scenario_code)]
+            idx = (a.year - base_year_by_id[eid]) * 12 + (a.month - 1)
+            adj.setdefault(eid, {})[idx] = float(a.amount)
+            max_idx_by_entry[eid] = max(max_idx_by_entry.get(eid, -1), idx)
+    by_entry: dict[int, dict[int, float]] = {}
+    for eid in entry_ids:
+        o, a = orig.get(eid, {}), adj.get(eid, {})
+        if values == "orig":
+            by_entry[eid] = o
+        elif values == "adjust":
+            by_entry[eid] = a
+        else:
+            by_entry[eid] = {i: o.get(i, 0.0) + a.get(i, 0.0) for i in set(o) | set(a)}
     out: dict[int, list[float | None]] = {}
     for eid in entry_ids:
         # 디테일이 하나도 없어도(= 행은 있지만 아직 한 달도 안 올라옴) 12칸은 돌려준다 — 빈 배열을
@@ -160,14 +202,14 @@ def bulk_upsert_cost_entries(
     header_stmt = pg_insert(CostEntry).values(
         [
             {
-                "yyyymm": yyyymm, "account_code": ACCOUNT_KEY, "scope_code": scope_code,
+                "yyyymm": yyyymm, "account_key": ACCOUNT_KEY, "scope_code": scope_code,
                 "version": version, "category_code": category_code,
             }
             for scope_code, version, category_code, yyyymm in header_keys
         ]
     )
     header_stmt = header_stmt.on_conflict_do_update(
-        index_elements=["account_code", "scope_code", "category_code", "yyyymm", "version"],
+        index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code"],
         set_={"yyyymm": header_stmt.excluded.yyyymm},  # no-op 갱신 — DO NOTHING은 충돌 행을 RETURNING 안 해줘서 못 씀
     ).returning(CostEntry.id, CostEntry.scope_code, CostEntry.category_code, CostEntry.yyyymm, CostEntry.version)
     id_by_key = {(r.scope_code, r.category_code, r.yyyymm, r.version): r.id for r in db.execute(header_stmt)}
@@ -236,12 +278,57 @@ def bulk_upsert_cost_entries(
             set_={"amount": period_stmt.excluded.amount, "updated_at": datetime.now(timezone.utc)},
         ))
 
-    # 분기·연간은 **연구소가 파일에 적어 보낸 칸만** 저장한다 — 월에서 계산해 만들어 두지 않는다
-    # (2026-11-24). 월에서 만들 수 있는 값을 DB에 복사해 두면 그 복사본이 틀어질 뿐이다: 실제로
-    # 인력(명)을 합으로 재계산해 분기가 3배·연간이 12배가 된 행이 전체의 96%였다.
+    # 분기·연간은 **연구소가 파일에 적어 보낸 칸만** 저장한다 — 월에서 계산해 만들어 두지 않는다.
+    # 월에서 만들 수 있는 값을 DB에 복사해 두면 그 복사본이 틀어질 뿐이다: 예컨대 인력(명)을
+    # 합으로 재계산하면 분기가 3배·연간이 12배가 된다.
     # 보는 쪽은 저장된 칸이 있으면 그 값을, 없으면 월에서 계산한 값을 그린다(core.js withPer →
     # run17 · aggregate.to_17). 안 적어 보낸 칸과 월 합이 안 맞는 칸은 업로드 미리보기가
     # 색으로 알린다(anomaly: blank · missing_cell · period_mismatch).
+
+
+def clear_periods(db: Session, version: str, ym: int, keys: dict[str, list[str]]) -> None:
+    """(연구소 pk -> 비용항목 목록) 행에 저장된 1Q~4Q·연간을 지운다. 화면에서 월을 고친 행이 온다 —
+    분기·연간은 파일이 적어 보낸 칸만 저장하므로(머리 주석), 그 칸을 지우면 보는 쪽이 월에서 계산한다."""
+    pairs = [(pk, cat) for pk, cats in keys.items() for cat in cats]
+    if not pairs:
+        return
+    ids = select(CostEntry.id).where(
+        CostEntry.account_key == ACCOUNT_KEY,
+        CostEntry.version == version,
+        CostEntry.yyyymm == ym,
+        tuple_(CostEntry.scope_code, CostEntry.category_code).in_(pairs),
+    )
+    db.execute(
+        delete(CostEntryDetail).where(
+            CostEntryDetail.cost_entry_id.in_(ids),
+            CostEntryDetail.period_type.in_(("QUARTER", "YEAR")),
+            CostEntryDetail.col_name == "",
+        )
+    )
+
+
+def upsert_cost_memos(db: Session, items) -> int:
+    """비고(cost_entries.memo)를 쓴다. items는 lab_pk · version · yyyymm · category_key · memo를 가진
+    것들이다. 행 헤더가 아직 없으면 만든다(월 값 없이 비고만 적은 행도 있다). 빈 글자는 NULL로 지운다."""
+    n = 0
+    for it in items:
+        text_ = (it.memo or "").strip()
+        where = [
+            CostEntry.account_key == ACCOUNT_KEY,
+            CostEntry.scope_code == it.lab_pk,
+            CostEntry.category_code == it.category_key,
+            CostEntry.yyyymm == it.yyyymm,
+            CostEntry.version == it.version,
+        ]
+        if text_:
+            get_or_create_entry(db, it.lab_pk, it.version, it.category_key, it.yyyymm)
+        else:
+            # 지우는 쪽은 헤더를 새로 만들지 않는다 — 비고가 없던 행에 빈 헤더만 생긴다.
+            where.append(CostEntry.memo.is_not(None))
+        n += db.execute(
+            update(CostEntry).where(*where).values(memo=text_ or None, updated_at=datetime.now(timezone.utc))
+        ).rowcount
+    return n
 
 
 def bulk_upsert_plan_entries(
@@ -263,14 +350,14 @@ def bulk_upsert_plan_entries(
     header_stmt = pg_insert(ManagementPlanEntry).values(
         [
             {
-                "account_code": ACCOUNT_KEY, "scope_code": scope_code, "year": year,
+                "account_key": ACCOUNT_KEY, "scope_code": scope_code, "year": year,
                 "plan_no": plan_no, "category_code": category_code,
             }
             for scope_code, category_code, year in dedup
         ]
     )
     header_stmt = header_stmt.on_conflict_do_update(
-        index_elements=["account_code", "scope_code", "category_code", "year", "plan_no"],
+        index_elements=["account_key", "scope_code", "category_code", "year", "plan_no"],
         set_={"year": header_stmt.excluded.year},
     ).returning(ManagementPlanEntry.id, ManagementPlanEntry.scope_code, ManagementPlanEntry.category_code, ManagementPlanEntry.year)
     id_by_key = {(r.scope_code, r.category_code, r.year): r.id for r in db.execute(header_stmt)}
@@ -296,15 +383,15 @@ def bulk_upsert_plan_entries(
 
 
 def get_or_create_entry(db: Session, scope_code: str, version: str, category_code: str, yyyymm: int) -> int:
-    """비용 헤더(cost_entries)를 account_code×scope_code×category_code×yyyymm×version으로 upsert하고
+    """비용 헤더(cost_entries)를 account_key×scope_code×category_code×yyyymm×version으로 upsert하고
     id를 돌려준다."""
     stmt = pg_insert(CostEntry).values(
-        yyyymm=yyyymm, account_code=ACCOUNT_KEY, scope_code=scope_code, version=version, category_code=category_code,
-    ).on_conflict_do_nothing(index_elements=["account_code", "scope_code", "category_code", "yyyymm", "version"])
+        yyyymm=yyyymm, account_key=ACCOUNT_KEY, scope_code=scope_code, version=version, category_code=category_code,
+    ).on_conflict_do_nothing(index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code"])
     db.execute(stmt)
     return db.scalar(
         select(CostEntry.id).where(
-            CostEntry.account_code == ACCOUNT_KEY,
+            CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.scope_code == scope_code,
             CostEntry.category_code == category_code,
             CostEntry.yyyymm == yyyymm,
@@ -356,10 +443,10 @@ def filled_cost_yyyymm(
 ) -> int:
     """그 버전에서 **합산 대상 연구소 데이터가 실제로 들어 있는** 가장 늦은 편성 연월. 없으면 0.
 
-    왜 max(yyyymm)이 아닌가 (2026-11-23): 그냥 최댓값을 집으면 연구소 행이 하나도 없는 달도 "그
-    버전이 있는 달"로 집힌다. 실제로 11월 속보에 값이 없는 줄 하나만 들어간 적이 있는데,
-    그것 때문에 편성 기준월이 11월로 밀려서 화면이 11월로 열리고 증감분석은 "26.11 속보 데이터가
-    없다"로 404가 났다 — 같은 달을 두고 한쪽은 "있다", 계산은 "없다"고 답한 것이다.
+    왜 max(yyyymm)이 아닌가: 그냥 최댓값을 집으면 연구소 행이 하나도 없는 달도 "그
+    버전이 있는 달"로 집힌다. 그러면 값이 없는 줄 하나만 들어간 달로 편성 기준월이 밀려서 화면은
+    그 달로 열리고 증감분석은 "속보 데이터가 없다"로 404를 낸다 — 같은 달을 두고 한쪽은 "있다",
+    계산은 "없다"고 답하게 된다.
 
     그래서 판정 기준을 계산이 실제로 읽는 집합(versions.load_cost_version → scope_code가 합산 대상)
     과 같게 맞춘다. 합산 대상은 그 달 시점 기준정보로 가린다(labs.summable_pks) — 통화·활성 여부가
@@ -371,7 +458,7 @@ def filled_cost_yyyymm(
     """
     stmt = (
         select(CostEntry.yyyymm)
-        .where(CostEntry.account_code == ACCOUNT_KEY, CostEntry.version == version)
+        .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == version)
         .group_by(CostEntry.yyyymm)
         .order_by(CostEntry.yyyymm.desc())
     )
@@ -394,7 +481,7 @@ def has_summable_rows(db: Session, version: str, ym: int) -> bool:
         db.scalar(
             select(CostEntry.id)
             .where(
-                CostEntry.account_code == ACCOUNT_KEY,
+                CostEntry.account_key == ACCOUNT_KEY,
                 CostEntry.version == version,
                 CostEntry.yyyymm == ym,
                 CostEntry.scope_code.in_(summable_pks(db, f"{ym_year(ym):04d}-{ym_month(ym):02d}")),

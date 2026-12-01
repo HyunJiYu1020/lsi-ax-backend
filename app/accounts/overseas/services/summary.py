@@ -33,7 +33,7 @@ from app.accounts.overseas.services.versions import table_inputs
 
 
 def screen_step(db: Session) -> int:
-    """화면 단계(1-based). build_state가 읽던 것과 같은 한 줄이라 거기 의존하지 않고 직접 읽는다 —
+    """화면 단계(1-based). 한 줄이면 읽히는 값이라 build_state에 의존하지 않고 직접 읽는다 —
     히어로 카드 때문에 상태 전체를 다시 조립할 이유가 없다(GET /overseas/step과 같은 값)."""
     acct = overseas_account(db)
     progress = db.scalar(select(AccountProgress).where(AccountProgress.account_id == acct.id))
@@ -46,9 +46,9 @@ def build_summary(
 ) -> OverseasSummary:
     """화면 맨 위 히어로 카드와 ③집계 단계 KPI 카드에 들어가는 금액.
 
-    basis_month · kind · plan_no는 집계표와 같은 "어느 버전인가"다 — 전에는
-    기준월을 DB 최신 속보로 혼자 정해서, 담당자가 상단에서 26.08 실적을 골라도 카드만 최신
-    속보 금액을 보여 줬다. 재료 읽기는 집계표와 **같은 함수**(table_inputs)를 쓴다: 같은 화면
+    basis_month · kind · plan_no는 집계표와 같은 "어느 버전인가"다 — 기준월을
+    DB 최신 속보로 혼자 정하면, 담당자가 상단에서 26.08 실적을 골라도 카드만 최신 속보 금액을
+    보여 준다. 재료 읽기는 집계표와 **같은 함수**(table_inputs)를 쓴다: 같은 화면
     위아래에 붙은 카드와 집계표가 다른 연구소 목록·환율을 쓰면 안 된다.
     """
     inp = table_inputs(db, basis_year, version, False, basis_month, kind, plan_no)

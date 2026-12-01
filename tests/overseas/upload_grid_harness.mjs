@@ -94,8 +94,10 @@ const SCRAPE = (sel) => {
     return {
       ko: lb ? lb.textContent.trim() : '',
       en: en ? en.textContent.trim() : '',
-      cells: td.filter((x) => x.classList.contains('n')).map((x) => ({
-        txt: x.textContent.trim(),
+      // 월마다 원본 · 조정 · 최종 세 칸이다 — 엑셀과 맞대 보는 건 원본 칸이라 조정(aj) · 최종(fz) 칸은 뺀다.
+      cells: td.filter((x) => x.classList.contains('n') && !x.classList.contains('aj') && !x.classList.contains('fz')).map((x) => ({
+        // 당월 속보의 입력 계정 월 칸은 입력칸이다 — 값이 없으면(미제출) placeholder "–"가 보인다.
+        txt: (() => { const i = x.querySelector('input'); return i ? (i.value || i.placeholder || '') : x.textContent.trim(); })(),
         flag: [...x.classList].filter((c) => c.startsWith('ovf-') || c === 'mc-bad').join(' '),
         title: x.getAttribute('title') || '',
       })),
@@ -125,7 +127,9 @@ await page.route('**/api/v1/**', async (route) => {
   if (req.method() === 'GET' && blockStateGet && /\/overseas\/state/.test(url)) {
     return route.fulfill({ status: 503, contentType: 'application/json', body: '{}' });
   }
-  if (req.method() === 'GET' || url.includes('anomaly-scan')) return route.continue();
+  // 쓰기처럼 생긴 읽기 둘은 통과시킨다 — 이상 감지(anomaly-scan)와 비용 표 미리보기(cost-adjust/preview: 화면이 들고
+  // 있는 업로드 값을 실어 보내 서버가 소계 · 분기 · 최종을 계산해 준다, 저장하지 않는다).
+  if (req.method() === 'GET' || url.includes('anomaly-scan') || url.includes('/cost-adjust/preview')) return route.continue();
   out.writes.push(req.method() + ' ' + url.replace(API, ''));
   // 저장 본문도 같이 들고 간다 — "무엇을 저장하러 갔나"를 봐야 하는 테스트가 있다(개발비(매출)은
   // 연구소가 적어 보낸 값이라 그 줄이 본문에 실려 가야 한다). 주소만 기록하면 그걸 못 본다.
@@ -201,13 +205,15 @@ try {
   if (tabN) { await page.click('.modal [data-vmodtab="0"]'); await page.waitForTimeout(300); }
   out.modal = await page.evaluate(SCRAPE, '.modal table.ovt');
   out.modalText = await page.evaluate(() => document.querySelector('.modal').textContent.replace(/\s+/g, ' ').trim());
+  // 창 안의 버튼 — 연구소별 [반영]은 없고, 우하단 [원본 저장] 하나가 올린 연구소 전부를 저장한다.
+  out.modalActs = await page.evaluate(() => [...document.querySelectorAll('.modal [data-vact]')]
+    .map((b) => ({ act: b.dataset.vact, txt: b.textContent.trim(), disabled: b.disabled })));
   await page.click('.modal [data-vact="modClose"]');
   await page.waitForTimeout(400);
 
   // ---------- ③ 반영 ----------
-  // 대기 카드는 파일이 몇 개든 **한 줄 요약**이다(열어서 확인 · 전체 반영 · 전체 취소).
-  // 파일 하나하나의 [반영]은 미리보기 창 안에 있다 — 거기서 행 맞추기 같은 질문에 답하므로
-  // 답하고 창을 닫았다가 카드에서 다시 누르게 하지 않는다. 여기서는 창을 닫은 뒤라 [전체 반영]이다.
+  // 대기 카드는 파일이 몇 개든 **한 줄 요약**이다(열기 · 원본 저장). 미리보기 창에도 같은
+  // [원본 저장]이 우하단에 있다. 여기서는 창을 닫은 뒤라 노랑 줄의 [원본 저장]을 누른다.
   blockStateGet = true;
   await page.click('.pend [data-vact="pendApplyAll"]');
   await page.waitForTimeout(2500);

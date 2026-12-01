@@ -95,8 +95,8 @@ def test_lab_currency_warning_appears_then_clears(db):
 
 
 def test_lab_currency_warning_when_forecast_starts_after_the_change(db):
-    """환율이 있긴 한데 적용 시점 이후 것뿐이면, 그 시점부터 연말까지가 환산되지 않는다 —
-    적용 환율은 '그 달 이하의 가장 최근 속보'를 쓰기 때문이다."""
+    """환율이 있긴 한데 적용 시점 달의 속보가 없으면, 그 시점부터 연말까지가 환산되지 않는다 —
+    속보 구간은 기준월 속보만 쓰고 이전·이후 달 속보로 대신 채우지 않기 때문이다."""
     db.add(FxRate(year_month=f"{TEST_YEAR}-09", currency_code=TEST_CUR, kind="forecast", rate=95.3))
     db.flush()
 
@@ -105,6 +105,7 @@ def test_lab_currency_warning_when_forecast_starts_after_the_change(db):
     assert "6~12월" in warning
 
 
+@pytest.mark.usefixtures("saves_at_requested_month")
 def test_upsert_lab_returns_the_fx_warning_in_its_response(db):
     """경고는 따로 조회해야 보이는 게 아니라 저장 응답에 실려 온다 — 따로 두면 호출하는 쪽이
     빼먹고, 빼먹은 티도 안 난다."""
