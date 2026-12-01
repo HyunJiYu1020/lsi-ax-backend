@@ -45,6 +45,7 @@ from app.accounts.overseas.services.aggregate import ANCHORABLE, NO_ANCHOR, extr
 from app.accounts.overseas.services.entries import entry_months_bulk
 from app.accounts.overseas.services.extra_rows import check_lab_pk, check_version
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, ALL_SCOPE
+from app.accounts.overseas.services.scenario_lock import check_scenario_writable
 from app.db.session import INCLUDE_SCENARIOS
 from app.shared.core.periods import ym_year
 from app.shared.models.common import SCENARIO_ORIGIN, SCENARIO_ORIGIN_NAME, CostEntry, CostEntryDetail, CostScenario
@@ -112,10 +113,14 @@ def list_scenarios(db: Session, yyyymm: int, version: str) -> list[CostScenarioO
             CostScenario.scenario_code != SCENARIO_ORIGIN,
         )
     )
+    from app.accounts.overseas.services.scenario_lock import scenario_cutoff  # 순환 import 피함
+
+    cutoff = scenario_cutoff(db, yyyymm, version, ACCOUNT_KEY)
     out = [
         CostScenarioOut(
             yyyymm=yyyymm, version=version, scenario_code=x.scenario_code, scenario_name=x.scenario_name,
             is_final=x.is_final, created_at=x.created_at, updated_at=x.updated_at, lab_count=labs.get(x.scenario_code, 0),
+            locked=cutoff is not None and x.created_at <= cutoff,
         )
         for x in rows
     ]
@@ -212,6 +217,7 @@ def delete_scenario(db: Session, yyyymm: int, version: str, scenario_code: str) 
     (ON DELETE CASCADE)로 같이 지워진다. 최종 시나리오는 지울 수 없다."""
     check_version(version)
     _check_code(scenario_code)  # 원본(ORG)은 이 길로 못 지운다
+    check_scenario_writable(db, yyyymm, version, scenario_code)
     sc = db.get(CostScenario, (ACCOUNT_KEY, yyyymm, version, scenario_code))
     if sc is None:
         raise HTTPException(status_code=404, detail=f"없는 시나리오입니다: {yyyymm} {scenario_code}")
@@ -321,6 +327,7 @@ def save_scenario_lab(db: Session, body: CostScenarioSaveIn) -> CostScenarioTabl
     그래서 지난번에 적었던 칸을 지워 보내면 그 칸은 원본으로 돌아간다."""
     version = check_version(body.version)
     code = _check_code(body.scenario_code)
+    check_scenario_writable(db, body.yyyymm, version, code)
     lab_pk = check_lab_pk(db, body.lab_pk)
     info = _get(db, body.yyyymm, version, code)
     o_cats, o_custom = _load_lab(db, body.yyyymm, version, SCENARIO_ORIGIN, lab_pk)
@@ -508,6 +515,7 @@ def save_reason_lab(db: Session, body: ScenarioReasonSaveIn) -> ScenarioReasonTa
     증감 두 칸은 덮은 값으로 서버가 다시 계산한다(당기 − 경영계획, 당기 − 전실행)."""
     version = check_version(body.version)
     code = _check_code(body.scenario_code)
+    check_scenario_writable(db, body.yyyymm, version, code)
     lab_code = _check_lab_code(db, body.lab_code)
     info = _get(db, body.yyyymm, version, code)
     db.execute(
@@ -596,6 +604,7 @@ def save_vendor_lab(db: Session, body: ScenarioVendorSaveIn) -> ScenarioVendorTa
     """외주용역 [수정] 저장 — 원본에서 다시 복사한 뒤 수정표의 월 칸만 덮는다."""
     version = check_version(body.version)
     code = _check_code(body.scenario_code)
+    check_scenario_writable(db, body.yyyymm, version, code)
     lab_code = _check_lab_code(db, body.lab_code)
     info = _get(db, body.yyyymm, version, code)
     db.execute(

@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.shared.core.version_lock import check_version_writable
 from app.shared.core import row_match
 from app.shared.core.reason_translate import (
     MAX_LEN,
@@ -260,10 +261,10 @@ def save_vendor_rows(body: VendorRowsIn, db: Session = Depends(get_db)) -> dict[
                 ),
             )
     lab_codes = {lab.lab_code for lab in all_labs(db)}
-    replaced = replace_vendor_rows(
-        db, body.basis_year, body.rows, lab_codes,
-        yyyymm(body.basis_year, body.basis_month) if body.basis_month else 0,
-    )
+    default_ym = yyyymm(body.basis_year, body.basis_month) if body.basis_month else 0
+    for ym_, ver_ in {(r.yyyymm or default_ym, r.version) for r in body.rows}:
+        check_version_writable(db, ym_, ver_, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    replaced = replace_vendor_rows(db, body.basis_year, body.rows, lab_codes, default_ym)
     try:
         db.commit()
     except IntegrityError as e:
@@ -541,10 +542,10 @@ def save_reason_rows(
             ),
         )
     lab_codes = {lab.lab_code for lab in all_labs(db)}
-    saved = upsert_reason_rows(
-        db, body.rows, lab_codes,
-        yyyymm(body.basis_year, body.basis_month) if (body.basis_year and body.basis_month) else 0,
-    )
+    default_ym = yyyymm(body.basis_year, body.basis_month) if (body.basis_year and body.basis_month) else 0
+    for ym_, ver_ in {(r.yyyymm or default_ym, r.version) for r in body.rows}:
+        check_version_writable(db, ym_, ver_, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    saved = upsert_reason_rows(db, body.rows, lab_codes, default_ym)
     try:
         db.commit()
     except IntegrityError as e:
@@ -947,6 +948,7 @@ def list_cost_entries(
 def upsert_cost_entry(body: CostEntryIn, db: Session = Depends(get_db)) -> CostEntryOut:
     check_lab_pk(db, body.lab_pk)
     check_version(body.version)
+    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     check_category(db, body.category_key)
     entry_id = get_or_create_entry(db, body.lab_pk, body.version, body.category_key, body.yyyymm)
     base_year = ym_year(body.yyyymm)
@@ -1221,6 +1223,7 @@ def upsert_carry_def(body: CarryDefIn, db: Session = Depends(get_db)) -> list[Ca
 @router.post("/overseas/carry-forward", response_model=CarryForwardResult)
 def carry_forward_defs(body: CarryForwardIn, db: Session = Depends(get_db)) -> CarryForwardResult:
     """유지 승인한 파생 행·열의 정의를 from 버전 → to 버전으로 복제한다(새 버전을 열 때 호출)."""
+    check_version_writable(db, body.to_yyyymm, body.to_version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     return carry_forward(db, body)
 
 
@@ -1353,6 +1356,7 @@ def delete_row_alias(alias_label: str, db: Session = Depends(get_db)) -> dict:
 def merge_rows(body: RowMergeIn, db: Session = Depends(get_db)) -> RowMergeResult:
     """이미 적재된 추가 행의 금액을 다른 행으로 합쳐 옮긴다. 원본 행은 지운다.
     규칙(지나간 칸 금지 · dry_run 기본 · 분기 재계산)은 services/row_merge.py에 있다."""
+    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     return merge_rows_service(db, body)
 
 
@@ -1369,6 +1373,7 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
     # 반드시 실재하는 연구소에 붙어야 하므로 ALL을 받지 않는다.
     check_lab_pk(db, body.lab_pk, allow_all=body.is_derived)
     check_version(body.version)
+    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     # row_key가 하필 고정 계정 code(예: "sal")와 같으면 get_or_create_entry가 그 업로드된 실제
     # 행을 "찾아서" 돌려주고, 아래 update가 그 label·월별 값을 custom row 내용으로 덮어써 버린다 —
     # 업로드 데이터가 조용히 사라지는 사고를 막기 위해 미리 막는다(label이 NULL인 기존 행 = 업로드행).
@@ -1500,6 +1505,7 @@ def delete_extra_row(
     그 사실을 알린다)."""
     check_lab_pk(db, lab_pk, allow_all=True)
     check_version(version)
+    check_version_writable(db, yyyymm, version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     target = db.scalar(
         select(CostEntry).where(
             CostEntry.account_key == ACCOUNT_KEY,
@@ -1558,6 +1564,7 @@ def upsert_extra_col(body: ExtraColIn, db: Session = Depends(get_db)) -> ExtraCo
     # 원시 열(사람이 칸마다 값을 넣는 열)은 반드시 실재하는 연구소에 붙어야 하므로 ALL을 받지 않는다.
     check_lab_pk(db, body.lab_pk, allow_all=body.is_derived)
     check_version(body.version)
+    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     formula = check_col_formula(body.formula) if body.is_derived else None
     if body.fmt not in COL_FMTS:
         raise HTTPException(400, f"표시 형식은 {' | '.join(COL_FMTS)}만 쓸 수 있다.")
@@ -1642,6 +1649,7 @@ def upsert_cost_extra(body: ExtraValueIn, db: Session = Depends(get_db)) -> Extr
     check_state_token(db, body.state_token)
     check_lab_pk(db, body.lab_pk)
     check_version(body.version)
+    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     # 칸 값을 넣으면 그 열이 원시 열로 등록돼 있어야 한다(아직 없으면 지금 등록). 파생 열에는 칸 값을
     # 직접 넣을 수 없다 — 계산식 결과와 수동 입력값이 섞이면 어느 쪽이 참인지 알 수 없어진다.
     existing_col = db.scalar(
@@ -1702,6 +1710,7 @@ def delete_extra_col(
     state_token은 검사하지 않고 응답에만 쓴다 — delete_extra_row와 같은 이유(409의 뜻이 겹친다)."""
     check_lab_pk(db, lab_pk, allow_all=True)
     check_version(version)
+    check_version_writable(db, yyyymm, version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     target = db.scalar(
         select(ExtraCol).where(
             ExtraCol.account_key == ACCOUNT_KEY, ExtraCol.scope_key == lab_pk,
@@ -1761,6 +1770,7 @@ def put_cost_memo(body: CostMemoIn, db: Session = Depends(get_db)) -> CostMemoOu
     for it in body.items:
         check_lab_pk(db, it.lab_pk)
         check_version(it.version)
+        check_version_writable(db, it.yyyymm, it.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     saved = upsert_cost_memos(db, body.items)
     db.commit()
     return CostMemoOut(saved=saved, state_token=state_token(db))
@@ -1774,6 +1784,7 @@ def upsert_cost_headers(body: CostHeaderIn, db: Session = Depends(get_db)) -> Co
     파일을 다시 올렸을 때 지난 파일의 머리글이 남지 않게 하려고 지우기를 따로 두지 않았다."""
     check_lab_pk(db, body.lab_pk)
     check_version(body.version)
+    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     # 저장한 것과 돌려주는 것이 같아야 한다 — 빈 글자를 떨어낸 뒤의 한 벌이 실제로 저장된 머리글이다.
     labels = check_labels(body.labels)
     replace_cost_headers(db, body.lab_pk, body.version, body.yyyymm, labels, body.source_file)

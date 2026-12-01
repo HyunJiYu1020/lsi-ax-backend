@@ -175,7 +175,7 @@ def variance_cells(
       ① $→원 환차  = $당월 (= L당월 ÷ 현지환율당월) × (원/$당월 − 원/$비교)
       ② 현지→$ 환차 = (L당월 ÷ 현지환율당월 − L당월 ÷ 현지환율비교) × 원/$비교
       환차外       = (L당월 − L비교) ÷ 현지환율비교 × 원/$비교
-    그래서 증감 − ① = ($당월 − $비교) × 원/$비교 = **환차外($→원화 기준)**이다 — 현지→$ 효과가
+    그래서 증감 − ① = ($당월 − $비교) × 원/$비교 = 화면의 **환차外**(fx_outside_usd_basis)이다 — 현지→$ 효과가
     들어 있는 환차外다(= ② + 환차外). 순서를 바꾸면(현지→$를 먼저 떼면) 이 값이 $ 증감과 맞지 않는다.
     USD 연구소는 ②가 없어 fx_local = 0이고, 환차는 $당월 × (원/$당월 − 원/$비교) 하나뿐이다.
     통화가 섞여 있어도 두 칸을 각각 더하면 합이 환차 계와 맞는다 — 그래서 전체 연구소로 봐도 된다.
@@ -1075,7 +1075,7 @@ def compute_variance_labs(
                 fx_outside=tot["fx_outside"],
                 labor_outside=lab_cell["fx_outside"],
                 non_labor_outside=tot["fx_outside"] - lab_cell["fx_outside"],
-                # 환차外($→원화 기준) = 증감 − $→원 = 환차外 + 현지→$ (인건비도 같은 식으로 따로 낸다)
+                # 화면 환차外(fx_outside_usd_basis) = 증감 − $→원 = 환차外(현지→$ 환차 포함) + 현지→$ (인건비도 같은 식으로 따로 낸다)
                 fx_outside_usd_basis=tot["fx_outside"] + tot["fx_local"],
                 labor_outside_usd_basis=lab_cell["fx_outside"] + lab_cell["fx_local"],
                 non_labor_outside_usd_basis=(tot["fx_outside"] + tot["fx_local"])

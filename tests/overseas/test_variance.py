@@ -186,7 +186,7 @@ def test_local_currency_lab_splits_fx_into_two_steps(monkeypatch):
 def test_usd_to_krw_is_taken_first_v3_order(monkeypatch):
     """v3 목업 순서: $→원을 먼저 떼고, 현지→$는 **비교** 원/$로 값을 매긴다.
 
-    그래야 증감 − $→원 = ($당월 − $비교) × 비교 원/$ — 화면의 '환차外($→원화 기준)'가 $ 증감을
+    그래야 증감 − $→원 = ($당월 − $비교) × 비교 원/$ — 화면의 '환차外'(fx_outside_usd_basis)가 $ 증감을
     비교 환율로 원화 환산한 값과 정확히 같아진다. 순서가 뒤집히면(현지→$를 당월 원/$로) 이 등식이 깨진다."""
     labs = {"SIRC": _lab("SIRC", "ILS")}
     rc, rb, lrc, lrb = 1400.0, 1300.0, 3.6, 3.0
@@ -201,13 +201,13 @@ def test_usd_to_krw_is_taken_first_v3_order(monkeypatch):
     assert sal["fx_usd"] == pytest.approx(uc * (rc - rb))
     assert sal["fx_local"] == pytest.approx((L / lrc - L / lrb) * rb)
     diff = sal["cur"] - sal["base"]
-    # 환차外($→원화 기준) = 증감 − $→원 = $ 증감 × 비교 원/$
+    # 환차外(fx_outside_usd_basis) = 증감 − $→원 = $ 증감 × 비교 원/$
     assert diff - sal["fx_usd"] == pytest.approx((uc - ub) * rb)
     assert diff - sal["fx_usd"] == pytest.approx(sal["fx_outside"] + sal["fx_local"])
 
 
 def test_rows_carry_usd_basis_outside(monkeypatch):
-    """계정 행은 환차外($→원화 기준)을 같이 준다 — 화면이 직접 더하지 않게(모든 계산은 서버)."""
+    """계정 행은 환차外(fx_outside_usd_basis, 증감 − $→원)를 같이 준다 — 화면이 직접 더하지 않게(모든 계산은 서버)."""
     labs = {"SIRC": _lab("SIRC", "ILS"), "DSRA": _lab("DSRA", "USD")}
     cells = _cells_with_rates(
         monkeypatch, labs,
@@ -559,7 +559,7 @@ def test_first_converts_local_currency_to_dollar(db):
     # ILS/$ 환율은 3~4 사이라 1,200만 ILS는 $3,000,000~4,500,000 범위다(= 3,000~4,500 K$).
     assert 2_000_000 < sirc.usd_amount < 6_000_000
     assert sirc.diff == pytest.approx(sirc.fx + sirc.fx_outside, abs=1.0)
-    # 환차外($→원화 기준) = 증감 − $→원 (2차와 같은 v3 순서: $→원을 먼저 뗀다)
+    # 환차外(fx_outside_usd_basis) = 증감 − $→원 (2차와 같은 v3 순서: $→원을 먼저 뗀다)
     assert sirc.fx_outside_usd_basis == pytest.approx(sirc.diff - sirc.fx_usd, abs=1.0)
     assert res.total.fx_outside_usd_basis == pytest.approx(res.total.diff - res.total.fx_usd, abs=1.0)
 
@@ -649,7 +649,7 @@ def test_lab_table_total_matches_the_category_table(db):
         assert cell.labor_outside + cell.non_labor_outside == pytest.approx(tot.fx_outside, abs=1.0)
         # 인건비 칸은 계정별 표의 인건비 줄과 같아야 한다
         assert cell.labor_outside == pytest.approx(rows["labor"].fx_outside, abs=1.0), f"{period}: 인건비"
-        # 환차外($→원화 기준) = 증감 − $→원 — 계 · 인건비가 계정별 표와 같고, 두 칸 합이 계다
+        # 환차外(fx_outside_usd_basis) = 증감 − $→원 — 계 · 인건비가 계정별 표와 같고, 두 칸 합이 계다
         assert cell.fx_outside_usd_basis == pytest.approx(tot.fx_outside_usd_basis, abs=1.0)
         assert cell.fx_outside_usd_basis == pytest.approx(cell.diff - cell.fx_usd, abs=1.0)
         assert cell.labor_outside_usd_basis == pytest.approx(rows["labor"].fx_outside_usd_basis, abs=1.0)

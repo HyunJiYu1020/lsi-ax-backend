@@ -131,8 +131,8 @@ def _sim_setup(db: Session, a: tuple, b: tuple) -> tuple[_VarianceSetup, bool, b
             (other[0], other[1], other[2]) if other else (a_year, a_month, "forecast")
         )
     note = (
-        "증감 = A − B. 환차 = 환율이 움직여서 변한 몫, 환차外 = 증감 − 환차 계, "
-        "환차外($→원화 기준) = 증감 − $→원(현지→$ 효과 포함). 각 버전은 자기 버전의 적용 환율로 "
+        "증감 = A − B. 환차 = 환율이 움직여서 변한 몫, 환차外 = 증감 − $→원(현지→$ 효과 포함), "
+        "환차外(현지→$ 환차 포함) = 증감 − 환차 계. 각 버전은 자기 버전의 적용 환율로 "
         "원화 환산했다. 금액 단위는 원이다."
     )
     if not split_fx:

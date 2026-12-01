@@ -856,8 +856,8 @@ class VarianceRow(BaseModel):
     fx: float = 0  # 환차 계 = fx_local + fx_usd
     fx_local: float = 0  # 환차 현지→$ (USD 연구소는 0)
     fx_usd: float = 0  # 환차 $→원
-    fx_outside: float = 0  # 환차外 = 증감 − 환차 계 (금액 자체의 증감)
-    fx_outside_usd_basis: float = 0  # 환차外($→원화 기준) = 증감 − $→원 = fx_outside + fx_local
+    fx_outside: float = 0  # 화면 '환차外(현지→$ 환차 포함)' = 증감 − 환차 계 (금액 자체의 증감)
+    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원 = fx_outside + fx_local
 
 
 class VarianceResult(BaseModel):
@@ -910,10 +910,10 @@ class VarianceLabCell(BaseModel):
     fx: float = 0 # 환차 계 = fx_local + fx_usd
     fx_local: float = 0 # 환차 현지→$ (USD 연구소는 0)
     fx_usd: float = 0 # 환차 $→원
-    fx_outside: float = 0 # 환차外 계 = labor_outside + non_labor_outside
-    labor_outside: float = 0 # 환차外 · 인건비
-    non_labor_outside: float = 0 # 환차外 · 인건비外
-    # 환차外($→원화 기준) = 증감 − $→원. 현지→$ 효과가 들어 있는 환차外다(USD 연구소는 위 값과 같다).
+    fx_outside: float = 0 # 환차外(현지→$ 환차 포함) 계 = labor_outside + non_labor_outside
+    labor_outside: float = 0 # 환차外(현지→$ 환차 포함) · 인건비
+    non_labor_outside: float = 0 # 환차外(현지→$ 환차 포함) · 인건비外
+    # 화면 '환차外' = 증감 − $→원. 현지→$ 효과가 들어 있다(USD 연구소는 위 값과 같다).
     fx_outside_usd_basis: float = 0 # 계 = labor_outside_usd_basis + non_labor_outside_usd_basis
     labor_outside_usd_basis: float = 0 # 인건비
     non_labor_outside_usd_basis: float = 0 # 인건비外
@@ -973,7 +973,7 @@ class VarianceExtraCell(BaseModel):
     fx_local: float = 0
     fx_usd: float = 0
     fx_outside: float = 0
-    fx_outside_usd_basis: float = 0  # 환차外($→원화 기준) = 증감 − $→원
+    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원
 
 
 class VarianceExtraRow(BaseModel):
@@ -1224,7 +1224,7 @@ class ActualFirstRow(BaseModel):
     fx_local: float = 0  # 현지→$ (USD 연구소는 0)
     fx_usd: float = 0  # $→원
     fx_outside: float = 0
-    fx_outside_usd_basis: float = 0  # 환차外($→원화 기준) = 증감 − $→원
+    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원
     reason_text: str = ""
     # ERP가 $ 환산액을 같이 줬는지. False면 usd_amount는 서버가 환율로 계산한 값이다.
     usd_from_source: bool = False
@@ -1945,8 +1945,8 @@ class VendorFxCell(BaseModel):
     fx: float
     fx_local: float   # 현지통화→$ 환차 (USD 연구소는 0)
     fx_usd: float     # $→원 환차
-    fx_outside: float # 환차外
-    fx_outside_usd_basis: float = 0  # 환차外($→원화 기준) = 증감 − $→원
+    fx_outside: float # 화면 '환차外(현지→$ 환차 포함)' = 증감 − 환차 계
+    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원
 
 
 class VendorVarianceItem(BaseModel):
@@ -2056,6 +2056,8 @@ class CostScenarioOut(BaseModel):
     updated_at: datetime
     # 이 시나리오에 행이 들어 있는 연구소(pk) 수.
     lab_count: int
+    # 잠겼나 — 계정 확정 · 전실행 잠금 전에 만든 시나리오는 수정 · 삭제 불가(services/scenario_lock.py)
+    locked: bool = False
 
 
 class CostScenarioRow(BaseModel):

@@ -15,6 +15,7 @@ from sqlalchemy import false as sa_false, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.shared.core.version_lock import check_version_writable, lock_info, lock_prev_of
 from app.shared.core.periods import ym_month, ym_year, yyyymm
 from app.accounts.overseas.models import OverseasReasonRow, OverseasVendorRow, OverseasVendorRowDetail
 from app.shared.models.account import AccountProgress
@@ -571,6 +572,9 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     # 화면에서 월을 고친 행의 1Q~4Q·연간(파일 값)을 먼저 지운다 — 그래야 그 행과 위 소계가 월 합으로
     # 다시 계산된다(schemas.OverseasState.cost_periods_clear). 아래 bulk_upsert가 이번 업로드의
     # 분기·연간을 쓰므로, 같은 저장에 둘이 겹치면 업로드 값이 남는다.
+    # 전실행 잠금(app/shared/core/version_lock.py) — 잠긴 속보에는 쓰지 않는다. 고칠 값이 있는데 잠겼으면 저장 전체를 막는다.
+    if forecast_yyyymm and (cost_rows or state.cost_periods_clear):
+        check_version_writable(db, forecast_yyyymm, "forecast", ACCOUNT_KEY)
     if forecast_yyyymm and state.cost_periods_clear:
         clear_periods(db, "forecast", forecast_yyyymm, state.cost_periods_clear)
     bulk_upsert_cost_entries(db, cost_rows, clear_blanks=True, periods=cost_periods)
@@ -598,6 +602,10 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     actual_cost_rows: list[tuple[str, str, str, str, list[float]]] = []
     for version, snap in state.actualV.items():
         actual_yyyymm = yyyymm(state.basis_year, snap.thru_month)
+        # 화면이 저장할 때마다 같이 실어 보내는 실적 스냅샷이다 — 전실행 잠금으로 잠긴 실적이면 막지 않고 건너뛴다
+        # (이 속보를 저장하려는 것이지 그 실적을 고치려는 게 아니다).
+        if lock_info(db, actual_yyyymm, "actual", ACCOUNT_KEY)["locked"]:
+            continue
         for pk, cats in snap.d.items():
             for category_key, months in cats.items():
                 actual_cost_rows.append((pk, "actual", category_key, actual_yyyymm, months))
@@ -643,6 +651,9 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
                 Upload(account_key=ACCOUNT_KEY, scope_key=pk, yyyymm=ym_key, version=rev, filename=info.file)
             )
             seen[(pk, ym_key)] = (info.file, last_rev + 1)
+            # 이 속보에 새 파일을 반영했다 — 그 전실행(전월 실적)을 잠근다. 풀지 않는다(app/shared/core/version_lock.py).
+            if version == "cur" and ym_key and ym_key == forecast_yyyymm:
+                lock_prev_of(db, forecast_yyyymm, "forecast", ACCOUNT_KEY)
 
     # 3) 증감 사유 메모
     note_rows: list[tuple[str, str, str, str, str]] = []

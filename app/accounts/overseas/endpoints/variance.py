@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.accounts.overseas.endpoints.scenario_pick import prev_scenario_pick
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS, CATEGORY_LABELS_EN, VARIANCE_ROWS, resolve_leaves
+from app.shared.core.version_lock import check_version_writable
 from app.shared.core.guidelines import guide_fingerprint, guidelines_text
 from app.shared.core.periods import PERIOD_IX, month_value, yyyymm
 from app.shared.core.values import n, source_hash
@@ -281,6 +282,9 @@ def upsert_variance_reason(body: VarianceReasonIn, db: Session = Depends(get_db)
         raise HTTPException(400, "base_version은 prev | prior | plan만 쓸 수 있다.")
     if not body.category_key:
         raise HTTPException(400, "category_key는 비울 수 없다.")
+    if body.basis_month:
+        # 전실행 잠금(app/shared/core/version_lock.py) — 잠긴 버전의 증감사유도 고칠 수 없다
+        check_version_writable(db, body.basis_year * 100 + body.basis_month, body.kind, ACCOUNT_KEY)
     if stage == "first":
         require_first_unlocked(db, body.basis_year, body.basis_month, "1차 사유")
 
@@ -659,7 +663,7 @@ def get_actual_first(
         #   $→원   = 당월 현지환율로 본 $ × (당월 원/$ − 비교 원/$)
         #   현지→$ = (당월 현지환율로 본 $ − 비교 현지환율로 본 $) × 비교 원/$
         #   환차外  = 비교 환율로 환산한 금액 − 비교 기준 금액
-        # 환차外($→원화 기준) = 증감 − $→원 = 현지→$ + 환차外
+        # 화면 환차外(fx_outside_usd_basis) = 증감 − $→원 = 현지→$ + 환차外(현지→$ 환차 포함)
         fx_usd = k_cur * (rc - rb)
         fx_local = (k_cur - k_base) * rb
         fx_outside = k_base * rb - base_krw

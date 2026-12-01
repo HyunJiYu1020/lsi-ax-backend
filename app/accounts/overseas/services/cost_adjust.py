@@ -36,6 +36,7 @@ from app.accounts.overseas.services.entries import entry_months_bulk, plan_entry
 from app.shared.models.plan import ManagementPlanEntry
 from app.accounts.overseas.services.extra_rows import check_version
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, summable_pks
+from app.accounts.overseas.services.scenario_lock import check_final_changeable, check_scenario_writable
 from app.db.session import INCLUDE_SCENARIOS
 from app.shared.core.periods import ym_month, ym_year
 from app.shared.models.common import (
@@ -528,6 +529,7 @@ def save_adjust(db: Session, body: CostAdjustSaveIn) -> CostAdjustTable:
     추가 행(x:)은 이름이 있어야 하는 줄이라 그 시나리오에 없으면 넣지 않는다."""
     version = check_version(body.version)
     code = _check_adjust_code(body.scenario_code)
+    check_scenario_writable(db, body.yyyymm, version, code)
     _, _, editable = _scope(db, body.pk, body.yyyymm)
     if not editable:
         raise HTTPException(status_code=400, detail="조정은 연구소(파트) 한 곳을 골랐을 때만 넣을 수 있습니다.")
@@ -547,6 +549,7 @@ def bulk_adjust(db: Session, body: CostAdjustBulkIn) -> CostAdjustBulkOut:
     if any(not 0 <= m < 12 for m in body.months):
         raise HTTPException(status_code=400, detail="월은 0~11(1~12월)이어야 합니다.")
     _check_adjust_code(body.scenario_code)
+    check_scenario_writable(db, body.yyyymm, body.version, body.scenario_code)
     _check_months(body.yyyymm, body.version, {"월": {m: 1 for m in body.months}})
     t = adjust_table(db, body.yyyymm, body.version, body.scenario_code, body.pk, pending_adjust=body.adjust)
     if not t.editable:
@@ -623,6 +626,7 @@ def set_final(db: Session, yyyymm: int, version: str, scenario_code: str, accoun
     조정값을 넣는다(원본 0 + 조정, save_adjust가 줄을 만든다)."""
     check_version(version)
     code = _check_code(scenario_code)
+    check_final_changeable(db, yyyymm, version)
     month = (CostScenario.account_key == account_key, CostScenario.yyyymm == yyyymm, CostScenario.version == version)
     if db.get(CostScenario, (account_key, yyyymm, version, code)) is None:
         raise HTTPException(status_code=400, detail=f"없는 시나리오입니다: {yyyymm} {code}")
@@ -759,6 +763,7 @@ def load_adjust_all(db: Session, body: CostAdjustLoadAllIn) -> CostAdjustLoadAll
     가져오는 것이라서). 그 시나리오에 없는 추가 행은 건너뛴다. dry_run이면 바뀔 칸만 세어 돌려준다(저장 안 함)."""
     version = check_version(body.version)
     code = _check_adjust_code(body.scenario_code)
+    check_scenario_writable(db, body.yyyymm, version, code)
     src_code = _check_adjust_code(body.src_code)
     src_ym, src_ver = _src(body.yyyymm, version, body.src_yyyymm, body.src_version)
     months = forecast_months(body.yyyymm, version)

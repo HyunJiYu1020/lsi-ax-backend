@@ -74,6 +74,13 @@ class VersionAccountStatus(Base):
     note: Mapped[str] = mapped_column(
         String(200), default="", comment='확정 당시 단서("미업로드 2개 포함 확정" 등). 작성중으로 되돌리면 비운다'
     )
+    # 전실행 잠금 — 다음 버전에 업로드를 반영한 순간 이 버전을 굳힌다(app/shared/core/version_lock.py). 풀 수 없다.
+    locked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), comment="전실행 잠금 시각(다음 버전 업로드 반영 시). 이후 이 버전 값은 고칠 수 없다. 풀지 않는다"
+    )
+    locked_note: Mapped[str] = mapped_column(
+        String(100), default="", server_default="", comment='무엇 때문에 잠겼나("26.11 속보 업로드")'
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )

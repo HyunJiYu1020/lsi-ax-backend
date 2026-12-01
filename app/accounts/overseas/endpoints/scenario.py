@@ -5,6 +5,7 @@
 """
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.schemas import (
@@ -27,6 +28,39 @@ router = APIRouter()
 def list_cost_scenarios(yyyymm: int, version: str = "forecast", db: Session = Depends(get_db)) -> list[CostScenarioOut]:
     """그 기준월의 버전 목록(원본 제외), 만든 순서대로."""
     return scenarios.list_scenarios(db, yyyymm, version)
+
+
+@router.get("/overseas/version-lock")
+def get_version_lock(yyyymm: int, version: str = "forecast", db: Session = Depends(get_db)) -> dict:
+    """그 버전의 잠금 상태 — locked(전실행 잠금: 원본 · 추가 행/열 · 비고 · 증감사유 · 외주용역을 고칠 수 없다) ·
+    locked_note(무엇 때문에) · confirmed(계정 확정) · cutoff(이 시각까지 만든 시나리오는 잠김).
+    시나리오별 잠금은 GET /overseas/cost-scenarios의 locked. 규칙은 app/shared/core/version_lock.py."""
+    from app.accounts.overseas.services.extra_rows import check_version
+    from app.accounts.overseas.services.labs import ACCOUNT_KEY
+    from app.shared.core.version_lock import lock_info
+
+    return lock_info(db, yyyymm, check_version(version), ACCOUNT_KEY)
+
+
+class UploadAppliedIn(BaseModel):
+    yyyymm: int
+    version: str  # forecast(속보) | actual(실적) — 엑셀을 반영한 버전
+
+
+@router.post("/overseas/version-lock/upload")
+def post_upload_applied(body: UploadAppliedIn, db: Session = Depends(get_db)) -> dict:
+    """엑셀 업로드를 [원본 저장]으로 반영한 순간 화면이 부른다 — 그 버전의 전실행을 잠근다(속보 M → 실적 M-1,
+    실적 M → 속보 M). 이미 잠겼으면 그대로다. 풀 수 없다. 돌려주는 값은 잠긴 쪽(전실행)의 잠금 상태."""
+    from app.accounts.overseas.services.extra_rows import check_version
+    from app.accounts.overseas.services.labs import ACCOUNT_KEY
+    from app.shared.core.version_lock import check_version_writable, lock_info, lock_prev_of, prev_version
+
+    version = check_version(body.version)
+    check_version_writable(db, body.yyyymm, version, ACCOUNT_KEY)  # 잠긴 버전에는 반영할 수 없다
+    newly = lock_prev_of(db, body.yyyymm, version, ACCOUNT_KEY)
+    db.commit()
+    prev = prev_version(body.yyyymm, version)
+    return {"prev_yyyymm": prev[0], "prev_version": prev[1], "newly_locked": newly, **lock_info(db, *prev, ACCOUNT_KEY)}
 
 
 @router.post("/overseas/cost-scenarios", response_model=CostScenarioOut)
