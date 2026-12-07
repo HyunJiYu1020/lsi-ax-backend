@@ -32,7 +32,10 @@ def _sheet(oh: float | None = 30) -> CpSheet:
 
 
 def test_calc_fills_every_computed_cell():
-    out = calc_cp_sheet(body=_sheet())
+    # Cost Year는 그 줄의 a · b · Job Title을 고쳤을 때만 다시 계산한다 — 줄마다 (a)를 고친 것처럼 돌린다.
+    out = _sheet()
+    for i in range(len(out.pocs[0].rows)):
+        out = calc_cp_sheet(body=out, mode="edit", changed=f"row|0|{i}|a")
     p = out.pocs[0]
     assert [r.c for r in p.rows] == [0.25, 1, 3.5, 12]
     assert [r.d for r in p.rows] == [25000, 80000, 175000, 360000]  # 직급은 대소문자 무시(cl2 = CL2)
@@ -97,3 +100,41 @@ def test_shrinking_save_asks_first(db):
     assert res["status"] == "confirm" and "줄어듭니다" in res["note"]
     smaller.confirm_shrink = True
     assert save_cp_sheet(body=smaller, db=db)["status"] == "ok"
+
+
+def test_read_keeps_the_file_order(db):
+    """③ 과제별 계약금액은 계약서에 적힌 순서대로 — POC도 직급 행도 가나다순으로 다시 세우지 않는다."""
+    s = _sheet()
+    s.pocs = [
+        CpSheetPoc(type="POC", proj="Zeta", rows=[CpSheetLine(title="CL2", a=1), CpSheetLine(title="VP", a=1)]),
+        CpSheetPoc(type="POC", proj="Alpha", rows=[CpSheetLine(title="VP", a=1), CpSheetLine(title="CL4", a=1)]),
+    ]
+    save_cp_sheet(body=CpSheetIn(**s.model_dump()), db=db)
+    out = get_cp_sheet(year=int(YEAR), db=db)
+    assert [(p.proj, [r.title for r in p.rows]) for p in out.pocs] == [("Zeta", ["CL2", "VP"]), ("Alpha", ["VP", "CL4"])]
+
+
+def test_other_year_contract_is_kept_apart(db):
+    """같은 달에 두 해 계약을 저장하면 연도별로 따로 쌓인다 — 다음 해 계약이 이번 해 계약을 덮지 않는다."""
+    this_year = CpSheetIn(**calc_cp_sheet(body=_sheet()).model_dump(include=set(CpSheet.model_fields)))
+    save_cp_sheet(body=this_year, db=db)
+    next_year = this_year.model_copy(deep=True)
+    next_year.year = str(int(YEAR) + 1)
+    next_year.pocs[0].proj = "Next year project"
+    assert save_cp_sheet(body=next_year, db=db)["status"] == "ok"
+
+    got_this = get_cp_sheet(year=int(YEAR), db=db)
+    got_next = get_cp_sheet(year=int(YEAR) + 1, db=db)
+    assert [p.proj for p in got_this.pocs] == ["Multi sensor camera"]
+    assert [p.proj for p in got_next.pocs] == ["Next year project"]
+    assert got_this.yyyymm == got_next.yyyymm == got_this.current_yyyymm
+
+
+def test_years_list_has_viewed_year_and_saved_years(db):
+    """연도 칩 목록 = 조회한 달의 연도 + 그 달까지 계약이 저장된 연도. 계약이 없는 해를 열어도 목록은 같다."""
+    before = get_cp_sheet(year=int(YEAR), db=db)
+    assert str(before.as_of // 100) in before.years and YEAR not in before.years
+    save_cp_sheet(body=CpSheetIn(**calc_cp_sheet(body=_sheet()).model_dump(include=set(CpSheet.model_fields))), db=db)
+    after = get_cp_sheet(year=int(YEAR) + 1, db=db)
+    assert not after.pocs and YEAR in after.years and str(int(YEAR) + 1) not in after.years
+    assert after.years == sorted(after.years)

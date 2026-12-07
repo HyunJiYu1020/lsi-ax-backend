@@ -19,10 +19,9 @@ from app.accounts.overseas.endpoints.collect import (
 from app.accounts.overseas.schemas import CpRow, CpRowsIn
 from app.accounts.overseas.services.aggregate import cp_quarter_amounts
 from app.accounts.overseas.services.cp import cp_rows_at
-from app.accounts.overseas.services.labs import current_basis_ym
+from app.accounts.overseas.services.labs import current_basis_yyyymm
 
-# 여러 달에 걸쳐 저장하는 테스트 — 그 달이 편성 기준월이었던 것으로 흉내 낸다(tests/conftest.py).
-pytestmark = pytest.mark.usefixtures("saves_at_requested_month")
+# 여러 달에 걸쳐 저장하는 테스트 — editing_month로 그 달이 편성 기준월이었던 것으로 흉내 낸다(tests/conftest.py).
 
 
 # 이 엔드포인트들은 BackgroundTasks를 받는다 — 증감사유 번역을 응답 뒤로 미루기 때문이다
@@ -55,17 +54,17 @@ def _row(year: str, title: str, total: float = 100.0, proj: str = "P1") -> CpRow
     )
 
 
-def _stored(db, year: str, as_of: str | None = None) -> list[tuple[str, str, float]]:
+def _stored(db, year: str, as_of: int | None = None) -> list[tuple[str, str, float]]:
     """그 시점 버전이 보는 계약 세트. 시점을 안 주면 **지금 편성 중인 기준월**이다.
 
     테이블을 통째로 읽지 않는 이유: 같은 연도에 시점별 세트가 여러 벌 있을 수 있어서,
     전부 읽으면 "한 버전이 보는 계약"이 아니라 "지금까지의 모든 계약"이 나온다.
 
     기본값을 "기준연도 말"(2026-12)로 박아 두면 안 된다 — 적용 시점을 안 주고 저장하면
-    `check_effective_from`이 지금 편성 중인 기준월을 쓰는데, 개발 DB의 편성이 2027-01로 넘어간
+    저장은 지금 편성 중인 기준월(edit_month)에 들어가는데, 개발 DB의 편성이 2027-01로 넘어간
     순간 방금 저장한 세트가 2026-12 시점에서는 아직 없는 계약이 되어 전부 빈 목록으로 보였다.
     저장이 쓰는 시점과 읽기가 쓰는 시점을 같은 함수에서 가져오면 해가 바뀌어도 어긋나지 않는다."""
-    as_of = as_of or current_basis_ym(db)
+    as_of = as_of or current_basis_yyyymm(db)
     return sorted(
         (r.poc_proj, r.title, float(r.poc_total)) for r in cp_rows_at(db, year, as_of)
     )
@@ -105,7 +104,7 @@ def test_matches_the_bulk_state_path(db):
     save_cp_rows(body=CpRowsIn(rows=rows), db=db)
     via_api = _stored(db, YEAR)
 
-    state = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    state = get_overseas_state(db=db)
     state.cp = rows
     save_overseas_state(state=state, db=db)
 
@@ -122,7 +121,7 @@ def test_empty_rows_changes_nothing(db):
 
 
 def test_stale_token_is_rejected(db):
-    stale = get_overseas_state(basis_year=BASIS_YEAR, db=db).state_token
+    stale = get_overseas_state(db=db).state_token
     save_cp_rows(body=CpRowsIn(rows=[_row(YEAR, "VP")]), db=db)  # 토큰이 낡는다
 
     with pytest.raises(HTTPException) as e:
@@ -133,65 +132,73 @@ def test_stale_token_is_rejected(db):
 # ---------- 적용 시점: 바꾼 버전부터만 ----------
 
 
-def test_change_applies_from_that_version_onward(db):
+def test_change_applies_from_that_version_onward(db, editing_month):
     """9월에 계약을 바꾸면 9월 이후 버전만 새 값으로 보고, 8월 이하 버전은 바뀌기 전 값 그대로다.
     공통 RULE(기준정보 변경은 변경한 버전부터 적용, 지난 버전 영향 없음)을 CP에 적용한 것."""
+    editing_month(int(ASOF_YEAR) * 100 + 6)
     save_cp_rows(
-        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=100.0)], effective_from=f"{ASOF_YEAR}-06"), db=db
+        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=100.0)]), db=db
     )
+    editing_month(int(ASOF_YEAR) * 100 + 9)
     save_cp_rows(
         body=CpRowsIn(
-            rows=[_row(ASOF_YEAR, "VP", total=777.0)], effective_from=f"{ASOF_YEAR}-09",
+            rows=[_row(ASOF_YEAR, "VP", total=777.0)],
         ),
         db=db,
     )
 
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-06") == [("P1", "VP", 100.0)]
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-08") == [("P1", "VP", 100.0)], "지난 버전이 소급해서 바뀌었다"
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-09") == [("P1", "VP", 777.0)]
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-12") == [("P1", "VP", 777.0)], "이후 버전에 적용되지 않았다"
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 6) == [("P1", "VP", 100.0)]
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 8) == [("P1", "VP", 100.0)], "지난 버전이 소급해서 바뀌었다"
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 9) == [("P1", "VP", 777.0)]
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 12) == [("P1", "VP", 777.0)], "이후 버전에 적용되지 않았다"
 
 
-def test_versions_before_the_first_contract_see_nothing(db):
+def test_versions_before_the_first_contract_see_nothing(db, editing_month):
     """계약이 올라오기 전 버전에는 계약이 없다 — 0원이 아니라 '없음'이어야 CP 정산 칸이 빈칸이 된다."""
+    editing_month(int(ASOF_YEAR) * 100 + 9)
     save_cp_rows(
-        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=100.0)], effective_from=f"{ASOF_YEAR}-09"), db=db
+        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=100.0)]), db=db
     )
 
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-08") == []
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 8) == []
 
 
-def test_quarter_amount_follows_the_version(db):
+def test_quarter_amount_follows_the_version(db, editing_month):
     """분기 정산액은 매번 다시 계산되는 값이라, 보는 버전이 바뀌면 그 버전의 계약으로 계산된다."""
+    editing_month(int(ASOF_YEAR) * 100 + 6)
     save_cp_rows(
-        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=4000.0)], effective_from=f"{ASOF_YEAR}-06"), db=db
+        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=4000.0)]), db=db
     )
+    editing_month(int(ASOF_YEAR) * 100 + 9)
     save_cp_rows(
-        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=8000.0)], effective_from=f"{ASOF_YEAR}-09"), db=db
+        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=8000.0)]), db=db
     )
 
-    before, _ = cp_quarter_amounts(db, int(ASOF_YEAR), f"{ASOF_YEAR}-08")
-    after, _ = cp_quarter_amounts(db, int(ASOF_YEAR), f"{ASOF_YEAR}-09")
+    before, _ = cp_quarter_amounts(db, int(ASOF_YEAR), int(ASOF_YEAR) * 100 + 8)
+    after, _ = cp_quarter_amounts(db, int(ASOF_YEAR), int(ASOF_YEAR) * 100 + 9)
 
     # 계약도 비용도 $ 단위라 분기 분할(÷4)만 한다.
     assert before == pytest.approx(4000.0 / 4)
     assert after == pytest.approx(8000.0 / 4)
 
 
-def test_same_month_change_overwrites_that_set(db):
+def test_same_month_change_overwrites_that_set(db, editing_month):
     """같은 달에 두 번 올리면 그 달 세트만 덮인다 — 지난 버전이 보는 세트는 그대로다."""
+    editing_month(int(ASOF_YEAR) * 100 + 6)
     save_cp_rows(
-        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=100.0)], effective_from=f"{ASOF_YEAR}-06"), db=db
+        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=100.0)]), db=db
     )
+    editing_month(int(ASOF_YEAR) * 100 + 9)
     save_cp_rows(
-        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=777.0)], effective_from=f"{ASOF_YEAR}-09"), db=db
+        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=777.0)]), db=db
     )
+    editing_month(int(ASOF_YEAR) * 100 + 9)
     save_cp_rows(
-        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=999.0)], effective_from=f"{ASOF_YEAR}-09"), db=db
+        body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP", total=999.0)]), db=db
     )
 
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-09") == [("P1", "VP", 999.0)]
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-08") == [("P1", "VP", 100.0)]
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 9) == [("P1", "VP", 999.0)]
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 8) == [("P1", "VP", 100.0)]
 
 
 # ---------- 가드: 깨진 세트와 줄어드는 교체 ----------
@@ -297,11 +304,12 @@ def test_growing_upload_does_not_ask(db):
     assert len(_stored(db, YEAR)) == 2
 
 
-def test_first_upload_of_a_year_does_not_ask(db):
+def test_first_upload_of_a_year_does_not_ask(db, editing_month):
     """처음 올리는 해는 줄어들 게 없다."""
-    save_cp_rows(body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP")], effective_from=f"{ASOF_YEAR}-06"), db=db)
+    editing_month(int(ASOF_YEAR) * 100 + 6)
+    save_cp_rows(body=CpRowsIn(rows=[_row(ASOF_YEAR, "VP")]), db=db)
 
-    assert _stored(db, ASOF_YEAR, f"{ASOF_YEAR}-06") == [("P1", "VP", 100.0)]
+    assert _stored(db, ASOF_YEAR, int(ASOF_YEAR) * 100 + 6) == [("P1", "VP", 100.0)]
 
 
 def test_bulk_state_path_has_the_same_guard(db):
@@ -310,14 +318,14 @@ def test_bulk_state_path_has_the_same_guard(db):
     save_cp_rows(body=CpRowsIn(rows=[_row(YEAR, t) for t in ("VP", "CL4")]), db=db)
     before = _stored(db, YEAR)
 
-    state = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    state = get_overseas_state(db=db)
     state.cp = [_row(YEAR, "VP")]
     with pytest.raises(HTTPException) as e:
         save_overseas_state(state=state, db=db)
     assert e.value.status_code == 400
     assert _stored(db, YEAR) == before
 
-    state = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    state = get_overseas_state(db=db)
     state.cp = [_row(YEAR, "VP")]
     state.confirm_cp_shrink = True
     save_overseas_state(state=state, db=db)

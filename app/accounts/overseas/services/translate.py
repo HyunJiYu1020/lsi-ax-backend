@@ -29,7 +29,7 @@ async def translate_reasons(db: Session, body: ReasonTranslateIn) -> ReasonTrans
     """연구소가 영문으로 보낸 증감사유를 한국어로 번역한다(원문은 그대로 보관).
 
     같은 원문이 여러 번 들어와도 LLM에는 한 번만 묻고, 한 번 번역한 원문은 다음 호출부터
-    overseas_reason_translations에서 바로 꺼낸다. refresh=true면 캐시를 무시하고 다시 번역해 덮어쓴다.
+    text_translations에서 바로 꺼낸다. refresh=true면 캐시를 무시하고 다시 번역해 덮어쓴다.
 
     LLM 호출이 실패해도 200으로 답한다 — 증감분석 화면은 번역이 없어도 원문으로 그려져야 하고,
     여기서 502를 던지면 화면이 "사유 자체가 없는" 것처럼 보인다. 실패 이유는 error에 담아 보낸다."""

@@ -15,6 +15,7 @@ from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.shared.core.plan_lock import plan_version_locked
 from app.accounts.overseas.cost_groups import AGGREGATE_ROWS
 from app.shared.core.periods import ym_month, ym_year
 from app.shared.models.common import CostAdjustment, CostEntry, CostEntryDetail
@@ -34,24 +35,24 @@ QUARTERS: dict[int, tuple[int, int, int]] = {1: (1, 2, 3), 2: (4, 5, 6), 3: (7, 
 #
 # 왜 ★가 확정보다 앞인가: ★는 "이 차수를 올해 비교 기준으로 쓴다"는 사람의 명시적 지정이고,
 # 확정은 "그 차수 작성이 끝났다"는 상태다. 둘이 어긋날 때는 지정이 이긴다.
-FIRST_PLAN_NO = "P00"  # 그 해 차수가 아예 없을 때 만들어 쓰는 첫 차수
+FIRST_PLAN_VERSION_CODE = "P00"  # 그 해 차수가 아예 없을 때 만들어 쓰는 첫 차수
 
 
-def pick_plan_no(rows) -> str:
-    """차수 목록(plan_no · is_final · is_confirmed를 가진 것들) → 적용할 차수. 위 규칙 그대로다.
+def pick_plan_version_code(rows) -> str:
+    """차수 목록(version_code · is_final · is_confirmed를 가진 것들) → 적용할 차수. 위 규칙 그대로다.
 
     ManagementPlanVersion 행과 PlanRevisionOut 둘 다 받는다(필드 이름이 같다) — 규칙을 두 군데에
     적으면 화면이 보는 차수와 챗봇이 보는 차수가 갈린다."""
-    ordered = sorted(rows, key=lambda r: r.plan_no)
+    ordered = sorted(rows, key=lambda r: r.version_code)
     if not ordered:
         return ""
     for r in ordered:
         if r.is_final:
-            return r.plan_no
+            return r.version_code
     confirmed = [r for r in ordered if r.is_confirmed]
     if confirmed:
-        return confirmed[-1].plan_no
-    return ordered[-1].plan_no
+        return confirmed[-1].version_code
+    return ordered[-1].version_code
 
 
 def plan_version_rows(db: Session, year: int) -> list[ManagementPlanVersion]:
@@ -59,23 +60,23 @@ def plan_version_rows(db: Session, year: int) -> list[ManagementPlanVersion]:
         db.scalars(
             select(ManagementPlanVersion)
             .where(ManagementPlanVersion.year == year)
-            .order_by(ManagementPlanVersion.plan_no)
+            .order_by(ManagementPlanVersion.version_code)
         )
     )
 
 
-def applied_plan_no(db: Session, year: int) -> str:
+def applied_plan_version_code(db: Session, year: int) -> str:
     """그 해에 **적용되는** 경영계획 차수. 없으면 빈 문자열(= 경영계획 데이터 없음)."""
-    return pick_plan_no(plan_version_rows(db, year))
+    return pick_plan_version_code(plan_version_rows(db, year))
 
 
-def writable_plan_no(db: Session, year: int) -> str:
-    """업로드가 **덮어써도 되는** 차수 = 확정되지 않은 차수 중 가장 최근. 없으면 빈 문자열.
+def writable_plan_version_code(db: Session, year: int) -> str:
+    """업로드가 **덮어써도 되는** 차수 = 최종(★)으로 확정되지 않은 차수 중 가장 최근. 없으면 빈 문자열.
 
-    적용 차수(applied_plan_no)와 일부러 다르게 둔다 — 확정한 차수를 화면 저장이 덮으면 "확정"이
-    뜻을 잃고, 이미 보고한 경영계획 대비 숫자가 소급해서 바뀐다(공통 RULE: 지난 버전 무영향)."""
-    drafts = [r for r in plan_version_rows(db, year) if not r.is_confirmed]
-    return drafts[-1].plan_no if drafts else ""
+    적용 차수(applied_plan_version_code)와 일부러 다르게 둔다 — 최종 확정한 차수를 화면 저장이 덮으면 이미 보고한
+    경영계획 대비 숫자가 소급해서 바뀐다(공통 RULE: 지난 버전 무영향 · core/plan_lock)."""
+    drafts = [r for r in plan_version_rows(db, year) if not plan_version_locked(r)]
+    return drafts[-1].version_code if drafts else ""
 
 
 # entry_months_bulk가 돌려주는 값의 종류. 편성표는 월마다 원본 · 조정 · 최종 세 칸이다(models.CostEntryDetail.adjust).
@@ -120,17 +121,17 @@ def entry_months_bulk(
         # 조정은 cost_adjustments에 헤더와 같은 열쇠(+ 연도 · 월)로 있다. 원본이 없는 달의 조정도 있을 수 있다 —
         # 그 달의 최종은 0 + 조정이다.
         id_by_key = {
-            (e.account_key, e.scope_code, e.category_code, e.yyyymm, e.version, e.scenario_code): e.id for e in entries
+            (e.account_key, e.scope_code, e.category_code, e.yyyymm, e.version_type, e.scenario_code): e.id for e in entries
         }
         for a in db.scalars(
             select(CostAdjustment).where(
                 tuple_(
                     CostAdjustment.account_key, CostAdjustment.scope_code, CostAdjustment.category_code,
-                    CostAdjustment.yyyymm, CostAdjustment.version, CostAdjustment.scenario_code,
+                    CostAdjustment.yyyymm, CostAdjustment.version_type, CostAdjustment.scenario_code,
                 ).in_(list(id_by_key))
             )
         ):
-            eid = id_by_key[(a.account_key, a.scope_code, a.category_code, a.yyyymm, a.version, a.scenario_code)]
+            eid = id_by_key[(a.account_key, a.scope_code, a.category_code, a.yyyymm, a.version_type, a.scenario_code)]
             idx = (a.year - base_year_by_id[eid]) * 12 + (a.month - 1)
             adj.setdefault(eid, {})[idx] = float(a.amount)
             max_idx_by_entry[eid] = max(max_idx_by_entry.get(eid, -1), idx)
@@ -173,12 +174,12 @@ def bulk_upsert_cost_entries(
     clear_blanks: bool = False,
     periods: dict[tuple[str, str, str, str], list[float | None]] | None = None,
 ) -> None:
-    """(scope_code, version, category_code, yyyymm, months) 목록을 헤더·디테일 각각 단일 upsert
+    """(scope_code, version_type, category_code, yyyymm, months) 목록을 헤더·디테일 각각 단일 upsert
     문으로 한 번에 처리한다 — save_overseas_state가 행마다 get_or_create_entry+월별 insert를
     따로 호출하면 (lab×category 조합 수)×14번 왕복이 나서, 그걸 피하려고 모아서 처리한다.
     같은 키가 두 번 들어오면 (호출부가 겹쳐 보낸 경우) 마지막 값이 이긴다 — 기존의 순차 upsert와 동일한 규칙.
 
-    periods는 (scope_code, version, category_code, yyyymm) -> [1Q,2Q,3Q,4Q,연간]이다. 연구소가 파일에
+    periods는 (scope_code, version_type, category_code, yyyymm) -> [1Q,2Q,3Q,4Q,연간]이다. 연구소가 파일에
     적어 보낸 분기·연간 칸을 **그대로** 저장한다. 안 주면(None) 그 칸은 **저장하지 않는다** — 월에서
     계산해 만들어 두지 않는다(머리 주석). 보는 쪽이 저장된 칸이 있으면 그 값을, 없으면 월에서 계산한
     값을 그린다. rows에 없는 계정(= 월값이 없는 소계 계정)이 와도 받는다 — 아래 header_keys를 볼 것.
@@ -188,8 +189,8 @@ def bulk_upsert_cost_entries(
     칸을 비워 다시 보냈는데 건너뛰기만 하면 지난 업로드의 숫자가 남아 화면이 거짓으로 채워지고,
     0으로 덮으면 "0으로 보고"가 된다. 0.0은 보고된 값이라 지우지 않는다."""
     dedup: dict[tuple[str, str, str, str], list[float | None]] = {
-        (scope_code, version, category_code, yyyymm): months
-        for scope_code, version, category_code, yyyymm, months in rows
+        (scope_code, version_type, category_code, yyyymm): months
+        for scope_code, version_type, category_code, yyyymm, months in rows
     }
     # 월값 없이 분기·연간만 오는 자리가 있다: 소계 계정(인건비·개발비(A)…)이다. 그 줄의 월 12칸은
     # 하위 합으로 계산하므로 rows에 안 들어오지만, 연구소가 **그 줄의 1Q~4Q·연간 칸에 적어 보낸
@@ -203,35 +204,35 @@ def bulk_upsert_cost_entries(
         [
             {
                 "yyyymm": yyyymm, "account_key": ACCOUNT_KEY, "scope_code": scope_code,
-                "version": version, "category_code": category_code,
+                "version_type": version_type, "category_code": category_code,
             }
-            for scope_code, version, category_code, yyyymm in header_keys
+            for scope_code, version_type, category_code, yyyymm in header_keys
         ]
     )
     header_stmt = header_stmt.on_conflict_do_update(
-        index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code"],
+        index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version_type", "scenario_code"],
         set_={"yyyymm": header_stmt.excluded.yyyymm},  # no-op 갱신 — DO NOTHING은 충돌 행을 RETURNING 안 해줘서 못 씀
-    ).returning(CostEntry.id, CostEntry.scope_code, CostEntry.category_code, CostEntry.yyyymm, CostEntry.version)
-    id_by_key = {(r.scope_code, r.category_code, r.yyyymm, r.version): r.id for r in db.execute(header_stmt)}
+    ).returning(CostEntry.id, CostEntry.scope_code, CostEntry.category_code, CostEntry.yyyymm, CostEntry.version_type)
+    id_by_key = {(r.scope_code, r.category_code, r.yyyymm, r.version_type): r.id for r in db.execute(header_stmt)}
 
     # amount가 None인 달은 건너뛴다 — 미등록을 0으로 저장하면 다시 읽을 때 빈칸이 아니라 0이 된다.
     detail_values = [
         {
-            "cost_entry_id": id_by_key[(scope_code, category_code, yyyymm, version)],
+            "cost_entry_id": id_by_key[(scope_code, category_code, yyyymm, version_type)],
             # months가 12개(기본)를 넘으면(12의 배수, 기간을 늘려 받는 경우) 12개씩 다음 연도로
             # 넘겨 저장한다 — upsert_cost_entry/_upsert_entry_months와 동일한 규칙.
             "year": ym_year(yyyymm) + i // 12, "period_type": "MONTH", "period": i % 12 + 1,
             "col_name": "", "amount": amount,
         }
-        for (scope_code, version, category_code, yyyymm), months in dedup.items()
+        for (scope_code, version_type, category_code, yyyymm), months in dedup.items()
         for i, amount in enumerate(months)
         if amount is not None
     ]
     # 비워 보낸 달을 지운다(clear_blanks) — 올린 칸과 같은 규칙으로(연도 넘김 포함) 좌표를 만든다.
     if clear_blanks:
         blanks = [
-            (id_by_key[(scope_code, category_code, yyyymm, version)], ym_year(yyyymm) + i // 12, i % 12 + 1)
-            for (scope_code, version, category_code, yyyymm), months in dedup.items()
+            (id_by_key[(scope_code, category_code, yyyymm, version_type)], ym_year(yyyymm) + i // 12, i % 12 + 1)
+            for (scope_code, version_type, category_code, yyyymm), months in dedup.items()
             for i, amount in enumerate(months)
             if amount is None
         ]
@@ -286,7 +287,7 @@ def bulk_upsert_cost_entries(
     # 색으로 알린다(anomaly: blank · missing_cell · period_mismatch).
 
 
-def clear_periods(db: Session, version: str, ym: int, keys: dict[str, list[str]]) -> None:
+def clear_periods(db: Session, version_type: str, ym: int, keys: dict[str, list[str]]) -> None:
     """(연구소 pk -> 비용항목 목록) 행에 저장된 1Q~4Q·연간을 지운다. 화면에서 월을 고친 행이 온다 —
     분기·연간은 파일이 적어 보낸 칸만 저장하므로(머리 주석), 그 칸을 지우면 보는 쪽이 월에서 계산한다."""
     pairs = [(pk, cat) for pk, cats in keys.items() for cat in cats]
@@ -294,7 +295,7 @@ def clear_periods(db: Session, version: str, ym: int, keys: dict[str, list[str]]
         return
     ids = select(CostEntry.id).where(
         CostEntry.account_key == ACCOUNT_KEY,
-        CostEntry.version == version,
+        CostEntry.version_type == version_type,
         CostEntry.yyyymm == ym,
         tuple_(CostEntry.scope_code, CostEntry.category_code).in_(pairs),
     )
@@ -308,7 +309,7 @@ def clear_periods(db: Session, version: str, ym: int, keys: dict[str, list[str]]
 
 
 def upsert_cost_memos(db: Session, items) -> int:
-    """비고(cost_entries.memo)를 쓴다. items는 lab_pk · version · yyyymm · category_key · memo를 가진
+    """비고(cost_entries.memo)를 쓴다. items는 lab_pk · version_type · yyyymm · category_key · memo를 가진
     것들이다. 행 헤더가 아직 없으면 만든다(월 값 없이 비고만 적은 행도 있다). 빈 글자는 NULL로 지운다."""
     n = 0
     for it in items:
@@ -318,10 +319,10 @@ def upsert_cost_memos(db: Session, items) -> int:
             CostEntry.scope_code == it.lab_pk,
             CostEntry.category_code == it.category_key,
             CostEntry.yyyymm == it.yyyymm,
-            CostEntry.version == it.version,
+            CostEntry.version_type == it.version_type,
         ]
         if text_:
-            get_or_create_entry(db, it.lab_pk, it.version, it.category_key, it.yyyymm)
+            get_or_create_entry(db, it.lab_pk, it.version_type, it.category_key, it.yyyymm)
         else:
             # 지우는 쪽은 헤더를 새로 만들지 않는다 — 비고가 없던 행에 빈 헤더만 생긴다.
             where.append(CostEntry.memo.is_not(None))
@@ -332,32 +333,32 @@ def upsert_cost_memos(db: Session, items) -> int:
 
 
 def bulk_upsert_plan_entries(
-    db: Session, rows: list[tuple[str, str, int, list[float | None]]], plan_no: str
+    db: Session, rows: list[tuple[str, str, int, list[float | None]]], version_code: str
 ) -> None:
     """(scope_code, category_code, year, months) 목록을 헤더·디테일 각각 단일 upsert 문으로 처리한다
     (_bulk_upsert_cost_entries와 같은 이유).
 
-    plan_no는 **어느 차수에 쓰는가**이고 생략할 수 없다 — 기본값을 두면 호출부 하나가 빠뜨렸을 때
-    조용히 다른 차수에 쌓인다(전에 모든 저장이 P00으로 들어갔던 자리다)."""
-    if not plan_no:
-        raise ValueError("경영계획을 저장할 차수(plan_no)가 필요하다")
+    version_code는 **어느 차수에 쓰는가**이고 생략할 수 없다 — 기본값을 두면 호출부 하나가 빠뜨렸을 때
+    조용히 다른 차수(예: P00)에 쌓인다."""
+    if not version_code:
+        raise ValueError("경영계획을 저장할 차수(version_code)가 필요하다")
     dedup = {(r[0], r[1], r[2]): r[3] for r in rows}
     if not dedup:
         return
     for year in {year for _, _, year in dedup}:
-        ensure_plan_version(db, year, plan_no)
+        ensure_plan_version(db, year, version_code)
 
     header_stmt = pg_insert(ManagementPlanEntry).values(
         [
             {
                 "account_key": ACCOUNT_KEY, "scope_code": scope_code, "year": year,
-                "plan_no": plan_no, "category_code": category_code,
+                "version_code": version_code, "category_code": category_code,
             }
             for scope_code, category_code, year in dedup
         ]
     )
     header_stmt = header_stmt.on_conflict_do_update(
-        index_elements=["account_key", "scope_code", "category_code", "year", "plan_no"],
+        index_elements=["account_key", "scope_code", "category_code", "year", "version_code"],
         set_={"year": header_stmt.excluded.year},
     ).returning(ManagementPlanEntry.id, ManagementPlanEntry.scope_code, ManagementPlanEntry.category_code, ManagementPlanEntry.year)
     id_by_key = {(r.scope_code, r.category_code, r.year): r.id for r in db.execute(header_stmt)}
@@ -382,12 +383,12 @@ def bulk_upsert_plan_entries(
     db.execute(detail_stmt)
 
 
-def get_or_create_entry(db: Session, scope_code: str, version: str, category_code: str, yyyymm: int) -> int:
-    """비용 헤더(cost_entries)를 account_key×scope_code×category_code×yyyymm×version으로 upsert하고
+def get_or_create_entry(db: Session, scope_code: str, version_type: str, category_code: str, yyyymm: int) -> int:
+    """비용 헤더(cost_entries)를 account_key×scope_code×category_code×yyyymm×version_type으로 upsert하고
     id를 돌려준다."""
     stmt = pg_insert(CostEntry).values(
-        yyyymm=yyyymm, account_key=ACCOUNT_KEY, scope_code=scope_code, version=version, category_code=category_code,
-    ).on_conflict_do_nothing(index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code"])
+        yyyymm=yyyymm, account_key=ACCOUNT_KEY, scope_code=scope_code, version_type=version_type, category_code=category_code,
+    ).on_conflict_do_nothing(index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version_type", "scenario_code"])
     db.execute(stmt)
     return db.scalar(
         select(CostEntry.id).where(
@@ -395,19 +396,19 @@ def get_or_create_entry(db: Session, scope_code: str, version: str, category_cod
             CostEntry.scope_code == scope_code,
             CostEntry.category_code == category_code,
             CostEntry.yyyymm == yyyymm,
-            CostEntry.version == version,
+            CostEntry.version_type == version_type,
         )
     )
 
 
-def ensure_plan_version(db: Session, year: int, plan_no: str) -> None:
+def ensure_plan_version(db: Session, year: int, version_code: str) -> None:
     """그 해 그 차수가 없으면 만든다(작성 중 상태로). 확정 여부는 건드리지 않는다."""
     if not db.scalar(
         select(ManagementPlanVersion.year).where(
-            ManagementPlanVersion.year == year, ManagementPlanVersion.plan_no == plan_no
+            ManagementPlanVersion.year == year, ManagementPlanVersion.version_code == version_code
         )
     ):
-        db.add(ManagementPlanVersion(year=year, plan_no=plan_no))
+        db.add(ManagementPlanVersion(year=year, version_code=version_code))
         db.flush()
 
 
@@ -439,7 +440,7 @@ def upsert_entry_months(db: Session, cost_entry_id: int, base_year: int, months:
 
 
 def filled_cost_yyyymm(
-    db: Session, version: str, before: int | None = None, after: int | None = None
+    db: Session, version_type: str, before: int | None = None, after: int | None = None
 ) -> int:
     """그 버전에서 **합산 대상 연구소 데이터가 실제로 들어 있는** 가장 늦은 편성 연월. 없으면 0.
 
@@ -458,7 +459,7 @@ def filled_cost_yyyymm(
     """
     stmt = (
         select(CostEntry.yyyymm)
-        .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == version)
+        .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == version_type)
         .group_by(CostEntry.yyyymm)
         .order_by(CostEntry.yyyymm.desc())
     )
@@ -467,12 +468,12 @@ def filled_cost_yyyymm(
     if after is not None:
         stmt = stmt.where(CostEntry.yyyymm > after)
     for ym in db.scalars(stmt):
-        if has_summable_rows(db, version, ym):
+        if has_summable_rows(db, version_type, ym):
             return ym
     return 0
 
 
-def has_summable_rows(db: Session, version: str, ym: int) -> bool:
+def has_summable_rows(db: Session, version_type: str, ym: int) -> bool:
     """그 버전·연월에 합산 대상 연구소 행이 하나라도 있나 — filled_cost_yyyymm과 같은 판정이다
     (달을 알고 있을 때 쓴다)."""
     if not ym:
@@ -482,9 +483,9 @@ def has_summable_rows(db: Session, version: str, ym: int) -> bool:
             select(CostEntry.id)
             .where(
                 CostEntry.account_key == ACCOUNT_KEY,
-                CostEntry.version == version,
+                CostEntry.version_type == version_type,
                 CostEntry.yyyymm == ym,
-                CostEntry.scope_code.in_(summable_pks(db, f"{ym_year(ym):04d}-{ym_month(ym):02d}")),
+                CostEntry.scope_code.in_(summable_pks(db, ym)),
             )
             .limit(1)
         )

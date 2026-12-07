@@ -16,20 +16,35 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.shared.models.account import Account
 from app.shared.models.generic import VarianceReason
+from app.shared.models.plan import ManagementPlanVersion
 from app.shared.schemas.reason import ReasonOut, ReasonsIn, ReasonsOut
 
 router = APIRouter()
 
-KINDS = ("forecast", "actual")
+VERSION_TYPES = ("forecast", "actual", "plan")
 STAGES = ("", "first", "second")
 BASES = ("prev", "prior", "plan")
 
 
-def _check(db: Session, account_key: str, kind: str, stage: str, base_version: str, period: str) -> None:
+def _check(
+    db: Session, account_key: str, version_type: str, stage: str, base_version: str, period: str,
+    yyyymm: int = 0, version_code: str = "",
+) -> None:
     if not db.scalar(select(Account.key).where(Account.key == account_key)):
         raise HTTPException(404, f"그런 계정이 없습니다: {account_key!r}")
-    if kind not in KINDS:
-        raise HTTPException(400, f"kind는 {' | '.join(KINDS)}만 가능합니다: {kind!r}")
+    if version_type not in VERSION_TYPES:
+        raise HTTPException(400, f"version_type은 {' | '.join(VERSION_TYPES)}만 가능합니다: {version_type!r}")
+    # 경영계획 사유의 자리는 (계획 연도*100+1, 차수)다 — 월 자리가 01이 아니면 같은 계획의 사유가 편성한 달마다
+    # 흩어지고, 차수가 없으면 P00 사유와 P02 사유가 한 칸을 다툰다(models/common.py PLAN_YYYYMM_CHECK).
+    if version_type == "plan":
+        if yyyymm % 100 != 1:
+            raise HTTPException(400, f"경영계획 사유의 yyyymm은 계획 연도*100+1이다(2027년 계획 → 202701): {yyyymm!r}")
+        if not version_code:
+            raise HTTPException(400, "경영계획 사유는 version_code(차수, 예: P00)가 필요합니다.")
+        if not db.get(ManagementPlanVersion, (yyyymm // 100, version_code)):
+            raise HTTPException(400, f"{yyyymm // 100}년에 그런 경영계획 차수가 없습니다: {version_code!r}")
+    elif version_code:
+        raise HTTPException(400, "version_code(경영계획 차수)는 version_type=plan일 때만 씁니다 — 속보·실적은 비우세요.")
     if stage not in STAGES:
         raise HTTPException(400, "stage는 빈 문자열(속보) · first · second만 가능합니다.")
     if base_version not in BASES:
@@ -42,9 +57,9 @@ def _check(db: Session, account_key: str, kind: str, stage: str, base_version: s
 def _where(body, *extra):
     return (
         VarianceReason.account_key == body.account_key,
-        VarianceReason.basis_year == body.basis_year,
-        VarianceReason.basis_month == body.basis_month,
-        VarianceReason.kind == body.kind,
+        VarianceReason.yyyymm == body.yyyymm,
+        VarianceReason.version_type == body.version_type,
+        VarianceReason.version_code == body.version_code,
         VarianceReason.stage == body.stage,
         VarianceReason.base_version == body.base_version,
         VarianceReason.period == body.period,
@@ -65,24 +80,24 @@ def _out(r: VarianceReason) -> ReasonOut:
 @router.get("/variance-reasons", response_model=ReasonsOut)
 def list_reasons(
     account_key: str,
-    basis_year: int,
-    basis_month: int,
-    kind: str = "forecast",
+    yyyymm: int,
+    version_type: str = "forecast",
     stage: str = "",
     base_version: str = "prev",
     period: str = "y",
     scope: str = "ALL",  # 계정 안의 범위. 구분이 없는 계정은 "ALL"
     db: Session = Depends(get_db),
+    version_code: str = "",  # 경영계획 차수(version_type=plan일 때만, yyyymm은 계획 연도*100+1)
 ) -> ReasonsOut:
     """그 자리(계정 · 버전 · 비교 기준 · 기간 · 범위)의 사유 칸 전부.
 
     지금 증감액은 내려주지 않는다 — 그 수식은 계정마다 다르고 아직 화면에 있다. 화면이 자기
     증감액과 `saved_diff`를 맞대어 "재확인 필요"를 판단한다(그 둘이 다른 게 곧 재확인 사유다)."""
     key = ReasonsIn(
-        account_key=account_key, basis_year=basis_year, basis_month=basis_month, kind=kind,
+        account_key=account_key, yyyymm=yyyymm, version_type=version_type, version_code=version_code,
         stage=stage, base_version=base_version, period=period, scope=scope,
     )
-    _check(db, account_key, kind, stage, base_version, period)
+    _check(db, account_key, version_type, stage, base_version, period, yyyymm, version_code)
     rows = db.scalars(select(VarianceReason).where(*_where(key)).order_by(VarianceReason.category_key))
     return ReasonsOut(**key.model_dump(exclude={"rows"}), rows=[_out(r) for r in rows])
 
@@ -94,7 +109,7 @@ def put_reasons(body: ReasonsIn, db: Session = Depends(get_db)) -> ReasonsOut:
     왜 지우는가: 담당자가 지운 문장을 서버가 들고 있으면 다음 조회에 되살아나고, 그게 보고서에
     다시 실린다. 반대로 **안 보낸 칸은 건드리지 않는다** — 화면이 한 번에 보는 칸만 보내기 때문에,
     안 보낸 칸까지 지우면 다른 기간·다른 범위의 사유가 조용히 사라진다."""
-    _check(db, body.account_key, body.kind, body.stage, body.base_version, body.period)
+    _check(db, body.account_key, body.version_type, body.stage, body.base_version, body.period, body.yyyymm, body.version_code)
     for r in body.rows:
         if not r.category_key:
             raise HTTPException(400, "category_key는 비울 수 없습니다(사유 칸의 이름입니다).")
@@ -108,8 +123,9 @@ def put_reasons(body: ReasonsIn, db: Session = Depends(get_db)) -> ReasonsOut:
             continue
         if row is None:
             row = VarianceReason(
-                account_key=body.account_key, basis_year=body.basis_year, basis_month=body.basis_month,
-                kind=body.kind, stage=body.stage, base_version=body.base_version, period=body.period,
+                account_key=body.account_key, yyyymm=body.yyyymm,
+                version_type=body.version_type, version_code=body.version_code, stage=body.stage,
+                base_version=body.base_version, period=body.period,
                 lab_scope=body.scope, category_key=r.category_key,
             )
             db.add(row)
@@ -123,35 +139,35 @@ def put_reasons(body: ReasonsIn, db: Session = Depends(get_db)) -> ReasonsOut:
         row.saved_at = func.now()
     db.commit()
     return list_reasons(
-        account_key=body.account_key, basis_year=body.basis_year, basis_month=body.basis_month,
-        kind=body.kind, stage=body.stage, base_version=body.base_version, period=body.period,
-        scope=body.scope, db=db,
+        account_key=body.account_key, yyyymm=body.yyyymm,
+        version_type=body.version_type, stage=body.stage, base_version=body.base_version, period=body.period,
+        scope=body.scope, db=db, version_code=body.version_code,
     )
 
 
 @router.post("/variance-reasons/recheck")
 def mark_recheck(
     account_key: str,
-    basis_year: int,
-    basis_month: int,
-    kind: str = "forecast",
+    yyyymm: int,
+    version_type: str = "forecast",
     db: Session = Depends(get_db),
+    version_code: str = "",
 ) -> dict[str, int | str]:
     """그 버전 사유 전부에 "재확인 필요"를 켠다 — 편성값을 다시 올려 금액이 바뀐 직후에 쓴다.
 
     사유 문장은 지우지 않는다(담당자가 쓴 글을 서버가 버리면 안 된다). 금액이 바뀌었다는 사실만
     표시해 두고, 다시 확인하는 건 사람이 한다."""
-    if kind not in KINDS:
-        raise HTTPException(400, f"kind는 {' | '.join(KINDS)}만 가능합니다: {kind!r}")
+    if version_type not in VERSION_TYPES:
+        raise HTTPException(400, f"version_type은 {' | '.join(VERSION_TYPES)}만 가능합니다: {version_type!r}")
     if not db.scalar(select(Account.key).where(Account.key == account_key)):
         raise HTTPException(404, f"그런 계정이 없습니다: {account_key!r}")
     n = (
         db.query(VarianceReason)
         .filter(
             VarianceReason.account_key == account_key,
-            VarianceReason.basis_year == basis_year,
-            VarianceReason.basis_month == basis_month,
-            VarianceReason.kind == kind,
+            VarianceReason.yyyymm == yyyymm,
+            VarianceReason.version_type == version_type,
+            VarianceReason.version_code == version_code,
         )
         .update({VarianceReason.needs_recheck: True}, synchronize_session=False)
     )
@@ -162,22 +178,22 @@ def mark_recheck(
 @router.delete("/variance-reasons")
 def delete_reasons(
     account_key: str,
-    basis_year: int,
-    basis_month: int,
-    kind: str = "forecast",
+    yyyymm: int,
+    version_type: str = "forecast",
     stage: str = "",
     base_version: str = "prev",
     period: str = "y",
     scope: str = "ALL",
     category_key: str | None = None,  # 비우면 그 자리의 사유 전부
     db: Session = Depends(get_db),
+    version_code: str = "",
 ) -> dict[str, int | str]:
     """사유를 지운다(칸 하나 또는 그 자리 전부)."""
     key = ReasonsIn(
-        account_key=account_key, basis_year=basis_year, basis_month=basis_month, kind=kind,
+        account_key=account_key, yyyymm=yyyymm, version_type=version_type, version_code=version_code,
         stage=stage, base_version=base_version, period=period, scope=scope,
     )
-    _check(db, account_key, kind, stage, base_version, period)
+    _check(db, account_key, version_type, stage, base_version, period, yyyymm, version_code)
     extra = (VarianceReason.category_key == category_key,) if category_key else ()
     n = db.execute(delete(VarianceReason).where(*_where(key, *extra))).rowcount
     db.commit()

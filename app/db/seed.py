@@ -7,6 +7,7 @@
 
 from datetime import date
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.shared.core.enums import (
@@ -19,45 +20,47 @@ from app.shared.core.enums import (
 )
 from app.db.seed_reference import seed_reference
 from app.db.session import SessionLocal
-from app.accounts.overseas.models import OverseasLab, OverseasLabSheet
-from app.shared.models.account import Account, AccountProgress, AccountStep
+from app.accounts.overseas.models import (
+    REF_EPOCH,
+    OverseasCategoryRevision,
+    OverseasLab,
+    OverseasLabRevision,
+    OverseasLabSheet,
+)
+from app.shared.models.account import Account
 from app.shared.models.plan import ManagementPlanVersion
 from app.shared.models.version import Version
 from app.shared.models.reference import RefCostElement, RefDeptCode
 from app.shared.models.system import CommonCode, CommonCodeGroup
 
-# 해외연구소 파트 14개 (pk, lab_code, part_code, name, country, sort_order, currency)
+# 해외연구소 파트 14개 (pk, lab_code, part_code, name, sort_order, currency)
 # — 프론트 OV_LABS와 동일.
 # sort_order는 lab_code 단위 표시 순서(같은 lab_code의 파트들은 같은 값) — 탭·집계표가 이 순서로 나온다.
 #
-# currency(현지통화)를 여기 적어 두는 이유: 시드가 통화를 안 넣으면 컬럼 기본값 USD로 깔리고,
-# 마이그레이션(b3f4c91a7d2e)의 국가별 백필에만 의존하게 된다. 그러면 "마이그레이션을 다 돌린 뒤
-# 새로 시드한" DB는 모든 연구소가 USD가 되어 현지통화 연구소의 환차 분해(현지→$ 단계)가 통째로
-# 사라진다. 통화는 환산의 입력이라 시드가 직접 책임져야 한다.
+# currency(현지통화)를 여기 적어 두는 이유: 환산은 연구소의 현지통화로만 한다 — 시드가 통화를 안 넣으면
+# 모든 연구소가 USD가 되어 현지통화 연구소의 환차 분해(현지→$ 단계)가 통째로 사라진다.
 #
-# 대만(TDC)만 국가 기본값(TWD)이 아니라 USD다 — TDC는 $로 결산하는 연구소라 프런트에서도 국가별
-# 기본값을 덮어쓴다(core.js ovLabsSeed의 `r.c==="TDC"?"USD":...`). 국가로 유추하지 말 것.
-OVERSEAS_LABS: list[tuple[str, str, str | None, str, str, int, str]] = [
-    ("SARC:CPU", "SARC", "CPU", "SARC+ACL · CPU", "미국", 10, "USD"),
-    ("SARC:GPU", "SARC", "GPU", "SARC+ACL · GPU (ACL)", "미국", 10, "USD"),
-    # CPU+GPU 합산과 별개로 연구소에서 받는 공식 총계 원본값. part_code="TOTAL"은 프론트
-    # ovLabsFromApi가 L.parts 그룹핑에서 제외하므로 OV_ALLPK(전체 집계)에는 안 섞인다 —
-    # "총계" 탭 전용 조회(ovCostView의 totPk)로만 쓰인다.
-    ("SARC:TOTAL", "SARC", "TOTAL", "SARC+ACL · 총계", "미국", 10, "USD"),
-    ("DSRA", "DSRA", None, "DSRA", "미국", 20, "USD"),
-    ("SIRC", "SIRC", None, "SIRC", "이스라엘", 30, "ILS"),
-    ("SSIR", "SSIR", None, "SSIR", "인도", 40, "INR"),
-    ("SCSC", "SCSC", None, "SCSC", "영국", 50, "GBP"),
-    ("SSCR", "SSCR", None, "SSCR", "중국", 60, "CNY"),
-    ("TDC", "TDC", None, "TDC", "대만", 70, "USD"),  # 대만이지만 $ 결산 — 위 주석 참고
-    ("DSRJ", "DSRJ", None, "DSRJ", "일본", 80, "JPY"),
-    ("SRPOL", "SRPOL", None, "SRPOL", "폴란드", 90, "PLN"),
-    ("SRR", "SRR", None, "SRR", "러시아", 100, "RUB"),
-    ("CP", "CP", None, "CP", "이스라엘", 110, "ILS"),
-    ("SRCX", "SRCX", None, "SRCX", "중국", 120, "CNY"),
+# TDC는 대만 연구소지만 $로 결산해서 USD다.
+OVERSEAS_LABS: list[tuple[str, str, str | None, str, int, str]] = [
+    ("SARC:CPU", "SARC", "CPU", "SARC+ACL · CPU", 10, "USD"),
+    ("SARC:GPU", "SARC", "GPU", "SARC+ACL · GPU (ACL)", 10, "USD"),
+    # 총계 — CPU + GPU 합으로만 저장한다(services/total_sheet.py). part_code="TOTAL"은 집계 · 합산에서 빼고
+    # (두 번 세지 않게), 화면은 "총계" 탭에서만 읽는다.
+    ("SARC:TOTAL", "SARC", "TOTAL", "SARC+ACL · 총계", 10, "USD"),
+    ("DSRA", "DSRA", None, "DSRA", 20, "USD"),
+    ("SIRC", "SIRC", None, "SIRC", 30, "ILS"),
+    ("SSIR", "SSIR", None, "SSIR", 40, "INR"),
+    ("SCSC", "SCSC", None, "SCSC", 50, "GBP"),
+    ("SSCR", "SSCR", None, "SSCR", 60, "CNY"),
+    ("TDC", "TDC", None, "TDC", 70, "USD"),  # 대만이지만 $ 결산 — 위 주석 참고
+    ("DSRJ", "DSRJ", None, "DSRJ", 80, "JPY"),
+    ("SRPOL", "SRPOL", None, "SRPOL", 90, "PLN"),
+    ("SRR", "SRR", None, "SRR", 100, "RUB"),
+    ("CP", "CP", None, "CP", 110, "ILS"),
+    ("SRCX", "SRCX", None, "SRCX", 120, "CNY"),
 ]
 
-# 연구소(lab_code)별 워크북 시트 구성 — 12개 연구소가 모두 비용·증감분석·외주용역업체 3장을
+# 연구소(lab_code)별 워크북 시트 구성 — 12개 연구소가 모두 비용·증감분석·외주용역비 내역 3장을
 # 보낸다. 연구소가 늘어나거나 시트 구성이 바뀌면 이 목록만 고치면 된다(코드 변경 없음).
 # 실제로 보내는 시트와 다르게 등록하면 화면 업로드 현황표가 그 시트를 영구 "미"로 보여준다. 비용 시트만 파트별로 여러
 # 장(CPU · GPU (ACL) · 총계)이고, 증감분석·외주용역은 연구소 한 장이다.
@@ -129,7 +132,7 @@ CODE_GROUPS: list[tuple[str, str, str]] = [
 OVERSEAS_SHEET_TYPE_CODES: list[tuple[OverseasSheetType, str, int]] = [
     (OverseasSheetType.COST, "비용", 10),
     (OverseasSheetType.VARIANCE, "증감분석", 20),
-    (OverseasSheetType.VENDOR, "외주용역업체", 30),
+    (OverseasSheetType.VENDOR, "외주용역비 내역", 30),
 ]
 
 # common_codes(group_code=OVERSEAS_CATEGORY)의 code 값. (code, name(한글), description(영문),
@@ -181,7 +184,9 @@ OVERSEAS_CATEGORY_CODES: list[tuple[str, str, str, str | None, int]] = [
     ("swl", "SW/License구매", "SW/License Purchase", "itx", 390),
     ("svr", "SVR/Storage임대", "Rent for SVR/Storage", "itx", 400),
     ("itoth", "기타(IT)", "Other IT Expenses", "itx", 410),
-    ("outs", "외주용역비", "Outsourcing Expense(Only for R&D)", None, 420),
+    # 외주용역비는 소계다 — 연구소가 적는 줄은 업체 목록(외주용역 시트 Total과 대조), 밑에 다른 계정을 옮겨 넣을 수 있다.
+    ("outx", "외주용역비", "Outsourcing Expense(Only for R&D)", None, 420),
+    ("outs", "외주용역(업체 목록)", "Outsourcing Expense - Vendor List", "outx", 425),
 ]
 
 # versions.status가 가리키는 공통코드. (code, name, sort_order) — not_started(예정)는 실제로는
@@ -231,41 +236,6 @@ ACCOUNT_STATUS_CODES: list[tuple[AccountStatus, str, int]] = [
     (AccountStatus.REJECTED, "반려", 6),
 ]
 
-# 실제 전용 편성 화면(다단계 프로세스)이 이미 구현된 4개 계정만 단계를 심는다.
-# 나머지 15개는 아직 "준비 중" 스텁이라 정의된 프로세스가 없고, 그래서 account_progress도 없다
-# (account_progress는 account_steps에 실제로 있는 단계만 가리킬 수 있도록 FK로 강제돼 있음).
-STEPS: dict[str, list[tuple[str, str]]] = {
-    # 증감분석은 분석 메뉴(#/ana/overseas)로 옮겨가서 편성 단계가 아니다 — 취합 · 집계 두 단계뿐이다.
-    "overseas": [
-        ("취합", "연구소 데이터 업로드"),
-        ("집계", "집계표"),
-    ],
-    "dep": [
-        ("취합", "기초자료 업로드"),
-        ("가공", "기준정보 맵핑 · 상각 스케줄"),
-        ("검증", "데이터 검증 · 수정"),
-        ("확정", "최종 편성안 확정"),
-        ("분석", "증감분석"),
-    ],
-    "outsource": [
-        ("업로드", "편성안 업로드"),
-        ("사유", "변경 사유 확인"),
-        ("가공", "기준정보 맵핑"),
-        ("검토", "검증 · 편성안 확정"),
-        ("편성", "최종 편성값"),
-        ("분석", "분석 · 취합 · 업로드"),
-    ],
-    "consum": [
-        ("업로드", "편성안 업로드"),
-        ("가공", "기준정보 맵핑"),
-        ("사유", "부서별 증감 사유"),
-        ("검토", "검증 · 편성안 확정"),
-        ("편성", "최종 편성값"),
-        ("분석", "분석 · 취합 · 업로드"),
-    ],
-}
-
-
 def seed(db: Session) -> None:
     existing = {a.key: a for a in db.query(Account).all()}
 
@@ -280,26 +250,18 @@ def seed(db: Session) -> None:
         db.flush()  # acct.id 채우기
         existing[key] = acct
 
-    for key, steps in STEPS.items():
-        acct = existing[key]
-        has_steps = db.query(AccountStep).filter_by(account_id=acct.id).first() is not None
-        if has_steps:
-            continue
-        for order, (tag, title) in enumerate(steps, start=1):
-            db.add(AccountStep(account_id=acct.id, step_order=order, tag=tag, title=title))
-        db.flush()
-        has_progress = db.query(AccountProgress).filter_by(account_id=acct.id).first() is not None
-        if not has_progress:
-            db.add(AccountProgress(account_id=acct.id, current_step_order=1))
-
     existing_labs = {lab.pk for lab in db.query(OverseasLab).all()}
-    for pk, lab_code, part_code, name, country, sort_order, currency in OVERSEAS_LABS:
+    for pk, lab_code, part_code, name, sort_order, currency in OVERSEAS_LABS:
         if pk in existing_labs:
             continue
+        db.add(OverseasLab(pk=pk, lab_code=lab_code, part_code=part_code))
+        # 속성은 이력 테이블에만 있다 — 시드 연구소는 "처음부터"(0) 있던 것으로 둔다.
+        # 위 표의 이름은 화면 이름("SARC+ACL · CPU") 그대로 적고, 여기서 연구소명 · 파트명으로 나눈다.
+        lab_name, _, part_name = name.partition(" · ") if part_code else (name, "", "")
         db.add(
-            OverseasLab(
-                pk=pk, lab_code=lab_code, part_code=part_code, name=name, country=country,
-                sort_order=sort_order, currency=currency,
+            OverseasLabRevision(
+                lab_pk=pk, yyyymm=REF_EPOCH, lab_name=lab_name, name=part_name or lab_name,
+                sort_order=sort_order, currency=currency, is_active=True, memo="", is_deleted=False,
             )
         )
 
@@ -343,18 +305,19 @@ def seed(db: Session) -> None:
         db.add(
             CommonCode(group_code=CodeGroup.OVERSEAS_SHEET_TYPE.value, code=code.value, name=name, sort_order=sort_order)
         )
+    # 계정 계층(상위 · 순서)은 달별 이력(overseas_category_revisions)에 "처음부터"(yyyymm=0) 값으로 넣는다.
+    # 이력이 이미 있는 코드는 건드리지 않는다 — 담당자가 [업로드 양식 관리]에서 옮긴 계층을 되돌리면 안 된다.
+    has_rev = set(db.scalars(select(OverseasCategoryRevision.code).distinct()))
     for code, name, description, parent_code, sort_order in OVERSEAS_CATEGORY_CODES:
-        existing_row = existing_code_rows.get((CodeGroup.OVERSEAS_CATEGORY.value, code))
-        if existing_row is not None:
-            existing_row.parent_code = parent_code
-            existing_row.sort_order = sort_order
-            continue
-        db.add(
-            CommonCode(
-                group_code=CodeGroup.OVERSEAS_CATEGORY.value, code=code, name=name,
-                description=description, parent_code=parent_code, sort_order=sort_order,
+        if (CodeGroup.OVERSEAS_CATEGORY.value, code) not in existing_code_rows:
+            db.add(
+                CommonCode(
+                    group_code=CodeGroup.OVERSEAS_CATEGORY.value, code=code, name=name,
+                    description=description, parent_code=None, sort_order=sort_order,
+                )
             )
-        )
+        if code not in has_rev:
+            db.add(OverseasCategoryRevision(code=code, yyyymm=REF_EPOCH, parent_code=parent_code, sort_order=sort_order))
     for code, name, sort_order in VERSION_STATUS_CODES:
         if (CodeGroup.VERSION_STATUS.value, code.value) in existing_codes:
             continue
@@ -413,11 +376,11 @@ def seed(db: Session) -> None:
                 (2026, m, "actual", VersionStatus.DONE.value if adone else VersionStatus.DRAFTING.value,
                  date(nxt_y, nxt_m, 5) if adone else None)
             )
-    existing_versions = {(v.year, v.month, v.kind) for v in db.query(Version).all()}
-    for year, month, kind, status, confirmed_at in version_rows:
-        if (year, month, kind) in existing_versions:
+    existing_versions = {(v.yyyymm, v.version_type) for v in db.query(Version).all()}
+    for year, month, version_type, status, confirmed_at in version_rows:
+        if (year * 100 + month, version_type) in existing_versions:
             continue
-        db.add(Version(year=year, month=month, kind=kind, status=status, confirmed_at=confirmed_at))
+        db.add(Version(yyyymm=year * 100 + month, version_type=version_type, status=status, confirmed_at=confirmed_at))
 
     plan_rows: list[tuple[int, str, bool, bool, date | None]] = [
         (2026, "P00", True, False, date(2025, 8, 28)),
@@ -426,13 +389,13 @@ def seed(db: Session) -> None:
         (2027, "P00", True, False, date(2026, 8, 27)),
         (2027, "P01", False, False, None),
     ]
-    existing_plans = {(v.year, v.plan_no) for v in db.query(ManagementPlanVersion).all()}
-    for year, plan_no, confirmed, final, finalized_at in plan_rows:
-        if (year, plan_no) in existing_plans:
+    existing_plans = {(v.year, v.version_code) for v in db.query(ManagementPlanVersion).all()}
+    for year, version_code, confirmed, final, finalized_at in plan_rows:
+        if (year, version_code) in existing_plans:
             continue
         db.add(
             ManagementPlanVersion(
-                year=year, plan_no=plan_no, is_confirmed=confirmed, is_final=final, finalized_at=finalized_at
+                year=year, version_code=version_code, is_confirmed=confirmed, is_final=final, finalized_at=finalized_at
             )
         )
 
@@ -447,7 +410,7 @@ def main() -> None:
     try:
         seed(db)
         print(
-            f"done — accounts: {db.query(Account).count()}, steps: {db.query(AccountStep).count()}, "
+            f"done — accounts: {db.query(Account).count()}, "
             f"labs: {db.query(OverseasLab).count()}, lab_sheets: {db.query(OverseasLabSheet).count()}, "
             f"mst_cost_elements: {db.query(RefCostElement).count()}, mst_dept_codes: {db.query(RefDeptCode).count()}, "
             f"versions: {db.query(Version).count()}, plan_versions: {db.query(ManagementPlanVersion).count()}"

@@ -78,7 +78,7 @@ def test_version_key_format():
     """버전 키는 세 가지 모양만 받는다. 화면 id("2026-09-S")를 그대로 보내면 막힌다 —
     조용히 다른 버전을 읽어 주면 담당자는 자기 버전 표를 보고 있다고 믿는다."""
     assert (parse_version("2026-09-forecast").year, parse_version("2026-09-forecast").seq) == (2026, 9)
-    assert parse_version("2026-plan-01").kind == "plan"
+    assert parse_version("2026-plan-01").version_type == "plan"
     for bad in ("2026-09-S", "2026-13-forecast", "2026-09", "", "2026-plan"):
         with pytest.raises(HTTPException) as e:
             parse_version(bad)

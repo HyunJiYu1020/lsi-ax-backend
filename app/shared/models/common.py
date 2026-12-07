@@ -30,6 +30,20 @@ from app.db.session import Base
 # (app/shared/core/periods.py의 ym_year · ym_month와 같은 규칙).
 YYYYMM_CHECK = "yyyymm / 100 BETWEEN 2000 AND 2999 AND yyyymm % 100 BETWEEN 1 AND 12"
 
+# 경영계획(version_type='plan') 행을 속보·실적과 같은 테이블에 담을 때의 자리 — 증감사유(variance_reasons) ·
+# 외주용역(overseas_vendor_rows) · 연구소 증감사유 회신(overseas_reason_rows).
+# 경영계획은 달이 없는 버전이라 yyyymm은 계획 연도 * 100 + 1(2027년 계획 → 202701)로 둔다 — 경영계획 버전을
+# 가리키는 API가 이미 쓰는 표기(화면 ovVerQ · services/versions.resolve_bases)와 같게 해야 조회 키가 하나로 모인다.
+# 편성하는 달(2026년 11월)을 넣지 않는 이유: 2027년 계획은 2026년에 쓰므로, 그 달을 넣으면 같은 계획의 행이
+# 편성한 달마다 흩어지고 2026년 11월 속보 행과 같은 자리를 다툰다.
+# 같은 연도의 차수(P00 · P02)는 version_code로 가른다. 속보·실적 행은 version_code가 빈 문자열이다.
+PLAN_YYYYMM_CHECK = "version_type <> 'plan' OR yyyymm % 100 = 1"
+PLAN_VERSION_CODE_CHECK = "(version_type = 'plan') = (version_code <> '')"
+VERSION_CODE_COMMENT = (
+    "경영계획 차수(management_plan_versions.version_code — 'P00' · 'P02' …). 속보·실적 행은 빈 문자열. "
+    "경영계획 행은 yyyymm이 계획 연도*100+1(2027년 계획 → 202701)이라 같은 연도의 차수를 이 칸으로 가른다"
+)
+
 
 # 시나리오 코드 — 원본은 ORG, 시나리오는 SV01 · SV02 …(그 달 안에서 만든 순서). cost_scenarios가 한 줄씩 갖고,
 # 값 테이블(cost_entries · cost_adjustments · overseas_reason_rows · overseas_vendor_rows)이 같은 코드로 그 줄을 가리킨다.
@@ -50,8 +64,8 @@ def scenario_fk(table: str) -> ForeignKeyConstraint:
     """값 테이블 → cost_scenarios. (계정 · 기준연월 · 속보/실적 · 시나리오 코드) 네 칸으로 그 시나리오 줄을 가리킨다.
     시나리오를 지우면 그 시나리오의 행도 같이 지워진다."""
     return ForeignKeyConstraint(
-        ["account_key", "yyyymm", "version", "scenario_code"],
-        ["cost_scenarios.account_key", "cost_scenarios.yyyymm", "cost_scenarios.version", "cost_scenarios.scenario_code"],
+        ["account_key", "yyyymm", "version_type", "scenario_code"],
+        ["cost_scenarios.account_key", "cost_scenarios.yyyymm", "cost_scenarios.version_type", "cost_scenarios.scenario_code"],
         ondelete="CASCADE", name=f"fk_{table}_scenario",
     )
 
@@ -59,8 +73,13 @@ def scenario_fk(table: str) -> ForeignKeyConstraint:
 class CostScenario(Base):
     """시나리오 한 개 = 한 줄 — 계정 × 기준연월 × 속보/실적 안의 원본(ORG)과 시나리오(SV01 · SV02 …).
 
+    경영계획(version_type='plan')은 시나리오가 없다 — 원본(ORG) 한 줄만 둔다(ck_cost_scenarios_plan_origin).
+    그 줄은 경영계획 외주용역 · 증감사유 회신 행이 FK로 가리킬 자리일 뿐이다(yyyymm = 계획 연도*100+1).
+    차수(P00 · P02)는 이 키에 넣지 않는다 — 시나리오가 없으니 차수마다 "최종"을 가를 일이 없고, 같은 연도의
+    차수들이 이 한 줄을 같이 가리킨다(차수는 값 테이블의 version_code가 가른다).
+
     값 테이블(cost_entries · cost_adjustments · overseas_reason_rows · overseas_vendor_rows)의 행은 (account_key, yyyymm,
-    version, scenario_code) 네 칸으로 이 줄을 가리킨다(FK). 시나리오 이름과 "그 달의 최종인가"는 여기 한 곳에만 있다.
+    version_type, scenario_code) 네 칸으로 이 줄을 가리킨다(FK). 시나리오 이름과 "그 달의 최종인가"는 여기 한 곳에만 있다.
     - 최종(is_final)은 달(계정 · 기준연월 · 속보/실적)마다 하나 — 부분 유니크 인덱스가 막는다. 집계 · 증감분석 · 챗봇 ·
       결산은 최종 시나리오의 행을 읽는다(session.FINAL_VIEW).
     - 원본 줄은 그 달의 값이 처음 들어올 때 DB 트리거(trg_*_origin_scenario)가 만든다(이때 최종 = 원본).
@@ -70,21 +89,26 @@ class CostScenario(Base):
     __tablename__ = "cost_scenarios"
     __table_args__ = (
         CheckConstraint(YYYYMM_CHECK, name="ck_cost_scenarios_yyyymm_format"),
-        CheckConstraint("version IN ('forecast', 'actual')", name="ck_cost_scenarios_version"),
+        CheckConstraint("version_type IN ('forecast', 'actual', 'plan')", name="ck_cost_scenarios_version_type"),
         CheckConstraint(SCENARIO_CODE_CHECK, name="ck_cost_scenarios_scenario_code"),
+        CheckConstraint("version_type <> 'plan' OR scenario_code = 'ORG'", name="ck_cost_scenarios_plan_origin"),
         Index(
-            "uq_cost_scenarios_final", "account_key", "yyyymm", "version",
+            "uq_cost_scenarios_final", "account_key", "yyyymm", "version_type",
             unique=True, postgresql_where=text("is_final"),
         ),
         {"comment": "시나리오(원본 ORG · 시나리오 SV01…) 한 개 = 한 줄. 계정×기준연월×속보/실적마다 최종(is_final)은 하나. "
-                    "값 테이블이 (account_key, yyyymm, version, scenario_code)로 가리킨다."},
+                    "값 테이블이 (account_key, yyyymm, version_type, scenario_code)로 가리킨다. "
+                    "경영계획(plan)은 시나리오가 없어 연도마다 원본 한 줄(yyyymm = 계획 연도*100+1)만 둔다."},
     )
 
     account_key: Mapped[str] = mapped_column(
         String(32), ForeignKey("accounts.key"), primary_key=True, comment='accounts.key ("overseas" …)'
     )
     yyyymm: Mapped[int] = mapped_column(Integer, primary_key=True, comment="편성 기준 연월 YYYYMM 6자리 정수 (예: 202611)")
-    version: Mapped[str] = mapped_column(String(10), primary_key=True, comment="forecast(속보) | actual(실적)")
+    version_type: Mapped[str] = mapped_column(
+        String(10), primary_key=True,
+        comment="forecast(속보) | actual(실적) | plan(경영계획 — 원본 ORG 한 줄뿐, yyyymm = 계획 연도*100+1)",
+    )
     scenario_code: Mapped[str] = mapped_column(
         String(10), primary_key=True, comment="ORG(원본 — 연구소가 올린 값) | SV01 · SV02 …(시나리오, 그 달 안에서 만든 순서)"
     )
@@ -119,20 +143,18 @@ class SheetRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="최초 입력 시각"
     )
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="최초 입력한 사용자 (users.id)")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
 
 
 class CostEntry(Base):
-    """계정×행×비용항목×시점의 편성 회차 헤더. yyyymm은 편성 기준 연월(예: 202609), version은
+    """계정×행×비용항목×시점의 편성 회차 헤더. yyyymm은 편성 기준 연월(예: 202609), version_type은
     forecast(속보)|actual(실적)만 저장한다(경영계획은 ManagementPlanEntry가 따로 담당).
     scenario_code는 **원본인가 시나리오인가**를 가른다 — 'ORG'가 연구소가 올린 원본이고,
     'SV01'·'SV02'…는 원본을 복사해 일부 칸을 고쳐 본 시나리오다(services/scenarios.py). (account_key, yyyymm,
-    version, scenario_code)로 cost_scenarios 한 줄을 가리킨다(FK) — 시나리오 이름 · 최종 여부는 거기 있다.
-    version(속보|실적)과는 다른 축이라 이름을 따로 쓴다. **읽을 때는 기본이 원본만이다** —
+    version_type, scenario_code)로 cost_scenarios 한 줄을 가리킨다(FK) — 시나리오 이름 · 최종 여부는 거기 있다.
+    version_type(속보|실적)과는 다른 축이라 이름을 따로 쓴다. **읽을 때는 기본이 원본만이다** —
     app/db/session.py가 cost_entries를 읽는 모든 ORM 쿼리에 scenario_code='ORG'를 붙이고,
     시나리오를 읽는 쿼리만 execution_options(include_scenarios=True)로 그 조건을 뗀다.
     scope_code는 계정 안의 행 단위 식별자로 계정마다 의미가 달라 FK로 강제하지 않고 애플리케이션이
@@ -142,16 +164,16 @@ class CostEntry(Base):
     __tablename__ = "cost_entries"
     __table_args__ = (
         UniqueConstraint(
-            "account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code",
-            name="uq_cost_entries_account_scope_category_yyyymm_version_scenario",
+            "account_key", "scope_code", "category_code", "yyyymm", "version_type", "scenario_code",
+            name="uq_cost_entries_key",
         ),
         CheckConstraint(YYYYMM_CHECK, name="ck_cost_entries_yyyymm_format"),
-        CheckConstraint("version IN ('forecast', 'actual')", name="ck_cost_entries_version"),
+        CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_cost_entries_version_type"),
         CheckConstraint(SCENARIO_CODE_CHECK, name="ck_cost_entries_scenario_code"),
         # 읽기 핫패스 인덱스(마이그레이션 f2b7c9d14e08). 위 UNIQUE는 (account_key, scope_code, ...)
-        # 순서라 selectivity가 거의 없는 account_key만 걸러지고 version·yyyymm은 못 쓴다 —
+        # 순서라 selectivity가 거의 없는 account_key만 걸러지고 version_type·yyyymm은 못 쓴다 —
         # /overseas/state와 list_cost_entries가 쓰는 조합으로 따로 둔다.
-        Index("ix_cost_entries_account_version_yyyymm", "account_key", "version", "yyyymm"),
+        Index("ix_cost_entries_account_version_type_yyyymm", "account_key", "version_type", "yyyymm"),
         # 사용자가 추가한 행(label IS NOT NULL)만 담는 부분 인덱스 — 전체의 1% 미만이라 아주 작다.
         # 상태 조립의 custom_keys · 추가 행 조회 · 비용항목 검증이 모두 이 조건을 쓴다.
         Index(
@@ -170,9 +192,9 @@ class CostEntry(Base):
     scope_code: Mapped[str] = mapped_column(
         String(40), comment="계정 안의 행 그룹 식별자 (해외연구소는 연구소 pk, 없는 계정은 상수 \"ALL\")"
     )
-    version: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
-    # 어느 시나리오의 행인가 — cost_scenarios 한 줄을 (account_key, yyyymm, version, scenario_code)로 가리킨다(FK).
-    # version(속보|실적) · uploads.version(v1·v2) · 경영계획 차수(P00)와 겹치지 않게 scenario라고 부른다.
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    # 어느 시나리오의 행인가 — cost_scenarios 한 줄을 (account_key, yyyymm, version_type, scenario_code)로 가리킨다(FK).
+    # version_type(속보|실적) · 경영계획 차수(P00)와 겹치지 않게 scenario라고 부른다.
     # 시나리오 이름 · 최종 여부는 cost_scenarios에 있다.
     scenario_code: Mapped[str] = mapped_column(
         String(10), default=SCENARIO_ORIGIN, server_default=text("'ORG'"),
@@ -211,11 +233,9 @@ class CostEntry(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="최초 입력 시각"
     )
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="최초 입력한 사용자 (users.id)")
 
 
 class CostAdjustment(Base):
@@ -228,14 +248,14 @@ class CostAdjustment(Base):
     __tablename__ = "cost_adjustments"
     __table_args__ = (
         UniqueConstraint(
-            "account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code", "year", "month",
+            "account_key", "scope_code", "category_code", "yyyymm", "version_type", "scenario_code", "year", "month",
             name="uq_cost_adjustments_key",
         ),
         CheckConstraint(YYYYMM_CHECK, name="ck_cost_adjustments_yyyymm_format"),
-        CheckConstraint("version IN ('forecast', 'actual')", name="ck_cost_adjustments_version"),
+        CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_cost_adjustments_version_type"),
         CheckConstraint(SCENARIO_CODE_CHECK, name="ck_cost_adjustments_scenario_code"),
         CheckConstraint("month BETWEEN 1 AND 12", name="ck_cost_adjustments_month"),
-        Index("ix_cost_adjustments_lookup", "account_key", "yyyymm", "version", "scenario_code"),
+        Index("ix_cost_adjustments_lookup", "account_key", "yyyymm", "version_type", "scenario_code"),
         scenario_fk("cost_adjustments"),
         {"comment": "편성표 조정값(최종 = 원본 + 조정). 계정×범위×비용항목×기준연월×속보/실적×버전×월. 19개 계정 공용."},
     )
@@ -245,7 +265,7 @@ class CostAdjustment(Base):
     scope_code: Mapped[str] = mapped_column(String(40), comment="cost_entries.scope_code와 같은 값(해외연구소는 연구소 pk)")
     category_code: Mapped[str] = mapped_column(String(40), comment="cost_entries.category_code와 같은 값(추가 행은 행 키)")
     yyyymm: Mapped[int] = mapped_column(Integer, comment="편성 기준 연월 YYYYMM 6자리 정수")
-    version: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
     scenario_code: Mapped[str] = mapped_column(
         String(10), comment="SV01 · SV02 …(조정은 시나리오에만 넣는다 — 원본 ORG에는 없다). cost_scenarios를 가리킨다"
     )
@@ -255,7 +275,6 @@ class CostAdjustment(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
 
 
 class CostEntryDetail(Base):
@@ -305,78 +324,6 @@ class CostEntryDetail(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
-
-
-class Upload(Base):
-    """업로드 이력 (계정×행×기준월별로 받은 파일명·시각).
-
-    기준월(yyyymm)이 키다 — 비용(cost_entries) · 증감사유 · 외주용역과 같은 축이다. 자리
-    이름(cur|prev|prior|plan)은 저장하지 않고 읽을 때 달로 정한다: 자리는 보는 달에 따라 달라지는
-    값이라(9월에 올린 파일이 11월 화면에서도 cur이다) 저장 키로 쓰면 같은 행이 아무 달에나
-    "이번에 받은 파일"로 보인다."""
-
-    __tablename__ = "uploads"
-    __table_args__ = (
-        # 읽기 핫패스 인덱스(마이그레이션 f2b7c9d14e08 · a7c4e0f21d58). PK 말고 인덱스가 없었다 —
-        # 지울 일 없이 계속 쌓이는 이력 테이블이라, (scope_key, yyyymm)별 최신 1건을 뽑는
-        # DISTINCT ON 쿼리가 쌓인 만큼 정렬 비용을 그대로 떠안았다.
-        Index(
-            "ix_uploads_account_scope_month_recent",
-            "account_key", "scope_key", "yyyymm", "uploaded_at",
-        ),
-        {"comment": "계정×행×기준월별 업로드 이력. 19개 계정이 공유."},
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="accounts.key")
-    scope_key: Mapped[str] = mapped_column(String(40), comment="계정 안에서의 행 단위 식별자")
-    # 달이 없는 자료(경영계획)는 NULL이고, 그때는 version이 그 해의 차수(P02)를 가리킨다.
-    # 여기만 nullable인 이유: 정수에는 "빈 문자열"에 해당하는 자리가 없다. 0을 센티넬로 쓰면
-    # CHECK(월 1~12)와 싸우고, 날짜순 정렬에서 맨 앞에 끼어든다. 이 칼럼은 UNIQUE 제약에
-    # 들어가지 않고(ix_uploads_account_scope_month_recent 인덱스에만 쓴다) ON CONFLICT 대상도
-    # 아니라서, NULL을 서로 다른 값으로 보는 Postgres 성질이 중복 삽입을 낼 자리가 없다.
-    yyyymm: Mapped[int | None] = mapped_column(
-        Integer, comment="이 파일이 속한 기준연월 YYYYMM 6자리 정수. 경영계획처럼 달이 없는 자료는 NULL"
-    )
-    # 같은 달에 **몇 번째로 받은 파일인지**. 경영계획이 차수를 P00·P01·P02로 관리하는 것과 같은
-    # 관례다 — 연구소가 같은 달에 두 번 보내면 v1 · v2로 남아 "무엇을 받아 지금 숫자가 됐나"를
-    # 되짚을 수 있다 — 최신 파일명만 남기면 그 전 파일은 자리를 잃는다.
-    version: Mapped[str] = mapped_column(String(10), comment="그 기준월의 차수(v1 · v2 …). 경영계획은 P02 같은 계획 차수")
-    filename: Mapped[str] = mapped_column(String(255), comment="업로드한 원본 파일명")
-    s3_key: Mapped[str | None] = mapped_column(
-        String(512), comment="원본 파일이 보관된 S3 객체 키. S3 미설정이거나 업로드 실패 시 NULL(파일명·파싱 결과만 남음)"
-    )
-    uploaded_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="업로드 시각"
-    )
-    uploaded_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="업로드한 사용자 (users.id)")
-
-
-class Note(Base):
-    """증감분석 비고(사유) 메모."""
-
-    __tablename__ = "notes"
-    __table_args__ = (
-        UniqueConstraint("account_key", "base_version", "period", "scope", "category_key"),
-        {"comment": "증감분석 화면의 비고(사유) 메모. 19개 계정이 공유."},
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="accounts.key")
-    base_version: Mapped[str] = mapped_column(String(10), comment="비교 기준: prev | prior | plan")
-    period: Mapped[str] = mapped_column(String(4), comment="기간: y(연간) | q1~q4(분기) | m1~m12(월)")
-    scope: Mapped[str] = mapped_column(String(20), comment='"ALL"(전체) 또는 특정 행 scope_key')
-    category_key: Mapped[str] = mapped_column(String(40), comment="비용항목 키")
-    note_text: Mapped[str] = mapped_column(Text, comment="증감 사유 텍스트")
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="최초 작성 시각"
-    )
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="최초 작성한 사용자 (users.id)")
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
-    )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
 
 
 class ExtraCol(Base):
@@ -392,8 +339,8 @@ class ExtraCol(Base):
 
     __tablename__ = "extra_cols"
     __table_args__ = (
-        UniqueConstraint("account_key", "scope_key", "version", "yyyymm", "label"),
-        CheckConstraint("version IN ('forecast', 'actual')", name="ck_extra_cols_version"),
+        UniqueConstraint("account_key", "scope_key", "version_type", "yyyymm", "label"),
+        CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_extra_cols_version_type"),
         CheckConstraint(YYYYMM_CHECK, name="ck_extra_cols_yyyymm_format"),
         CheckConstraint("fmt IN ('raw', 'pct_ratio', 'pct_plain')", name="ck_extra_cols_fmt"),
         {"comment": "편성 그리드 추가 열(존재·이름·파생 여부). 원시 열의 칸 값은 cost_entry_details 참조."},
@@ -402,7 +349,7 @@ class ExtraCol(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="accounts.key")
     scope_key: Mapped[str] = mapped_column(String(40), comment="계정 안에서의 행 단위 식별자 (해외연구소는 연구소 pk)")
-    version: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
     yyyymm: Mapped[int] = mapped_column(Integer, comment="편성 기준 연월 YYYYMM 6자리 정수 (예: 202609)")
     label: Mapped[str] = mapped_column(String(100), comment="사용자가 입력한 열 이름. 이 값 자체가 열 식별자")
     is_derived: Mapped[bool] = mapped_column(
@@ -427,8 +374,6 @@ class ExtraCol(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="열 추가 시각"
     )
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="열을 추가한 사용자 (users.id)")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")

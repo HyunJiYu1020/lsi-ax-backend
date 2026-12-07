@@ -34,8 +34,8 @@ from app.accounts.overseas.schemas import (
 from app.accounts.overseas.services.aggregate import extra_row_months, pl_rows, to_17
 from app.accounts.overseas.services.entries import entry_months_bulk, plan_entry_months_bulk
 from app.shared.models.plan import ManagementPlanEntry
-from app.accounts.overseas.services.extra_rows import check_version
-from app.accounts.overseas.services.labs import ACCOUNT_KEY, summable_pks
+from app.accounts.overseas.services.extra_rows import check_version_type
+from app.accounts.overseas.services.labs import ACCOUNT_KEY, lab_views, summable_pks
 from app.accounts.overseas.services.scenario_lock import check_final_changeable, check_scenario_writable
 from app.db.session import INCLUDE_SCENARIOS
 from app.shared.core.periods import ym_month, ym_year
@@ -66,9 +66,9 @@ def _check_adjust_code(code: str) -> str:
     return code
 
 
-def _check_months(yyyymm: int, version: str, cells: dict, label: str = "조정") -> None:
+def _check_months(yyyymm: int, version_type: str, cells: dict, label: str = "조정") -> None:
     """실적 달에 값(None · 0이 아닌)이 있으면 400 — 조정은 전망 달에만 넣는다. cells: 행 키 → 12칸 또는 {월(0~11): 값}."""
-    ok = set(forecast_months(yyyymm, version))
+    ok = set(forecast_months(yyyymm, version_type))
     for vals in cells.values():
         items = vals.items() if isinstance(vals, dict) else enumerate(vals)
         for m, v in items:
@@ -88,7 +88,7 @@ def _adjustable(key: str) -> bool:
 def _scope(db: Session, pk: str, yyyymm: int) -> tuple[list[str], list[str], bool]:
     """(원본을 읽을 pk들, 조정을 읽을 pk들, 조정을 넣을 수 있는 범위인가)."""
     if pk == ALL:
-        pks = summable_pks(db, f"{ym_year(yyyymm):04d}-{ym_month(yyyymm):02d}")
+        pks = summable_pks(db, yyyymm)
         return pks, pks, False
     lab = db.scalar(select(OverseasLab).where(OverseasLab.pk == pk))
     if lab is not None:
@@ -102,19 +102,24 @@ def _scope(db: Session, pk: str, yyyymm: int) -> tuple[list[str], list[str], boo
     return parts, parts, False
 
 
-def _entries(db: Session, yyyymm: int, version: str, code: str, pks: list[str]) -> list[CostEntry]:
+def _entries(db: Session, yyyymm: int, version_type: str, code: str, pks: list[str]) -> list[CostEntry]:
     if not pks:
         return []
     return list(
         db.scalars(
             _any(
                 select(CostEntry).where(
-                    CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == yyyymm, CostEntry.version == version,
+                    CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == yyyymm, CostEntry.version_type == version_type,
                     CostEntry.scenario_code == code, CostEntry.scope_code.in_(pks), CostEntry.is_derived.is_(False),
                 ).order_by(CostEntry.id)
             )
         )
     )
+
+
+def custom_labels(db: Session, yyyymm: int, version_type: str, code: str, pk: str) -> dict[str, str]:
+    """그 범위 추가 행의 행 키(category_code) → 이름."""
+    return {e.category_code: e.label for e in _entries(db, yyyymm, version_type, code, [pk]) if e.label is not None}
 
 
 def _periods(db: Session, entries: list[CostEntry]) -> dict[int, list[float | None]]:
@@ -194,7 +199,7 @@ def _add(a: list[float | None], b: list[float | None]) -> list[float | None]:
 
 class _Rows:
     """한 범위의 고정 계정(cat → 월 값)과 추가 행(행 키 → 이름 · 자리 · 월 값)을 모은다. 월 값은 12의 배수 —
-    다음 연도치까지 올라온 자료(24 · 36개월)는 그대로 길게 둔다(화면의 "가로로 쭉" 보기)."""
+    다음 연도치까지 올라온 자료(24 · 36개월)는 그대로 길게 둔다(화면은 연도 토글로 한 해씩 본다)."""
 
     def __init__(self) -> None:
         self.cats: dict[str, list[float | None]] = {}
@@ -245,7 +250,7 @@ def _table17(rows: _Rows, y: int) -> dict[str, list[float | None]]:
 
 
 def _tableN(rows: _Rows, years: int) -> dict[str, list[float | None]]:
-    """행 키 → 17 × 연도 칸(1년차 17칸, 2년차 17칸 …) — 화면 "가로로 쭉"의 칸 순서와 같다."""
+    """행 키 → 17 × 연도 칸(1년차 17칸, 2년차 17칸 …) — 화면은 고른 해의 17칸(연도 × 17 자리)을 읽는다."""
     out: dict[str, list[float | None]] = {}
     for y in range(years):
         for k, v in _table17(rows, y).items():
@@ -255,21 +260,22 @@ def _tableN(rows: _Rows, years: int) -> dict[str, list[float | None]]:
     return out
 
 
-def _plan_entries(db: Session, year: int, plan_no: str, pks: list[str]) -> list:
+def _plan_entries(db: Session, year: int, version_code: str, pks: list[str]) -> list:
     if not pks:
         return []
     return list(
         db.scalars(
             select(ManagementPlanEntry).where(
                 ManagementPlanEntry.account_key == ACCOUNT_KEY, ManagementPlanEntry.year == year,
-                ManagementPlanEntry.plan_no == plan_no, ManagementPlanEntry.scope_code.in_(pks),
+                ManagementPlanEntry.version_code == version_code, ManagementPlanEntry.scope_code.in_(pks),
             ).order_by(ManagementPlanEntry.id)
         )
     )
 
 
 def _apply_pending(orig: _Rows, adj: _Rows, p_adj: dict, p_fin: dict, p_orig: dict | None = None) -> None:
-    """아직 저장하지 않은 고침(미리보기)을 얹는다 — 1년차 월(0~11) 칸만. 순서: 원본 → 조정 → 최종.
+    """아직 저장하지 않은 고침(미리보기)을 얹는다. 원본 고침은 다음 해 달(12~)까지, 조정 · 최종 고침은 1년차 월(0~11)만.
+    순서: 원본 → 조정 → 최종.
     원본을 고친 칸은 원본을 그 값으로(최종 = 새 원본 + 조정), 조정을 고친 칸은 그 값 그대로, **최종을 고친 칸은
     조정을 역산한다(조정 = 최종 − 원본)** — 최종을 고쳐도 원본은 그대로다. 조정 값 None은 "조정 없음"."""
     for key, cells in (p_orig or {}).items():
@@ -285,12 +291,15 @@ def _apply_pending(orig: _Rows, adj: _Rows, p_adj: dict, p_fin: dict, p_orig: di
             if r is None:
                 continue
             row = r["v"]
-        while len(row) < 12:
-            row.append(None)
         for m, v in cells.items():
             m = int(m)
-            if 0 <= m < 12:
-                row[m] = None if v is None else float(v)
+            if m < 0:
+                continue
+            while len(row) < -(-(m + 1) // 12) * 12:
+                row.append(None)
+            row[m] = None if v is None else float(v)
+        while len(row) < 12:
+            row.append(None)
 
     def slot(key: str) -> tuple[list[float | None] | None, list[float | None] | None]:
         kind, k = key[:2], key[2:]
@@ -326,7 +335,7 @@ def _apply_pending(orig: _Rows, adj: _Rows, p_adj: dict, p_fin: dict, p_orig: di
 
 
 def adjust_table(
-    db: Session, yyyymm: int, version: str, scenario_code: str, pk: str, plan_no: str | None = None,
+    db: Session, yyyymm: int, version_type: str, scenario_code: str, pk: str, version_code: str | None = None,
     pending_adjust: dict[str, dict[int, float | None]] | None = None,
     pending_final: dict[str, dict[int, float | None]] | None = None,
     pending_orig: dict[str, dict[int, float | None]] | None = None,
@@ -335,23 +344,23 @@ def adjust_table(
     """한 범위의 편성표 — 원본 · 조정 · 최종(17칸 × 연도)과 조정 모달이 쓰는 1년차 월 값(12칸).
 
     비용 표의 **모든 계산 칸**(소계 · 분기 · 연간 · 비율 · 2년차 이후 열)은 이 값을 그린다 — 화면은 더하지 않는다.
-    경영계획(version="plan", plan_no)도 같은 표를 준다(조정은 없어서 최종 = 원본).
+    경영계획(version_type="plan", version_code)도 같은 표를 준다(조정은 없어서 최종 = 원본).
     소계 줄은 연구소가 그 줄에 적어 보낸 값과 하위 합이 다르면 mismatch로 알려 준다(화면이 빨갛게 칠한다)."""
-    plan = version == "plan"
+    plan = version_type == "plan"
     if plan:
-        if not plan_no:
-            raise HTTPException(status_code=400, detail="경영계획은 plan_no(P00 …)가 필요합니다.")
+        if not version_code:
+            raise HTTPException(status_code=400, detail="경영계획은 version_code(차수 P00 …)가 필요합니다.")
         code = SCENARIO_ORIGIN
     else:
-        check_version(version)
+        check_version_type(version_type)
         code = _check_code(scenario_code)
     src_pks, adj_pks, editable = _scope(db, pk, yyyymm)
     editable = editable and not plan
     # 조정 칸을 고칠 수 있는가 — 시나리오만(원본은 조정이 없다). 원본 칸 고침(pending_orig)은 원본에서도 미리본다.
     adj_ok = editable and code != SCENARIO_ORIGIN
     multi = len(adj_pks) > 1 or pk == ALL
-    load_e = (lambda pks: _plan_entries(db, ym_year(yyyymm), plan_no, pks)) if plan else (
-        lambda pks: _entries(db, yyyymm, version, code, pks)
+    load_e = (lambda pks: _plan_entries(db, ym_year(yyyymm), version_code, pks)) if plan else (
+        lambda pks: _entries(db, yyyymm, version_type, code, pks)
     )
     # 총계 탭: 합계 시트가 올라와 있으면 원본은 그 시트다(화면 ovCostView의 totStored와 같은 규칙).
     if pk != ALL and not db.scalar(select(OverseasLab.id).where(OverseasLab.pk == pk)):
@@ -366,8 +375,8 @@ def adjust_table(
     if (pending_adjust or pending_final) and not adj_ok and editable:
         raise HTTPException(status_code=400, detail="원본에는 조정을 넣을 수 없습니다. 시나리오를 만들어 그 시나리오에 넣으세요.")
     if adj_ok:
-        _check_months(yyyymm, version, pending_adjust or {})
-        _check_months(yyyymm, version, pending_final or {}, "최종 고침")
+        _check_months(yyyymm, version_type, pending_adjust or {})
+        _check_months(yyyymm, version_type, pending_final or {}, "최종 고침")
     if (pending_adjust or pending_final or pending_orig) and editable:
         _apply_pending(orig, adj, pending_adjust or {}, pending_final or {}, pending_orig or {})
 
@@ -441,7 +450,7 @@ def adjust_table(
                 # 비율 · 경영계획에는 조정이 없다 — 빈칸으로 보낸다(0이 아니다).
                 adjust=blank if no_adj else (aN.get(k) or blank),
                 final=fN.get(k) or blank,
-                orig12=_pad(orig12.get(k) or [], 12)[:12],
+                orig12=_pad(orig12.get(k) or [], 12 * years)[: 12 * years],
                 adjust12=_pad(adj12.get(k) or [], 12)[:12],
                 mismatch=mismatch.get(k, {}),
                 per=list(per_by_key.get(k) or [None] * 5),
@@ -449,33 +458,33 @@ def adjust_table(
         )
     rows = _place_custom(rows, {"x:" + k: r["anchor"] for k, r in orig.custom.items()})
     return CostAdjustTable(
-        yyyymm=yyyymm, version=version, scenario_code=code, pk=pk, editable=editable, years=years,
-        months=[m + 1 for m in forecast_months(yyyymm, version)] if adj_ok else [],
+        yyyymm=yyyymm, version_type=version_type, scenario_code=code, pk=pk, editable=editable, years=years,
+        months=[m + 1 for m in forecast_months(yyyymm, version_type)] if adj_ok else [],
         n_adjusted=sum(1 for r in rows if r.adjustable for v in r.adjust12 if v),
         rows=rows,
     )
 
 
-def _new_header(db: Session, yyyymm: int, version: str, code: str, pk: str, cat: str) -> CostEntry:
+def _new_header(db: Session, yyyymm: int, version_type: str, code: str, pk: str, cat: str) -> CostEntry:
     """그 시나리오에 고정 계정 줄(헤더)을 만든다 — 원본 금액 없이(원본 0). 시나리오가 cost_scenarios에 있어야 한다(FK)."""
-    if db.get(CostScenario, (ACCOUNT_KEY, yyyymm, version, code)) is None:
+    if db.get(CostScenario, (ACCOUNT_KEY, yyyymm, version_type, code)) is None:
         raise HTTPException(status_code=400, detail=f"없는 시나리오입니다: {code}")
-    e = CostEntry(account_key=ACCOUNT_KEY, scope_code=pk, yyyymm=yyyymm, version=version, scenario_code=code, category_code=cat)
+    e = CostEntry(account_key=ACCOUNT_KEY, scope_code=pk, yyyymm=yyyymm, version_type=version_type, scenario_code=code, category_code=cat)
     db.add(e)
     db.flush()
     return e
 
 
 def _write_adjust(
-    db: Session, yyyymm: int, version: str, code: str, pk: str, cells: dict[str, list[float | None]],
+    db: Session, yyyymm: int, version_type: str, code: str, pk: str, cells: dict[str, list[float | None]],
     skip_missing_custom: bool = False,
 ) -> int:
     """cells(행 키 → 12칸)로 그 연구소(파트)의 조정을 바꾼다 — 커밋은 부르는 쪽이 한다. 돌려주는 값은 그 시나리오에
     없는 추가 행이라 건너뛴 줄 수(skip_missing_custom일 때만 건너뛰고, 아니면 400)."""
-    _check_months(yyyymm, version, cells)
+    _check_months(yyyymm, version_type, cells)
     entries = {
         ("k:" + e.category_code if e.label is None else "x:" + e.category_code): e
-        for e in _entries(db, yyyymm, version, code, [pk])
+        for e in _entries(db, yyyymm, version_type, code, [pk])
     }
     year = ym_year(yyyymm)
     cats: list[str] = []
@@ -495,12 +504,12 @@ def _write_adjust(
                     skipped += 1
                     continue
                 raise HTTPException(status_code=400, detail=f"이 시나리오에 없는 추가 행입니다: {key[2:]}")
-            e = _new_header(db, yyyymm, version, code, pk, key[2:])
+            e = _new_header(db, yyyymm, version_type, code, pk, key[2:])
         cats.append(e.category_code)
         rows += [
             {
                 "account_key": ACCOUNT_KEY, "scope_code": pk, "category_code": e.category_code,
-                "yyyymm": yyyymm, "version": version, "scenario_code": code,
+                "yyyymm": yyyymm, "version_type": version_type, "scenario_code": code,
                 "year": year, "month": m, "amount": float(v),
             }
             for m, v in enumerate(vals, start=1)
@@ -510,7 +519,7 @@ def _write_adjust(
         db.execute(
             delete(CostAdjustment).where(
                 CostAdjustment.account_key == ACCOUNT_KEY, CostAdjustment.scope_code == pk,
-                CostAdjustment.yyyymm == yyyymm, CostAdjustment.version == version,
+                CostAdjustment.yyyymm == yyyymm, CostAdjustment.version_type == version_type,
                 CostAdjustment.scenario_code == code, CostAdjustment.year == year,
                 CostAdjustment.category_code.in_(cats),
             )
@@ -527,15 +536,15 @@ def save_adjust(db: Session, body: CostAdjustSaveIn) -> CostAdjustTable:
     달에도 넣을 수 있다(그 달 최종 = 0 + 조정). 그 시나리오에 줄(헤더)이 없는 고정 계정은 줄을 만들어 넣는다 —
     시나리오를 만든 뒤에 처음 올라온 연구소도 그 시나리오에서 원본 0 + 조정으로 값을 넣을 수 있어야 한다.
     추가 행(x:)은 이름이 있어야 하는 줄이라 그 시나리오에 없으면 넣지 않는다."""
-    version = check_version(body.version)
+    version_type = check_version_type(body.version_type)
     code = _check_adjust_code(body.scenario_code)
-    check_scenario_writable(db, body.yyyymm, version, code)
+    check_scenario_writable(db, body.yyyymm, version_type, code)
     _, _, editable = _scope(db, body.pk, body.yyyymm)
     if not editable:
         raise HTTPException(status_code=400, detail="조정은 연구소(파트) 한 곳을 골랐을 때만 넣을 수 있습니다.")
-    _write_adjust(db, body.yyyymm, version, code, body.pk, body.cells)
+    _write_adjust(db, body.yyyymm, version_type, code, body.pk, body.cells)
     db.commit()
-    return adjust_table(db, body.yyyymm, version, code, body.pk)
+    return adjust_table(db, body.yyyymm, version_type, code, body.pk)
 
 
 def bulk_adjust(db: Session, body: CostAdjustBulkIn) -> CostAdjustBulkOut:
@@ -549,9 +558,9 @@ def bulk_adjust(db: Session, body: CostAdjustBulkIn) -> CostAdjustBulkOut:
     if any(not 0 <= m < 12 for m in body.months):
         raise HTTPException(status_code=400, detail="월은 0~11(1~12월)이어야 합니다.")
     _check_adjust_code(body.scenario_code)
-    check_scenario_writable(db, body.yyyymm, body.version, body.scenario_code)
-    _check_months(body.yyyymm, body.version, {"월": {m: 1 for m in body.months}})
-    t = adjust_table(db, body.yyyymm, body.version, body.scenario_code, body.pk, pending_adjust=body.adjust)
+    check_scenario_writable(db, body.yyyymm, body.version_type, body.scenario_code)
+    _check_months(body.yyyymm, body.version_type, {"월": {m: 1 for m in body.months}})
+    t = adjust_table(db, body.yyyymm, body.version_type, body.scenario_code, body.pk, pending_adjust=body.adjust)
     if not t.editable:
         raise HTTPException(status_code=400, detail="조정은 연구소(파트) 한 곳을 골랐을 때만 넣을 수 있습니다.")
     rows = {r.key: r for r in t.rows}
@@ -575,64 +584,64 @@ def bulk_adjust(db: Session, body: CostAdjustBulkIn) -> CostAdjustBulkOut:
 
 
 # ---------- 최종 시나리오(cost_scenarios.is_final) — 달(속보/실적)마다 하나 ----------
-def final_month(db: Session, yyyymm: int, version: str, account_key: str = ACCOUNT_KEY) -> str:
+def final_month(db: Session, yyyymm: int, version_type: str, account_key: str = ACCOUNT_KEY) -> str:
     """그 달(속보/실적)의 최종 시나리오 코드. 그 달 시나리오 줄이 없으면(값이 아직 없음) 원본(ORG)."""
     return db.scalar(
         select(CostScenario.scenario_code).where(
             CostScenario.account_key == account_key, CostScenario.yyyymm == yyyymm,
-            CostScenario.version == version, CostScenario.is_final.is_(True),
+            CostScenario.version_type == version_type, CostScenario.is_final.is_(True),
         )
     ) or SCENARIO_ORIGIN
 
 
-def final_map(db: Session, yyyymm: int, version: str, account_key: str = ACCOUNT_KEY) -> dict[str, str]:
+def final_map(db: Session, yyyymm: int, version_type: str, account_key: str = ACCOUNT_KEY) -> dict[str, str]:
     """그 달 최종 시나리오에 행이 있는 연구소(범위) → 최종 시나리오 코드. 최종 시나리오에 행이 없는 연구소는 여기 없다
     (그 시나리오에서 값 0 — final_missing)."""
-    code = final_month(db, yyyymm, version, account_key)
+    code = final_month(db, yyyymm, version_type, account_key)
     return {
         scope: code
         for scope in db.scalars(
             _any(
                 select(CostEntry.scope_code).where(
                     CostEntry.account_key == account_key, CostEntry.yyyymm == yyyymm,
-                    CostEntry.version == version, CostEntry.scenario_code == code,
+                    CostEntry.version_type == version_type, CostEntry.scenario_code == code,
                 ).distinct()
             )
         )
     }
 
 
-def final_missing(db: Session, yyyymm: int, version: str, account_key: str = ACCOUNT_KEY) -> list[str]:
+def final_missing(db: Session, yyyymm: int, version_type: str, account_key: str = ACCOUNT_KEY) -> list[str]:
     """그 달에 값(행)은 있는데 최종 시나리오에는 행이 없는 연구소(범위) — 그 시나리오에서 0이다."""
-    have = set(final_map(db, yyyymm, version, account_key))
+    have = set(final_map(db, yyyymm, version_type, account_key))
     scopes = db.scalars(
         _any(select(CostEntry.scope_code).where(
-            CostEntry.account_key == account_key, CostEntry.yyyymm == yyyymm, CostEntry.version == version,
+            CostEntry.account_key == account_key, CostEntry.yyyymm == yyyymm, CostEntry.version_type == version_type,
         ).distinct())
     )
     return sorted(s for s in scopes if s not in have)
 
 
-def final_code(db: Session, yyyymm: int, version: str, scope_code: str, account_key: str = ACCOUNT_KEY) -> str:
+def final_code(db: Session, yyyymm: int, version_type: str, scope_code: str, account_key: str = ACCOUNT_KEY) -> str:
     """그 연구소(파트)가 최종 시나리오에 행이 있으면 그 코드, 없으면 원본(ORG)."""
-    return final_map(db, yyyymm, version, account_key).get(scope_code, SCENARIO_ORIGIN)
+    return final_map(db, yyyymm, version_type, account_key).get(scope_code, SCENARIO_ORIGIN)
 
 
-def set_final(db: Session, yyyymm: int, version: str, scenario_code: str, account_key: str = ACCOUNT_KEY) -> str:
+def set_final(db: Session, yyyymm: int, version_type: str, scenario_code: str, account_key: str = ACCOUNT_KEY) -> str:
     """그 달(속보/실적)의 최종 시나리오를 scenario_code로 — cost_scenarios의 is_final만 바꾼다(그 달 **모든 연구소**의
     비용 · 증감분석 · 외주용역 행이 시나리오를 따라 같이 옮겨 간다). 원본(ORG)으로 되돌리는 것도 같은 길.
 
     그 시나리오에 행이 없는 연구소는 그 시나리오에서 값이 0이다 — 원본으로 대신 읽지 않는다. 그 연구소는 그 시나리오에서
     조정값을 넣는다(원본 0 + 조정, save_adjust가 줄을 만든다)."""
-    check_version(version)
+    check_version_type(version_type)
     code = _check_code(scenario_code)
-    check_final_changeable(db, yyyymm, version)
-    month = (CostScenario.account_key == account_key, CostScenario.yyyymm == yyyymm, CostScenario.version == version)
-    if db.get(CostScenario, (account_key, yyyymm, version, code)) is None:
+    check_final_changeable(db, yyyymm, version_type)
+    month = (CostScenario.account_key == account_key, CostScenario.yyyymm == yyyymm, CostScenario.version_type == version_type)
+    if db.get(CostScenario, (account_key, yyyymm, version_type, code)) is None:
         raise HTTPException(status_code=400, detail=f"없는 시나리오입니다: {yyyymm} {code}")
     if not db.scalar(
         _any(select(CostEntry.id).where(
-            CostEntry.account_key == account_key, CostEntry.yyyymm == yyyymm, CostEntry.version == version,
+            CostEntry.account_key == account_key, CostEntry.yyyymm == yyyymm, CostEntry.version_type == version_type,
             CostEntry.scenario_code == code,
         ).limit(1))
     ):
@@ -641,13 +650,13 @@ def set_final(db: Session, yyyymm: int, version: str, scenario_code: str, accoun
     db.execute(update(CostScenario).where(*month, CostScenario.is_final.is_(True)).values(is_final=False))
     db.execute(update(CostScenario).where(*month, CostScenario.scenario_code == code).values(is_final=True))
     db.commit()
-    return final_month(db, yyyymm, version, account_key)
+    return final_month(db, yyyymm, version_type, account_key)
 
 
 # ---------- [조정 불러오기] ----------
-def _source_of(yyyymm: int, version: str) -> tuple[int, str]:
+def _source_of(yyyymm: int, version_type: str) -> tuple[int, str]:
     """불러올 곳의 기본값 — 속보 M은 실적 M-1, 실적 M은 속보 M(전실행과 같은 규칙). 화면에서 다른 버전을 고를 수 있다."""
-    if version == "actual":
+    if version_type == "actual":
         return yyyymm, "forecast"
     y, m = ym_year(yyyymm), ym_month(yyyymm) - 1
     if m < 1:
@@ -655,18 +664,18 @@ def _source_of(yyyymm: int, version: str) -> tuple[int, str]:
     return y * 100 + m, "actual"
 
 
-def forecast_months(yyyymm: int, version: str) -> list[int]:
+def forecast_months(yyyymm: int, version_type: str) -> list[int]:
     """조정을 넣는 달(0~11) — 전망 달만. 속보 M은 1~M-1월이 실적이라 M~12월, 실적 M은 1~M월이 실적이라 M+1~12월
     (12월 실적이면 없음). 실적이 들어온 달은 조정하지 않는다 — 저장 · 미리보기 · 일괄 수정 · 불러오기가 다 이 달만 쓴다."""
     m = ym_month(yyyymm)
-    return list(range(m - 1 if version == "forecast" else m, 12))
+    return list(range(m - 1 if version_type == "forecast" else m, 12))
 
 
-def _adjust_map(db: Session, yyyymm: int, version: str, code: str, pks: list[str] | None = None) -> dict[str, dict[str, list[float | None]]]:
+def _adjust_map(db: Session, yyyymm: int, version_type: str, code: str, pks: list[str] | None = None) -> dict[str, dict[str, list[float | None]]]:
     """저장된 조정 — pk → 행 키 → 1~12월(조정 없는 달 None)."""
     q = select(CostAdjustment).where(
         CostAdjustment.account_key == ACCOUNT_KEY, CostAdjustment.yyyymm == yyyymm,
-        CostAdjustment.version == version, CostAdjustment.scenario_code == code,
+        CostAdjustment.version_type == version_type, CostAdjustment.scenario_code == code,
         CostAdjustment.year == ym_year(yyyymm),
     )
     if pks is not None:
@@ -682,11 +691,11 @@ def _ver_label(ym: int, ver: str) -> str:
     return f"{ym // 100 % 100:02d}.{ym % 100:02d} {'실적' if ver == 'actual' else '속보'}"
 
 
-def _src(yyyymm: int, version: str, src_yyyymm: int | None, src_version: str | None) -> tuple[int, str]:
-    """불러올 버전 — 화면이 고른 것(src_yyyymm · src_version), 안 골랐으면 기본값(_source_of)."""
-    if src_yyyymm and src_version:
-        return src_yyyymm, check_version(src_version)
-    return _source_of(yyyymm, version)
+def _src(yyyymm: int, version_type: str, src_yyyymm: int | None, src_version_type: str | None) -> tuple[int, str]:
+    """불러올 버전 — 화면이 고른 것(src_yyyymm · src_version_type), 안 골랐으면 기본값(_source_of)."""
+    if src_yyyymm and src_version_type:
+        return src_yyyymm, check_version_type(src_version_type)
+    return _source_of(yyyymm, version_type)
 
 
 def _source_versions(db: Session) -> list[tuple[int, str]]:
@@ -695,62 +704,62 @@ def _source_versions(db: Session) -> list[tuple[int, str]]:
         (ym, ver)
         for ym, ver in db.execute(
             _any(
-                select(CostEntry.yyyymm, CostEntry.version).where(CostEntry.account_key == ACCOUNT_KEY)
-                .distinct().order_by(CostEntry.yyyymm.desc(), CostEntry.version)
+                select(CostEntry.yyyymm, CostEntry.version_type).where(CostEntry.account_key == ACCOUNT_KEY)
+                .distinct().order_by(CostEntry.yyyymm.desc(), CostEntry.version_type)
             )
         )
     ]
 
 
 def load_sources(
-    db: Session, yyyymm: int, version: str, pk: str | None = None,
-    src_yyyymm: int | None = None, src_version: str | None = None, scenario_code: str | None = None,
+    db: Session, yyyymm: int, version_type: str, pk: str | None = None,
+    src_yyyymm: int | None = None, src_version_type: str | None = None, scenario_code: str | None = None,
 ) -> dict:
     """[조정값 불러오기] 창 — 고를 수 있는 버전(versions: 값이 올라온 버전, 최근 것부터)과 고른 버전(기본은 속보 M ← 실적
     M-1, 실적 M ← 속보 M)의 시나리오 목록 · 최종 시나리오 · 가져올 달(전망 달 — 자동, 고르지 않는다).
     목록 맨 앞은 원본(origin=True — 조정이 없어 고를 수 없다)이고, 시나리오마다 가져올 달의 조정 칸 수(n: 그 연구소,
     n_all: 모든 연구소), 조정이 있는 연구소 수(labs), 만든 날(created)을 준다. 지금 넣고 있는 시나리오 자신은 뺀다."""
-    check_version(version)
+    check_version_type(version_type)
     from app.accounts.overseas.services.scenarios import list_scenarios  # 순환 import 피함
 
-    src_ym, src_ver = _src(yyyymm, version, src_yyyymm, src_version)
-    d_ym, d_ver = _source_of(yyyymm, version)
+    src_ym, src_ver = _src(yyyymm, version_type, src_yyyymm, src_version_type)
+    d_ym, d_ver = _source_of(yyyymm, version_type)
     # 원본은 조정이 없어 불러올 게 없다 — 시나리오(SV01 …)만 띄운다. 없으면 빈 목록(화면이 버튼을 막는다).
     items: list[dict] = [{"scenario_code": SCENARIO_ORIGIN, "scenario_name": SCENARIO_ORIGIN_NAME, "origin": True}]
     # 같은 버전을 고르면 지금 넣고 있는 시나리오(scenario_code) 자신은 뺀다 — 자기에게서 불러올 것은 없다.
-    me = scenario_code if (src_ym, src_ver) == (yyyymm, version) else None
+    me = scenario_code if (src_ym, src_ver) == (yyyymm, version_type) else None
     items += [
         {"scenario_code": s.scenario_code, "scenario_name": s.scenario_name, "created": s.created_at.strftime("%Y.%m.%d")}
         for s in list_scenarios(db, src_ym, src_ver) if s.scenario_code != me
     ]
-    months = forecast_months(yyyymm, version)
+    months = forecast_months(yyyymm, version_type)
     count = lambda rows: sum(1 for v in rows.values() for m in months if v[m])  # noqa: E731
     for it in items:
         amap = {} if it.get("origin") else _adjust_map(db, src_ym, src_ver, it["scenario_code"])
         it["n"] = count(amap.get(pk, {})) if pk else 0
         it["n_all"] = sum(count(rows) for rows in amap.values())
         it["labs"] = sum(1 for rows in amap.values() if count(rows))
-    versions = [{"yyyymm": ym, "version": ver, "label": _ver_label(ym, ver)} for ym, ver in _source_versions(db)]
+    versions = [{"yyyymm": ym, "version_type": ver, "label": _ver_label(ym, ver)} for ym, ver in _source_versions(db)]
     return {
-        "yyyymm": src_ym, "version": src_ver, "label": _ver_label(src_ym, src_ver),
-        "versions": versions, "default": {"yyyymm": d_ym, "version": d_ver, "label": _ver_label(d_ym, d_ver)},
+        "yyyymm": src_ym, "version_type": src_ver, "label": _ver_label(src_ym, src_ver),
+        "versions": versions, "default": {"yyyymm": d_ym, "version_type": d_ver, "label": _ver_label(d_ym, d_ver)},
         "final_code": final_month(db, src_ym, src_ver), "items": items,
         # 불러오기가 바꾸는 달(1~12) — 전망 달만
-        "months": [m + 1 for m in forecast_months(yyyymm, version)],
+        "months": [m + 1 for m in forecast_months(yyyymm, version_type)],
     }
 
 
 def load_adjust(
-    db: Session, yyyymm: int, version: str, src_code: str, pk: str,
-    src_yyyymm: int | None = None, src_version: str | None = None,
+    db: Session, yyyymm: int, version_type: str, src_code: str, pk: str,
+    src_yyyymm: int | None = None, src_version_type: str | None = None,
 ) -> dict:
     """[불러오기](이 연구소) — 고른 버전 · 시나리오의 그 연구소(파트) 조정값 중 **전망 달만**(forecast_months). 버전을
     안 고르면 기본값(_source_of). cells: 행 키 → 12칸(전망 달 밖은 None), months: 바꿀 달(1~12) — 모달은 그 달만
     바꾸고 나머지 달은 그대로 둔다. 저장은 모달의 [확인]."""
-    check_version(version)
+    check_version_type(version_type)
     _check_adjust_code(src_code)
-    src_ym, src_ver = _src(yyyymm, version, src_yyyymm, src_version)
-    months = forecast_months(yyyymm, version)
+    src_ym, src_ver = _src(yyyymm, version_type, src_yyyymm, src_version_type)
+    months = forecast_months(yyyymm, version_type)
     src = _adjust_map(db, src_ym, src_ver, src_code, [pk]).get(pk, {})
     cells = {k: [v[m] if m in months else None for m in range(12)] for k, v in src.items()}
     # src: 그 시나리오의 1~12월 조정 그대로 — 미리보기가 가져오지 않는 달(실적 달)의 값도 지운 줄로 보여 준다
@@ -761,19 +770,19 @@ def load_adjust_all(db: Session, body: CostAdjustLoadAllIn) -> CostAdjustLoadAll
     """[모든 연구소에 불러오기] — 모든 연구소(파트)의 전망 달 조정을 고른 시나리오(불러올 곳)의 그 연구소 값으로 바꾼다.
     전망 달 밖(실적 달)은 그대로다. 불러올 곳에 조정이 없는 연구소의 전망 달 조정은 비워진다(그 시나리오 값 그대로
     가져오는 것이라서). 그 시나리오에 없는 추가 행은 건너뛴다. dry_run이면 바뀔 칸만 세어 돌려준다(저장 안 함)."""
-    version = check_version(body.version)
+    version_type = check_version_type(body.version_type)
     code = _check_adjust_code(body.scenario_code)
-    check_scenario_writable(db, body.yyyymm, version, code)
+    check_scenario_writable(db, body.yyyymm, version_type, code)
     src_code = _check_adjust_code(body.src_code)
-    src_ym, src_ver = _src(body.yyyymm, version, body.src_yyyymm, body.src_version)
-    months = forecast_months(body.yyyymm, version)
+    src_ym, src_ver = _src(body.yyyymm, version_type, body.src_yyyymm, body.src_version_type)
+    months = forecast_months(body.yyyymm, version_type)
     labs = {
         lab.pk: lab.name
-        for lab in db.scalars(select(OverseasLab).where(OverseasLab.is_deleted.is_(False)).order_by(OverseasLab.sort_order, OverseasLab.id))
+        for lab in lab_views(db, body.yyyymm)
         if (lab.part_code or "").upper() != TOTAL and lab.is_active
     }
     src = _adjust_map(db, src_ym, src_ver, src_code)
-    cur = _adjust_map(db, body.yyyymm, version, code)
+    cur = _adjust_map(db, body.yyyymm, version_type, code)
     out: list[CostAdjustLoadLab] = []
     skipped = 0
     for pk, name in labs.items():
@@ -790,7 +799,7 @@ def load_adjust_all(db: Session, body: CostAdjustLoadAllIn) -> CostAdjustLoadAll
         if not cells:
             continue
         if not body.dry_run:
-            skipped += _write_adjust(db, body.yyyymm, version, code, pk, cells, skip_missing_custom=True)
+            skipped += _write_adjust(db, body.yyyymm, version_type, code, pk, cells, skip_missing_custom=True)
         out.append(CostAdjustLoadLab(pk=pk, name=name, n=n))
     if not body.dry_run:
         db.commit()

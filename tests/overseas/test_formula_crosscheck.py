@@ -19,8 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from app.accounts.overseas.endpoints.collect import yyyymm, get_overseas_state
-from app.accounts.overseas.services.labs import lab_views
+from app.accounts.overseas.endpoints.collect import get_overseas_state
+from app.shared.core.periods import yyyymm
+from app.accounts.overseas.services.labs import lab_views, current_labs
 from app.accounts.overseas.services.entries import current_basis_month
 from app.accounts.overseas.services.aggregate import agg_across, group_tree, krw_months, pl_rows, to_17
 from app.accounts.overseas.cost_groups import AGGREGATE_ROWS, GROUP_CALC, resolve_leaves
@@ -214,15 +215,15 @@ def test_local_currency_rate_formula_matches_core_js(db):
     지키는지를 본다 — 즉 돌려준 현지통화 배열이 USD 배열과 원/현지 환율의 비율인지.
 
     """
-    basis_month = current_basis_month(db) or 1
-    labs = lab_views(db, f"{BASIS_YEAR:04d}-{basis_month:02d}")
+    month = current_basis_month(db) or 1
+    labs = lab_views(db, BASIS_YEAR * 100 + month)
     local = {lab.currency for lab in labs if lab.currency and lab.currency != "USD"}
     if not local:
         pytest.skip("현지통화 연구소가 없다")
 
     ix = tuple(MONTHS)
     try:
-        arr = rate_arrays(db, BASIS_YEAR, basis_month, "forecast", local, ix)
+        arr = rate_arrays(db, BASIS_YEAR, month, "forecast", local, ix)
     except Exception as e:
         pytest.skip(f"환율 데이터가 없다 — {e}")
 
@@ -251,7 +252,7 @@ def test_lab_currency_tables_agree(db):
     아래 test_the_frontend_ships_no_reference_data가 맡는다."""
     js = run_js("lab_currencies")
     front = js["core"]
-    db_cur = {lab.lab_code: (lab.currency or "USD").upper() for lab in lab_views(db)}
+    db_cur = {lab.lab_code: (lab.currency or "USD").upper() for lab in current_labs(db)}
 
     mismatch = {
         code: (front[code], db_cur[code])
@@ -364,14 +365,14 @@ def test_17_column_core_js_fills_blanks_with_zero(how, case):
             assert js["core"][i] in (0, 0.0, None), f"미등록 칸에 0이 아닌 값이 있다: {where} = {js['core'][i]!r}"
 
 
-# ---------- ⑥ 집계 ① 전체 계정 표 (45행 × 17칸) ----------
+# ---------- ⑥ 집계 ① 전체 계정 표 (46행 × 17칸) ----------
 
 
 @pytest.mark.parametrize("mode", ["usd", "krw"])
-def test_pl_rows_is_45_rows_and_folds_periods(mode):
-    """집계 ① 전체 계정 표 — 45행이고, 분기 = 3개월 합 · 연간 = 12개월 합이다.
+def test_pl_rows_is_46_rows_and_folds_periods(mode):
+    """집계 ① 전체 계정 표 — 46행이고, 분기 = 3개월 합 · 연간 = 12개월 합이다.
 
-    집계 ①은 서버 값만 쓰므로 프런트와 대조하지 않고 백엔드 단독으로 검사한다. ① 45행 구성
+    집계 ①은 서버 값만 쓰므로 프런트와 대조하지 않고 백엔드 단독으로 검사한다. ① 46행 구성
     (키 · 표시 형식)은 그대로 보고, ② 17칸 값은 "기간 접기가 자기 정의와 맞는지"로 본다 —
     계산자가 하나뿐일 때는 두 구현을 맞춰 보는 대신 출력이 규칙과 맞는지 보는 쪽이 맞다.
     """
@@ -380,7 +381,7 @@ def test_pl_rows_is_45_rows_and_folds_periods(mode):
     rate = RATE_KRW if mode == "krw" else None
     backend = pl_rows(pks, d, {}, mode, rate)
 
-    assert len(backend) == 45, "행 수가 다르다 — 표 구성이 어긋났다"
+    assert len(backend) == 46, "행 수가 다르다 — 표 구성이 어긋났다"
     # 키와 표시 형식은 계정 정의(AGGREGATE_ROWS)가 정한다 — 표가 정의와 갈리면 화면이 다른 표를 그린다.
     assert [r["key"] for r in backend] == [k for k, _l, _u, _m in AGGREGATE_ROWS], "행 키·순서가 정의와 다르다"
     for r in backend:

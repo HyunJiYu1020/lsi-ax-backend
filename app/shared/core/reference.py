@@ -43,23 +43,23 @@ VERSIONED = {
 class VersionRef:
     """버전 하나를 가리키는 값. (연도, 종류, 월 또는 P번호)"""
 
-    __slots__ = ("year", "kind", "seq")
+    __slots__ = ("year", "version_type", "seq")
 
-    def __init__(self, year: int, kind: str, seq: int) -> None:
-        self.year, self.kind, self.seq = year, kind, seq
+    def __init__(self, year: int, version_type: str, seq: int) -> None:
+        self.year, self.version_type, self.seq = year, version_type, seq
 
     @property
     def key(self) -> str:
         """다시 문자열로. 응답에 그대로 실어 "어느 버전을 읽었는지"를 화면이 확인할 수 있게 한다."""
-        return f"{self.year}-plan-{self.seq:02d}" if self.kind == "plan" else f"{self.year}-{self.seq:02d}-{self.kind}"
+        return f"{self.year}-plan-{self.seq:02d}" if self.version_type == "plan" else f"{self.year}-{self.seq:02d}-{self.version_type}"
 
     @property
     def sort_key(self) -> int:
         """버전 순서. 프런트 verKey와 같은 식이다 — 같은 달이면 속보(짝수) < 실적(홀수)이고,
         경영계획은 그 해 안에서 P 번호 순으로만 비교된다(월 버전과 섞어 비교하지 않는다)."""
-        if self.kind == "plan":
+        if self.version_type == "plan":
             return self.year * 1000 + 500 + self.seq
-        return self.year * 1000 + self.seq * 2 + (1 if self.kind == "actual" else 0)
+        return self.year * 1000 + self.seq * 2 + (1 if self.version_type == "actual" else 0)
 
     def __repr__(self) -> str:  # pragma: no cover - 디버깅 편의
         return f"VersionRef({self.key})"
@@ -160,7 +160,7 @@ def cost_elements_of_version(db: Session, v: VersionRef) -> list[RefCostElementS
             select(RefCostElementSnapshot)
             .where(
                 RefCostElementSnapshot.basis_year == v.year,
-                RefCostElementSnapshot.version_kind == v.kind,
+                RefCostElementSnapshot.version_type == v.version_type,
                 RefCostElementSnapshot.version_seq == v.seq,
             )
             .order_by(RefCostElementSnapshot.sort_order)
@@ -175,7 +175,7 @@ def cost_elements_of_version(db: Session, v: VersionRef) -> list[RefCostElementS
     rows = [
         RefCostElementSnapshot(
             basis_year=v.year,
-            version_kind=v.kind,
+            version_type=v.version_type,
             version_seq=v.seq,
             source_year=src_year,
             sort_order=r.sort_order,
@@ -243,12 +243,12 @@ def _prev_rowset(db: Session, table: str, v: VersionRef) -> VersionRef | None:
     경영계획은 경영계획끼리만 비교한다 — 월 버전과 섞으면 P01이 전월 속보를 복사해 온다."""
     model, _key = VERSIONED[table]
     rows = db.execute(
-        select(model.basis_year, model.version_kind, model.version_seq)
+        select(model.basis_year, model.version_type, model.version_seq)
         .distinct()
-        .where(model.version_kind == "plan" if v.kind == "plan" else model.version_kind != "plan")
+        .where(model.version_type == "plan" if v.version_type == "plan" else model.version_type != "plan")
     ).all()
     cands = [VersionRef(y, k, s) for y, k, s in rows]
-    if v.kind == "plan":
+    if v.version_type == "plan":
         cands = [c for c in cands if c.year == v.year]
     earlier = [c for c in cands if c.sort_key < v.sort_key]
     return max(earlier, key=lambda c: c.sort_key) if earlier else None
@@ -295,7 +295,7 @@ def _dept_row(v: VersionRef, r: dict) -> RefDeptCode:
     state = str(r.get("state") or "").strip()
     return RefDeptCode(
         basis_year=v.year,
-        version_kind=v.kind,
+        version_type=v.version_type,
         version_seq=v.seq,
         # 대표코드는 화면에서 "Y"/"N"이지만 업로드 엑셀에는 "Yes"·"대표"·1도 온다 — 첫 글자만 본다
         # (프런트 refNorm과 같은 규칙).
@@ -319,12 +319,12 @@ PROD_FIELDS = {
 
 def _prod_row(v: VersionRef, r: dict) -> RefProduct:
     vals = {db_col: str(r.get(k) or "").strip() for k, db_col in PROD_FIELDS.items()}
-    return RefProduct(basis_year=v.year, version_kind=v.kind, version_seq=v.seq, **vals)
+    return RefProduct(basis_year=v.year, version_type=v.version_type, version_seq=v.seq, **vals)
 
 
 def _plm_row(v: VersionRef, r: dict) -> RefPlmTask:
     vals = {db_col: str(r.get(k) or "").strip() for k, db_col in PLM_FIELDS.items()}
-    return RefPlmTask(basis_year=v.year, version_kind=v.kind, version_seq=v.seq, **vals)
+    return RefPlmTask(basis_year=v.year, version_type=v.version_type, version_seq=v.seq, **vals)
 
 
 def versioned_rows(db: Session, table: str, v: VersionRef) -> tuple[list, str]:
@@ -334,7 +334,7 @@ def versioned_rows(db: Session, table: str, v: VersionRef) -> tuple[list, str]:
     [전월 복사] 안내 배지를 그 값으로 띄운다. 복사한 사실을 안 보여주면 담당자는 직전 달 표를
     이번 달 확정값으로 착각한다."""
     model, key = VERSIONED[table]
-    where = (model.basis_year == v.year, model.version_kind == v.kind, model.version_seq == v.seq)
+    where = (model.basis_year == v.year, model.version_type == v.version_type, model.version_seq == v.seq)
     rows = list(db.scalars(select(model).where(*where).order_by(getattr(model, key))))
     if rows:
         return rows, ""
@@ -344,14 +344,14 @@ def versioned_rows(db: Session, table: str, v: VersionRef) -> tuple[list, str]:
         return [], ""
     src = db.scalars(
         select(model)
-        .where(model.basis_year == prev.year, model.version_kind == prev.kind, model.version_seq == prev.seq)
+        .where(model.basis_year == prev.year, model.version_type == prev.version_type, model.version_seq == prev.seq)
         .order_by(getattr(model, key))
     )
-    skip = {"id", "basis_year", "version_kind", "version_seq", "updated_at"}
+    skip = {"id", "basis_year", "version_type", "version_seq", "updated_at"}
     copied = [
         model(
             basis_year=v.year,
-            version_kind=v.kind,
+            version_type=v.version_type,
             version_seq=v.seq,
             **{c.name: getattr(r, c.name) for c in model.__table__.columns if c.name not in skip},
         )
@@ -385,7 +385,7 @@ def replace_versioned_rows(
     before = snapshot(table, existing)
     db.execute(
         delete(model).where(
-            model.basis_year == v.year, model.version_kind == v.kind, model.version_seq == v.seq
+            model.basis_year == v.year, model.version_type == v.version_type, model.version_seq == v.seq
         )
     )
     db.flush()

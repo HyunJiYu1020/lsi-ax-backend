@@ -6,7 +6,7 @@
 여기서 지키는 규칙 — 프런트가 쓰던 것과 같다:
   - 비율(%)·환율 행은 기간으로 묶는 뜻이 없어 **빈칸**이다(합치거나 평균 내면 거짓이 된다)
   - 인력(명) 행은 평균, 나머지는 합. op=avg_months면 전부 평균
-  - 값은 순서가 아니라 **행 키**로 찾는다(화면이 45행 사이에 추가 행을 끼워 넣기 때문)
+  - 값은 순서가 아니라 **행 키**로 찾는다(화면이 46행 사이에 추가 행을 끼워 넣기 때문)
 """
 
 import pytest
@@ -23,7 +23,7 @@ Q3 = [7, 8, 9]
 def _make_col(db, label: str, op: str, months: list[int]) -> None:
     upsert_extra_col(
         ExtraColIn(
-            lab_pk="ALL", version="forecast", yyyymm=BASIS_YEAR * 100 + BASIS_MONTH,
+            lab_pk="ALL", version_type="forecast", yyyymm=BASIS_YEAR * 100 + BASIS_MONTH,
             label=label, is_derived=True, formula={"op": op, "months": months},
         ),
         db=db,
@@ -31,7 +31,7 @@ def _make_col(db, label: str, op: str, months: list[int]) -> None:
 
 
 def _table(db, mode: str = "usd"):
-    return get_aggregate_table(BASIS_YEAR, "cur", mode, BASIS_MONTH, "forecast", None, db)
+    return get_aggregate_table(BASIS_YEAR * 100 + BASIS_MONTH, "cur", mode, "forecast", None, db)
 
 
 def test_no_columns_means_empty(db):
@@ -89,7 +89,7 @@ def test_headcount_rows_are_averaged_not_summed(db):
 
 
 def test_covers_added_rows_too(db):
-    """취합에서 연구소가 추가한 행도 열에 값이 있어야 한다 — 화면이 그 줄을 45행 사이에 끼워
+    """취합에서 연구소가 추가한 행도 열에 값이 있어야 한다 — 화면이 그 줄을 46행 사이에 끼워
     넣으므로, 서버가 그 줄을 빼면 그 칸만 빈칸으로 남는다."""
     _make_col(db, "3분기 합계", "sum_months", Q3)
     keys = _table(db).derived_cols[0].values

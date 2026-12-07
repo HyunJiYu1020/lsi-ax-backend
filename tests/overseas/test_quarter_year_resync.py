@@ -48,7 +48,7 @@ def _details(db, period_type: str, cat: str = CAT) -> dict[int, float]:
             CostEntry.scope_code == PK,
             CostEntry.category_code == cat,
             CostEntry.yyyymm == YYYYMM,
-            CostEntry.version == "forecast",
+            CostEntry.version_type == "forecast",
         )
     )
     assert entry is not None, "헤더가 만들어지지 않았다"
@@ -169,8 +169,8 @@ def test_state_save_path_does_not_invent_periods(db):
     """PUT /overseas/state로 저장해도 분기·연간을 만들지 않는다 — 화면 전체 저장이 그 경로다."""
     from app.accounts.overseas.endpoints.collect import get_overseas_state
 
-    state = get_overseas_state(basis_year=2026, db=db)
-    if not state.basis_month:
+    state = get_overseas_state(db=db)
+    if not state.yyyymm % 100:
         pytest.skip("속보 행이 없어 저장 경로를 확인할 수 없다")
     before = {
         (r.cost_entry_id, r.year, r.period_type, r.period): float(r.amount)

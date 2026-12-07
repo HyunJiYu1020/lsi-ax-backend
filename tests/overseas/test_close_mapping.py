@@ -28,6 +28,7 @@ from app.shared.schemas.close import (
 )
 
 YEAR, MONTH = 2026, 9
+YM = YEAR * 100 + MONTH
 OV_CODE = "53840100"  # 해외연구소 비용계정 (테스트 안에서만 쓰는 기준정보)
 NRE_CENTER = "C10I8000"  # NRE 공용 부서코드
 LAB_CENTER = "C10I3000"  # 연구소 전용으로 쓰는 코스트센터
@@ -64,7 +65,7 @@ def seeded(db):
     # NRE 공용 부서코드는 2단계 AI 매칭이 부서코드 기준정보에서 shared_centers로 읽는다(분류와 무관).
     db.add(
         RefDeptCode(
-            basis_year=YEAR, version_kind="forecast", version_seq=MONTH,
+            basis_year=YEAR, version_type="forecast", version_seq=MONTH,
             code=NRE_CENTER, name="NRE 공용", is_shared=True,
         )
     )
@@ -88,12 +89,12 @@ def _line(no, **kw):
 
 def _ingest(db, lines, **kw):
     return cl.ingest_vouchers(
-        VoucherIngestIn(basis_year=YEAR, basis_month=MONTH, source_file="테스트.xlsx", rows=lines, **kw), db=db
+        VoucherIngestIn(yyyymm=YM, source_file="테스트.xlsx", rows=lines, **kw), db=db
     )
 
 
 def _mapping(db):
-    return cl.get_overseas_mapping(basis_year=YEAR, basis_month=MONTH, db=db)
+    return cl.get_overseas_mapping(yyyymm=YM, db=db)
 
 
 def _map_of(result, no):
@@ -102,7 +103,7 @@ def _map_of(result, no):
 
 def _lab_pk(db):
     """이 DB에 실제로 있는 연구소 pk 하나 — 기준정보를 테스트가 새로 만들지 않는다."""
-    labs = cl.lab_list(db, YEAR, MONTH)
+    labs = cl.lab_list(db, YM)
     if not labs:
         pytest.skip("연구소 기준정보가 없어 스킵합니다.")
     return labs[0]["pk"]
@@ -144,7 +145,7 @@ def test_reclassify_after_fixing_master_data(seeded):
     )
     cl.put_criteria(AccountCriteriaIn(account_key="overseas", groups=now.groups), db=seeded)
 
-    got = cl.reclassify(basis_year=YEAR, basis_month=MONTH, db=seeded)
+    got = cl.reclassify(yyyymm=YM, db=seeded)
 
     assert got.unclassified == 0
     assert got.new_maps == 1
@@ -159,7 +160,7 @@ def test_reingest_keeps_manual_mapping(seeded):
     _ingest(seeded, [_line("9000010")])
     cl.put_overseas_mapping(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH, edits=[MapEdit(voucher_no="9000010", line_no=1, scope_key=pk)]
+            yyyymm=YM, edits=[MapEdit(voucher_no="9000010", line_no=1, scope_key=pk)]
         ),
         db=seeded,
     )
@@ -215,8 +216,7 @@ def test_transfer_removes_amount_from_this_account(seeded):
 
     cl.put_overseas_mapping(
         MapEditIn(
-            basis_year=YEAR,
-            basis_month=MONTH,
+            yyyymm=YM,
             edits=[MapEdit(voucher_no="9000040", line_no=1, transferred_to="dep")],
         ),
         db=seeded,
@@ -236,8 +236,7 @@ def test_cannot_both_exclude_and_assign_a_lab(seeded):
     with pytest.raises(HTTPException) as e:
         cl.put_overseas_mapping(
             MapEditIn(
-                basis_year=YEAR,
-                basis_month=MONTH,
+                yyyymm=YM,
                 edits=[MapEdit(voucher_no="9000050", line_no=1, scope_key=pk, excluded=True)],
             ),
             db=seeded,
@@ -253,12 +252,12 @@ def test_rematch_does_not_touch_manual_mapping(seeded):
     _ingest(seeded, [_line("9000060", text="알 수 없는 적요"), _line("9000061", text="알 수 없는 적요2")])
     cl.put_overseas_mapping(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH, edits=[MapEdit(voucher_no="9000060", line_no=1, scope_key=pk)]
+            yyyymm=YM, edits=[MapEdit(voucher_no="9000060", line_no=1, scope_key=pk)]
         ),
         db=seeded,
     )
 
-    cl.rematch_overseas(basis_year=YEAR, basis_month=MONTH, db=seeded)
+    cl.rematch_overseas(yyyymm=YM, db=seeded)
     got = _mapping(seeded)
 
     assert _map_of(got, "9000060").scope_key == pk  # 사람 판단 유지
@@ -279,7 +278,7 @@ def test_approved_rule_applies_to_this_month_but_not_over_manual_edits(seeded):
     )
     cl.put_overseas_mapping(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH, edits=[MapEdit(voucher_no="9000071", line_no=1, scope_key="")]
+            yyyymm=YM, edits=[MapEdit(voucher_no="9000071", line_no=1, scope_key="")]
         ),
         db=seeded,
     )
@@ -290,8 +289,7 @@ def test_approved_rule_applies_to_this_month_but_not_over_manual_edits(seeded):
             match_value="이노와이어리스",
             scope_key=pk,
             hit_count=3,
-            apply_basis_year=YEAR,
-            apply_basis_month=MONTH,
+            apply_yyyymm=YM,
         ),
         db=seeded,
     )
@@ -320,8 +318,7 @@ def test_deleting_a_rule_keeps_mappings_it_already_made(seeded):
             match_field="vendor",
             match_value="큐알티",
             scope_key=pk,
-            apply_basis_year=YEAR,
-            apply_basis_month=MONTH,
+            apply_yyyymm=YM,
         ),
         db=seeded,
     )
@@ -340,7 +337,7 @@ def test_first_done_sets_variance_first_tab_but_not_account_done(seeded):
     _ingest(seeded, [_line("9000090")])
 
     got = cl.put_stage(
-        StageIn(basis_year=YEAR, basis_month=MONTH, mapping_done=True, note="미매핑 0건"), db=seeded
+        StageIn(yyyymm=YM, mapping_done=True, note="미매핑 0건"), db=seeded
     )
 
     assert got.mapping_done is True and got.first_done_at
@@ -350,8 +347,7 @@ def test_first_done_sets_variance_first_tab_but_not_account_done(seeded):
     stage = seeded.scalar(
         select(CloseAccountStage).where(
             CloseAccountStage.account_key == "overseas",
-            CloseAccountStage.basis_year == YEAR,
-            CloseAccountStage.basis_month == MONTH,
+            CloseAccountStage.yyyymm == YM,
         )
     )
     assert stage.mapping_done is True
@@ -361,19 +357,18 @@ def test_undo_first_done_is_blocked_while_first_is_locked(seeded):
     """[1차 고정] 상태에서 1차 완료를 되돌리면 이미 보고한 1차 값의 근거가 사라진다 — 고정을 먼저
     해제하게 막는다."""
     _ingest(seeded, [_line("9000091")])
-    cl.put_stage(StageIn(basis_year=YEAR, basis_month=MONTH, mapping_done=True), db=seeded)
+    cl.put_stage(StageIn(yyyymm=YM, mapping_done=True), db=seeded)
     stage = seeded.scalar(
         select(CloseAccountStage).where(
             CloseAccountStage.account_key == "overseas",
-            CloseAccountStage.basis_year == YEAR,
-            CloseAccountStage.basis_month == MONTH,
+            CloseAccountStage.yyyymm == YM,
         )
     )
     stage.first_locked = True
     seeded.flush()
 
     with pytest.raises(HTTPException) as e:
-        cl.put_stage(StageIn(basis_year=YEAR, basis_month=MONTH, mapping_done=False), db=seeded)
+        cl.put_stage(StageIn(yyyymm=YM, mapping_done=False), db=seeded)
 
     assert e.value.status_code == 409
 
@@ -383,7 +378,7 @@ def test_stage_list_counts_unmapped_vouchers(seeded):
     표가 된다."""
     _ingest(seeded, [_line("9000100", text="알 수 없는 적요"), _line("9000101", text="알 수 없는 적요2")])
 
-    row = next(r for r in cl.list_stages(basis_year=YEAR, basis_month=MONTH, db=seeded) if r.account_key == "overseas")
+    row = next(r for r in cl.list_stages(yyyymm=YM, db=seeded) if r.account_key == "overseas")
 
     assert row.voucher_count == 2
     assert row.unmapped_count == 2
@@ -396,7 +391,7 @@ def test_amounts_are_never_changed_by_mapping(seeded):
     _ingest(seeded, [_line("9000110", krw_amount=1_234_567, fc_amount=1_000, currency="USD")])
     cl.put_overseas_mapping(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH, edits=[MapEdit(voucher_no="9000110", line_no=1, scope_key=pk)]
+            yyyymm=YM, edits=[MapEdit(voucher_no="9000110", line_no=1, scope_key=pk)]
         ),
         db=seeded,
     )
@@ -439,7 +434,7 @@ def test_assignment_rule_matches_by_prefix(seeded):
         MatchRuleIn(
             account_key="overseas", match_field="assignment", match_value="CP-",
             match_op="starts_with", scope_key="CP",
-            apply_basis_year=YEAR, apply_basis_month=MONTH,
+            apply_yyyymm=YM,
         ),
         db=db,
     )
@@ -480,7 +475,7 @@ def _corrections(db, vendor, scope, times=RULE_MIN_HITS):
     _ingest(db, lines)
     cl.put_overseas_mapping(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH,
+            yyyymm=YM,
             edits=[MapEdit(voucher_no=f"77{i:02d}", line_no=1, scope_key=scope) for i in range(times)],
         ),
         db=db,
@@ -531,7 +526,7 @@ def test_server_converts_blank_krw_with_fx_table(seeded):
     """원화 금액이 비어 온 외화 전표는 서버가 전기월 실적 평균 환율로 환산한다. 그 달 환율이 없으면 0으로 두고 알린다."""
     from app.shared.models.fx import FxRate
 
-    seeded.add(FxRate(year_month="2099-03", currency_code="USD", kind="actual_avg", rate=1300.0))
+    seeded.add(FxRate(yyyymm=209903, currency_code="USD", kind="actual_avg", rate=1300.0))
     seeded.flush()
     res = _ingest(seeded, [
         _line("9000901", currency="USD", fc_amount=10, krw_amount=0, posted_on="2099-03-15"),

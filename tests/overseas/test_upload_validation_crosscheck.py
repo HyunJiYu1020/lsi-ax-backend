@@ -39,7 +39,7 @@ def cost_sheet(name, rows):
     return {"name": name, "aoa": [["", "TEST Expense Report (Unit : K$)"], HDR] + rows}
 
 
-def run_js(sheets, file="해외연구소_SIRC_M2611A.xlsx", lab="SIRC", basis="2026-11",
+def run_js(sheets, file="해외연구소_SIRC_202611.xlsx", lab="SIRC", basis="2026-11",
            pastes=None, text=None, form=None):
     """text를 주면 **텍스트 파일 원문**을 넣는 길이다(구분자로 블록을 쪼개는 ovTxtSheets를 지난다)
     — test_upload_txt_blocks.py가 쓴다. sheets(표)로 미리 만들어 넣으면 쪼개지는 자리를 못 본다."""
@@ -215,7 +215,7 @@ def test_part_sheets_are_summed_for_the_analysis_cost_comparison():
     ]
     r = run_js(
         [cost_sheet("CPU", one), cost_sheet("GPU", one), cost_sheet("Format", both), rsn],
-        file="해외연구소_업로드양식_SARC_M2611A.xlsx", lab="SARC",
+        file="해외연구소_업로드양식_SARC_202611.xlsx", lab="SARC",
     )
     payload = lab_card(r)["payload"]
     # CPU 10 + GPU 10 = 20K$. Format(총계 20K$)까지 더했다면 40K$가 된다.
@@ -246,7 +246,7 @@ def test_one_file_with_part_sheets_makes_one_card_per_slot():
     r = run_js(
         [cost_sheet("CPU", BLANK_AND_ZERO), cost_sheet("GPU", BLANK_AND_ZERO),
          cost_sheet("Format", BLANK_AND_ZERO)],
-        file="해외연구소_업로드양식_SARC_M2611A.xlsx", lab="SARC",
+        file="해외연구소_업로드양식_SARC_202611.xlsx", lab="SARC",
     )
     assert [p["pk"] for p in r["pends"]] == ["SARC:CPU", "SARC:GPU", "SARC:TOTAL"]
     assert [p["sheet"] for p in r["pends"]] == ["CPU", "GPU", "Format"]
@@ -267,7 +267,7 @@ def test_analysis_and_outsourcing_get_their_own_card():
     r = run_js(
         [cost_sheet("CPU", BLANK_AND_ZERO), cost_sheet("GPU", BLANK_AND_ZERO),
          cost_sheet("Format", BLANK_AND_ZERO), rsn],
-        file="해외연구소_업로드양식_SARC_M2611A.xlsx", lab="SARC",
+        file="해외연구소_업로드양식_SARC_202611.xlsx", lab="SARC",
     )
     assert [p["pk"] for p in r["pends"]] == ["SARC:CPU", "SARC:GPU", "SARC:TOTAL", "SARC"]
     assert [p["has_rsn"] for p in r["pends"]] == [False, False, False, True]
@@ -285,7 +285,7 @@ def test_preview_modal_renders_for_every_tab_shape():
 def test_extra_rows_keep_the_cost_element_from_the_file():
     """계정 목록에 없는 행도 파일의 Cost Element(영문명)를 들고 온다.
 
-    고정 계정 45행은 영문명을 OV_EL에서 꺼내 쓰지만 추가 행은 파일에 적혀 온 글자뿐이다 —
+    고정 계정 46행은 영문명을 OV_EL에서 꺼내 쓰지만 추가 행은 파일에 적혀 온 글자뿐이다 —
     파싱이 그걸 흘리면 취합 표의 Cost Element 칸이 **빈 입력창**으로 남고(추가 행만 입력창이다),
     열 제목 placeholder가 셀 안에 보여서 그 줄만 깨진 것처럼 읽힌다.
     """
@@ -334,10 +334,10 @@ def test_excel_workbook_still_reports_missing_part_sheets():
     """
     r = run_js(
         [cost_sheet("CPU", BLANK_AND_ZERO), RSN_SHEET],
-        file="해외연구소_업로드양식_SARC_M2611A.xlsx", lab="SARC",
+        file="해외연구소_업로드양식_SARC_202611.xlsx", lab="SARC",
     )
     lost = [x for p in r["pends"] for x in p["lost"]]
-    assert any("GPU" in x for x in lost) and any("Format" in x for x in lost), lost
+    assert any("GPU" in x for x in lost) and any("TOTAL" in x for x in lost), lost
 
 
 # ---------- 탭 구분 원문 (엑셀 Ctrl+C 클립보드 · 엑셀이 저장한 .txt가 같은 모양이다) ----------
@@ -368,7 +368,7 @@ def test_excel_clipboard_keeps_thousand_separated_amounts_in_one_cell():
         ["(상여)", "Bonus (MBO etc)", "(50)"] + ["50"] * 11 + [""] * 5,
         ["(복리후생)", "Welfare, Health Insurance", "10", "", "0"] + ["10"] * 9 + [""] * 5,
     ])
-    r = run_js([], file="해외연구소_SARC_M2611A.txt", lab="SARC",
+    r = run_js([], file="해외연구소_SARC_202611.txt", lab="SARC",
                pastes=[{"name": "CPU", "text": text}])
     vals = cost_card(r)["payload"]["vals"]
     # 저장 단위는 $다(양식 K$ × 1000) — chat.py _to_stored_dollar와 같은 기준.

@@ -8,10 +8,12 @@
 여기서 고정하는 것 셋:
   - A에서 만든 행이 B 표에도 뜬다. 값은 **빈칸**이다 — 0을 넣으면 "0으로 보고했다"가 되어
     미제출과 구분이 사라진다(공통 RULE: 빈칸 ≠ 0).
-  - 표에는 ✕도 자리 이름도 없다. 자리는 끌어다 놓은 위치가 정하고(ovOrderMove), 삭제·숨김은
-    AI 챗봇이 맡는다 — 화면에 입력 위젯이 늘어날수록 구분 칸이 좁아져 서로를 가린다.
+  - 보는 표에는 ✕도 자리 이름도 없다. 자리는 끌어다 놓은 위치가 정하고(ovOrderMove), 삭제는 [수정] 중에만
+    ✕로, 숨김은 AI 챗봇이 맡는다 — 화면에 입력 위젯이 늘어날수록 구분 칸이 좁아져 서로를 가린다.
   - 묶는 기준은 **행 이름**이다. row_key는 연구소마다 제각각이라(cloud_fee_sarc_cpu ·
     ux_cloudfee) 공통 식별자가 못 된다 — 총계 탭(ovCustRowsAgg)과 같은 기준이다.
+
+하네스는 PUT /extra-rows로 원본에 한 줄 넣고 원본 표를 본다.
 
 돌아가는 조건(없으면 스킵): node + playwright, frontend-html/shared/core.js, 로컬 Postgres.
 """
@@ -59,7 +61,8 @@ def result(backend):  # noqa: F811
 
 
 def test_the_row_is_saved_where_it_was_made(result):
-    """만든 연구소(SARC CPU)에는 적은 금액이 그대로 들어간다."""
+    """넣은 연구소(SARC CPU)에는 넣은 금액이 그대로 보인다."""
+    assert result["put"] == 200, f"행을 넣지 못했다: {result['put']}"
     a = result["A"]
     assert len(a) == 1, f"만든 연구소에 행이 없다: {a}"
     assert a[0]["vals"][0] == "7", f"적은 금액이 안 들어갔다: {a[0]['vals']}"
@@ -75,14 +78,24 @@ def test_other_labs_get_the_same_row_but_empty(result):
 
 
 def test_the_grid_has_no_delete_or_anchor_widgets(result):
-    """표에는 ✕도 '참고'도 자리 이름도 없다 — 자리는 끌어다 놓은 위치가 정하고,
-    삭제·숨김은 AI 챗봇(delete_extra_row · 행 숨김 도구)이 맡는다."""
-    assert not result["B"][0]["hasX"], "표에 ✕가 남아 있다 — 삭제는 챗봇 몫으로 옮겼다"
+    """보는 표에는 ✕도 '참고'도 자리 이름도 없다 — 자리는 끌어다 놓은 위치가 정하고,
+    삭제 ✕는 [수정] 중에만 나온다."""
+    assert not result["B"][0]["hasX"], "보는 표에 ✕가 있다 — ✕는 [수정] 중에만 나와야 한다"
     assert result["B"][0]["anchor"] is None, (
         f"자리 이름이 표에 남아 있다: {result['B'][0]['anchor']}"
     )
 
 
+def test_scenarios_show_the_same_row_on_every_lab(result):
+    """시나리오를 골라도 같다 — 넣은 연구소에는 값이, 다른 연구소에는 같은 줄이 빈칸으로 선다.
+    연구소마다 줄이 다르면 집계 · 증감분석에서 그 줄을 연구소별로 맞대 볼 수 없다."""
+    assert result["scenario"] == 200, f"테스트용 시나리오를 만들지 못했다: {result['scenario']}"
+    assert len(result["scA"]) == 1 and result["scA"][0]["vals"][0] == "7", f"시나리오 표(SARC CPU): {result['scA']}"
+    assert len(result["scB"]) == 1, "시나리오 표(DSRA)에 그 줄이 없다 — 연구소마다 줄이 달라진다"
+    assert result["scB"][0]["vals"] == ["", "", ""], f"값이 없는 연구소에 0이 채워졌다: {result['scB'][0]['vals']}"
+
+
 def test_the_test_row_is_cleaned_up(result):
     """테스트가 만든 줄은 반드시 지우고 끝낸다 — 개발 DB에 남으면 다음 사람 화면에 보인다."""
     assert result["cleanup"] == 200, f"정리에 실패했다: {result['cleanup']}"
+    assert result["scCleanup"] == 200, f"테스트용 시나리오를 지우지 못했다: {result['scCleanup']}"

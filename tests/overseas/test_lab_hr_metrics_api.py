@@ -51,21 +51,21 @@ def test_code_numbering(db, labs):
     b = create_lab_hr_metric_version(_body("wage_rate", [(labs[0], 4.0)], name="2차", month=7), db=db)
     h = create_lab_hr_metric_version(_body("headcount", [(labs[0], 12)]), db=db)
     n = create_lab_hr_metric_version(_body("wage_rate", [(labs[0], 5.0)], name="내년", month=1, year=YEAR + 1), db=db)
-    assert (a.version_code, b.version_code) == ("V1", "V2")   # 같은 해에는 월이 달라도 차수가 오른다
-    assert h.version_code == "V1"                             # 구분마다 따로 센다
-    assert n.version_code == "V1"                             # 해가 바뀌면 다시 V1
+    assert (a.version_code, b.version_code) == ("V01", "V02")   # 같은 해에는 월이 달라도 차수가 오른다
+    assert h.version_code == "V01"                             # 구분마다 따로 센다
+    assert n.version_code == "V01"                             # 해가 바뀌면 다시 V01
     mine = [(v.year, v.version_code) for v in list_lab_hr_metrics("wage_rate", db=db) if v.year in (YEAR, YEAR + 1)]
-    assert mine == [(YEAR + 1, "V1"), (YEAR, "V2"), (YEAR, "V1")]  # 최근 버전이 앞
-    # 같은 V1이라도 연도 · 구분으로 갈린다 — 한쪽을 고쳐도 다른 쪽은 그대로.
-    save_lab_hr_metric_version("wage_rate", YEAR + 1, "V1", _body("wage_rate", [(labs[0], 9.0)], name="내년", month=1, year=YEAR + 1), db=db)
-    assert [v.rows[0].cur_year for v in list_lab_hr_metrics("wage_rate", db=db) if (v.year, v.version_code) == (YEAR, "V1")] == [3.5]
+    assert mine == [(YEAR + 1, "V01"), (YEAR, "V02"), (YEAR, "V01")]  # 최근 버전이 앞
+    # 같은 V01이라도 연도 · 구분으로 갈린다 — 한쪽을 고쳐도 다른 쪽은 그대로.
+    save_lab_hr_metric_version("wage_rate", YEAR + 1, "V01", _body("wage_rate", [(labs[0], 9.0)], name="내년", month=1, year=YEAR + 1), db=db)
+    assert [v.rows[0].cur_year for v in list_lab_hr_metrics("wage_rate", db=db) if (v.year, v.version_code) == (YEAR, "V01")] == [3.5]
 
 
 def test_seq_sorts_numerically_and_reuses_last(db, labs):
     for i in range(10):
         create_lab_hr_metric_version(_body("headcount", [(labs[0], i)], name=f"{i + 1}차"), db=db)
     codes = [v.version_code for v in list_lab_hr_metrics("headcount", db=db) if v.year == YEAR]
-    assert codes[:2] == ["V10", "V9"]  # 글자 순이면 V9가 V10보다 앞에 온다
+    assert codes[:2] == ["V10", "V09"]  # 최근 차수가 앞
     delete_lab_hr_metric_version("headcount", YEAR, "V10", db=db)
     assert create_lab_hr_metric_version(_body("headcount", [(labs[0], 1)]), db=db).version_code == "V10"
 

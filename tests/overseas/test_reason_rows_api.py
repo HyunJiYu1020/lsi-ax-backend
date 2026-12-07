@@ -33,7 +33,7 @@ BASIS_YEAR = 2026
 BASIS_MONTH = 9
 # 증감사유는 "어느 달 회신인지"(yyyymm)를 들고 다닌다 — 없으면 400이다.
 YM = BASIS_YEAR * 100 + BASIS_MONTH
-VER = "forecast"   # version은 cost_entries와 같은 값만 받는다(forecast|actual)
+VER = "forecast"   # version_type은 cost_entries와 같은 값만 받는다(forecast|actual)
 
 
 @pytest.fixture
@@ -46,7 +46,7 @@ def lab_code(db) -> str:
 
 def _row(lab: str, cat: str, remark: str = "사유", block: str = "y") -> ReasonRow:
     return ReasonRow(
-        lab_code=lab, version=VER, yyyymm=YM, category_key=cat, block=block, mon_label="",
+        lab_code=lab, version_type=VER, yyyymm=YM, category_key=cat, block=block, mon_label="",
         plan_value=10, prev_value=20, cur_value=30, diff_plan=20, diff_prev=10,
         remark_plan=remark, remark_prev=remark, prev_label="M2608A", cur_label="M2609A",
         source_file="r.xlsx",
@@ -58,7 +58,7 @@ def _stored(db, lab: str) -> dict[tuple[str, str], str]:
         (r.category_key, r.block): r.remark_plan
         for r in db.scalars(
             select(OverseasReasonRow).where(
-                OverseasReasonRow.lab_code == lab, OverseasReasonRow.version == VER
+                OverseasReasonRow.lab_code == lab, OverseasReasonRow.version_type == VER
             )
         )
     }
@@ -118,7 +118,7 @@ def test_matches_the_bulk_state_path(db, lab_code):
     save_reason_rows(body=ReasonRowsIn(rows=rows), db=db)
     via_api = _stored(db, lab_code)
 
-    state = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    state = get_overseas_state(db=db)
     state.reason = rows
     save_overseas_state(state=state, db=db)
 
@@ -133,7 +133,7 @@ def test_unknown_lab_is_rejected(db):
 
 
 def test_stale_token_is_rejected(db, lab_code):
-    stale = get_overseas_state(basis_year=BASIS_YEAR, db=db).state_token
+    stale = get_overseas_state(db=db).state_token
     save_reason_rows(body=ReasonRowsIn(rows=[_row(lab_code, "sal")]), db=db)  # 토큰이 낡는다
 
     with pytest.raises(HTTPException) as e:

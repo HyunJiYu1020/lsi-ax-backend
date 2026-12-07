@@ -7,20 +7,28 @@
 필요" 표시가 아무 근거 없이 켜진다.
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ReasonKey(BaseModel):
     """사유 한 칸의 자리. 화면의 "어느 계정 · 어느 버전 · 어떤 비교 기준 · 어느 기간 · 어느 묶음"이다."""
 
     account_key: str
-    basis_year: int = Field(ge=2000, le=2099)
-    basis_month: int = Field(ge=1, le=12)
-    kind: str = "forecast"  # forecast(속보) | actual(실적)
+    yyyymm: int = Field(ge=200001, le=209912)  # 편성 기준연월 YYYYMM(202609). 경영계획은 계획 연도*100+1(202701)
+    version_type: str = "forecast"  # forecast(속보) | actual(실적) | plan(경영계획)
+    # 경영계획 차수(P00 · P02 — management_plan_versions.version_code). 속보·실적은 빈 문자열, 경영계획은 필수.
+    version_code: str = ""
     stage: str = ""  # 실적 1차/2차 구분. 속보는 빈 문자열
     base_version: str = "prev"  # prev(전실행) | prior(전년) | plan(경영계획)
     period: str = "y"  # y(연간) | q1~q4 | m1~m12
     scope: str = "ALL"  # 계정 안의 범위(해외연구소는 연구소, 다른 계정은 "ALL" 또는 부서·계약 키)
+
+    @field_validator("yyyymm")
+    @classmethod
+    def _month_in_range(cls, v: int) -> int:
+        if not 1 <= v % 100 <= 12:
+            raise ValueError("yyyymm의 월 자리는 01~12여야 한다")
+        return v
 
 
 class ReasonRow(BaseModel):

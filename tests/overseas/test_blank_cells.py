@@ -20,7 +20,7 @@ def _entry(db, scope: str, category: str) -> CostEntry:
         select(CostEntry).where(
             CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.yyyymm == TEST_YM,
-            CostEntry.version == "forecast",
+            CostEntry.version_type == "forecast",
             CostEntry.scope_code == scope,
             CostEntry.category_code == category,
         )

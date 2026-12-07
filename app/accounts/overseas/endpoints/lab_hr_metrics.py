@@ -4,7 +4,7 @@
 "버전 목록"을 따로 저장하지 않고 행을 묶어서 만든다. 저장은 버전 통째로 받는다 — 엑셀을 붙여넣으면
 행이 한꺼번에 바뀌므로 칸 단위 PATCH보다 그 편이 화면과 어긋날 일이 적다.
 
-버전코드는 차수 "V1", "V2" …다. 구분 · 연도마다 따로 세고, 해가 바뀌면 V1부터 다시 센다. 그래서 버전코드
+버전코드는 차수 "V01", "V02" … "V99"다(시나리오 SV01과 같은 두 자리 — 글자 순 정렬이 차수 순과 같다). 구분 · 연도마다 따로 세고, 해가 바뀌면 V01부터 다시 센다. 그래서 버전코드
 하나만으로는 버전이 정해지지 않고 경로도 /{category}/{year}/{version_code}로 받는다.
 """
 
@@ -24,7 +24,8 @@ from app.shared.models.system import CommonCode
 
 router = APIRouter()
 
-_CODE = re.compile(r"^V(\d+)$")
+_CODE = re.compile(r"^V(0[1-9]|[1-9][0-9])$")
+_V_MAX = 99
 # 값 열(화면 표의 전년도 · 경영계획 · 당해년도).
 VALUE_COLS = ("prev_year", "plan", "cur_year")
 
@@ -92,14 +93,17 @@ def _seq(code: str) -> int:
 
 
 def _next_code(db: Session, category: str, year: int) -> str:
-    """그 구분 · 연도의 가장 큰 차수 + 1. 해가 바뀌면 그 연도에 행이 없으니 V1부터 시작한다.
+    """그 구분 · 연도의 가장 큰 차수 + 1. 해가 바뀌면 그 연도에 행이 없으니 V01부터 시작한다. V99까지.
     마지막 차수를 지우면 그 번호를 다시 쓴다(중간 차수를 지운 빈 번호는 그대로 둔다)."""
     used = db.scalars(
         select(OverseasLabHrMetric.version_code)
         .where(OverseasLabHrMetric.category == category, OverseasLabHrMetric.year == year)
         .distinct()
     )
-    return f"V{max((_seq(c) for c in used), default=0) + 1}"
+    n = max((_seq(c) for c in used), default=0) + 1
+    if n > _V_MAX:
+        raise HTTPException(status_code=400, detail=f"버전은 한 해에 V{_V_MAX:02d}까지 만들 수 있습니다.")
+    return f"V{n:02d}"
 
 
 def _versions(rows: list[OverseasLabHrMetric], current: int) -> list[LabHrMetricVersionOut]:
@@ -117,13 +121,11 @@ def _versions(rows: list[OverseasLabHrMetric], current: int) -> list[LabHrMetric
                 category=rs[0].category, year=rs[0].year, yyyymm=rs[0].yyyymm, month=rs[0].yyyymm % 100,
                 editable=rs[0].yyyymm == current,
                 version_code=code, version_name=rs[0].version_name,
-                created_at=first.created_at, created_by_id=first.created_by_id,
-                updated_at=last.updated_at, updated_by_id=last.updated_by_id,
+                created_at=first.created_at, updated_at=last.updated_at,
                 rows=[
                     LabHrMetricRowOut(
                         lab_name=r.lab_name, **v,
-                        created_at=r.created_at, created_by_id=r.created_by_id,
-                        updated_at=r.updated_at, updated_by_id=r.updated_by_id,
+                        created_at=r.created_at, updated_at=r.updated_at,
                     )
                     for r, v in zip(rs, vals)
                 ],
@@ -152,7 +154,7 @@ def _read(db: Session, category: str, year: int | None = None, version_code: str
 
 @router.get("/overseas/lab-hr-metrics", response_model=list[LabHrMetricVersionOut])
 def list_lab_hr_metrics(
-    category: str, as_of: str | None = None, db: Session = Depends(get_db)
+    category: str, as_of: int | None = None, db: Session = Depends(get_db)
 ) -> list[LabHrMetricVersionOut]:
     """구분(wage_rate | headcount)의 버전 목록 — 최근 버전이 앞이고, 각 버전에 연구소별 행이 붙는다.
 
@@ -165,9 +167,9 @@ def list_lab_hr_metrics(
 
 @router.post("/overseas/lab-hr-metrics", response_model=LabHrMetricVersionOut)
 def create_lab_hr_metric_version(body: LabHrMetricVersionIn, db: Session = Depends(get_db)) -> LabHrMetricVersionOut:
-    """[버전추가] — 버전코드(차수 V1, V2 …)는 서버가 그 구분 · 연도 안에서 매긴다."""
+    """[버전추가] — 버전코드(차수 V01, V02 …)는 서버가 그 구분 · 연도 안에서 매긴다."""
     _check_body(db, body)
-    ym = edit_month(db, body.yyyymm)
+    ym = edit_month(db)
     code = _next_code(db, body.category, body.year)
     for i, r in enumerate(body.rows):
         db.add(
@@ -189,7 +191,7 @@ def save_lab_hr_metric_version(
     안 바뀐 행은 수정일시도 안 움직인다), 빠진 연구소 행은 지우고, 새 연구소는 넣는다. 행 순서는
     받은 순서다."""
     _check_body(db, body)
-    # 구분 · 연도는 차수를 매긴 기준이라 바꿀 수 없다 — 바꾸면 그 해의 V1이 둘이 될 수 있다.
+    # 구분 · 연도는 차수를 매긴 기준이라 바꿀 수 없다 — 바꾸면 그 해의 V01이 둘이 될 수 있다.
     if body.category != category or body.year != year:
         raise HTTPException(status_code=400, detail="버전의 구분 · 연도는 바꿀 수 없습니다.")
     existing = {

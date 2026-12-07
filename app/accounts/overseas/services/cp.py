@@ -12,10 +12,7 @@
 연구소 기준정보(lab_views)와 같은 규칙으로, 버전이 보는 시점의 세트를 읽는다 — 9월에 바꾸면
 9월 이후 버전만 새 계약액으로 계산되고 8월 이하 버전은 바뀌기 전 값 그대로다.
 
-차수(version)는 그 세트에 붙은 이름이다 — 계산에 쓰이지 않는다. 집계는 지금도 yyyymm만
-보고 세트를 고르고, 차수는 사람이 "6월부터 2차"라고 부를 수 있게 해 준다. 같은 달에 두 번 올리면
-새 차수가 생기지 않고 그 달 차수를 덮는다(차수 ↔ 적용 시점 1:1). 그래서 오타를 고쳐 다시 올려도
-차수 번호가 부풀지 않는다.
+같은 달에 두 번 올리면 그 달 세트를 덮는다 — 세트는 적용 시점(yyyymm) 하나로만 구분한다.
 
 읽는 입구는 cp_rows_at() 하나이고 as_of가 **필수**다. 기본값을 "지금 값"으로 두면 호출부 하나만
 빼먹어도 그 화면만 조용히 소급되는데, 소급은 숫자가 틀리는 게 아니라 "과거 보고서가 달라지는"
@@ -27,12 +24,14 @@ from sqlalchemy import delete, func, insert, select
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.models import CP_EPOCH, OverseasCpRate, OverseasCpRow
-from app.accounts.overseas.schemas import CpContractOut, CpContractPoc, CpRow, CpVersionOut, CpVersionsOut
-from app.accounts.overseas.services.labs import current_basis_yyyymm, to_yyyymm, ym_label
+from app.accounts.overseas.schemas import CpContractOut, CpContractPoc, CpRow
+from app.accounts.overseas.services.labs import to_yyyymm, ym_label
 
 # 저장한 세트 안에서의 행 순서. 연도 단위로 전체를 지우고 다시 넣는 경로라, 순서를 고정하지 않으면
 # POC·직급 표가 저장할 때마다 섞인다(증감사유와 같은 이유).
-_ROW_ORDER = (OverseasCpRow.year, OverseasCpRow.poc_type, OverseasCpRow.poc_proj, OverseasCpRow.title)
+# 계약서에 적힌 순서(POC · 직급 행) — 저장할 때 표 순서대로 한 번에 넣어서 id 순서가 곧 파일 순서다.
+# 금액만 바꾸는 저장(PUT /cp-contract-amount)도 이 순서로 읽어 다시 넣으므로 순서가 유지된다.
+_ROW_ORDER = (OverseasCpRow.year, OverseasCpRow.id)
 
 
 def fold_pocs(rows: list) -> dict[tuple[str, str], object]:
@@ -46,7 +45,7 @@ def fold_pocs(rows: list) -> dict[tuple[str, str], object]:
     "집계가 읽는 값"과 "가드가 비교한 값"이 전부 달라진다.
 
     CpRow(들어온 요청)와 OverseasCpRow(저장된 행) 둘 다 받는다 — 필드 이름이 같다. "첫 행"은
-    넘어온 순서의 첫 행이다: 저장된 행을 읽을 때는 _ROW_ORDER(직급명 순), 업로드 검증 때는 엑셀
+    넘어온 순서의 첫 행이다: 저장된 행을 읽을 때는 _ROW_ORDER(파일 순서), 업로드 검증 때는 엑셀
     행 순서가 된다.
     """
     out: dict[tuple[str, str], object] = {}
@@ -55,21 +54,31 @@ def fold_pocs(rows: list) -> dict[tuple[str, str], object]:
     return out
 
 
-def prev_yyyymm(ym: int) -> int:
-    """YYYYMM의 한 달 전. 차수의 적용 끝월(= 다음 차수 시작월의 전달)을 만들 때 쓴다."""
-    year, month = divmod(ym, 100)
-    return (year - 1) * 100 + 12 if month == 1 else year * 100 + month - 1
-
-
-def effective_set_at(db: Session, year: str, as_of: int | str) -> int | None:
+def effective_set_at(db: Session, year: str, as_of: int) -> int | None:
     """그 시점(YYYYMM)에 유효한 세트의 yyyymm. 그 시점 이전에 올라온 계약이 없으면 None."""
     return db.scalar(
         select(func.max(OverseasCpRow.yyyymm)).where(OverseasCpRow.year == year, OverseasCpRow.yyyymm <= to_yyyymm(as_of))
     )
 
 
-def cp_rows_at(db: Session, year: int | str, as_of: int | str) -> list[OverseasCpRow]:
-    """as_of(YYYYMM · "YYYY-MM") 시점의 CP 계약 행 집합. 그 시점 이하 가장 최근 세트를 통째로 돌려준다.
+def contract_years_at(db: Session, as_of: int) -> list[str]:
+    """그 시점(YYYYMM)까지 계약이 저장돼 있는 계약 연도들(오름차순).
+
+    계약 연도와 저장한 달은 서로 다른 축이다 — 2026년 10월에 2027년 계약을 올리면 계약 연도는 2027,
+    저장한 달은 202610이다. 그래서 "어느 해 계약이 있나"는 조회 달의 연도만으로는 알 수 없고 이
+    목록으로 본다(CP 계약 화면의 연도 칩)."""
+    return list(
+        db.scalars(
+            select(OverseasCpRow.year)
+            .where(OverseasCpRow.yyyymm <= to_yyyymm(as_of))
+            .distinct()
+            .order_by(OverseasCpRow.year)
+        )
+    )
+
+
+def cp_rows_at(db: Session, year: int | str, as_of: int) -> list[OverseasCpRow]:
+    """as_of(YYYYMM) 시점의 CP 계약 행 집합. 그 시점 이하 가장 최근 세트를 통째로 돌려준다.
 
     as_of는 버전의 기준연월이다 — 그 버전을 열었을 때 보여야 하는 계약이 무엇인지를 정한다.
     해당 시점에 올라온 계약이 없으면 빈 목록이다(= 그 버전에서는 CP 정산 칸이 빈칸)."""
@@ -83,110 +92,6 @@ def cp_rows_at(db: Session, year: int | str, as_of: int | str) -> list[OverseasC
             .where(OverseasCpRow.year == year_key, OverseasCpRow.yyyymm == set_ym)
             .order_by(*_ROW_ORDER)
         )
-    )
-
-
-def cp_rows_of_version(db: Session, year: int | str, version: int) -> list[OverseasCpRow]:
-    """그 차수의 CP 계약 행 집합. 없으면 빈 목록.
-
-    cp_rows_at과 나란히 두는 이유: 계산은 **시점으로** 세트를 고르고(cp_rows_at), 사람은 **차수로**
-    고른다(이 함수). 같은 세트를 두 방향에서 찾는 것이고, 계산 경로가 차수를 쓰는 일은 없다 —
-    차수로 읽는 건 화면의 과거 차수 조회뿐이다."""
-    year_key = f"{int(year):04d}"
-    return list(
-        db.scalars(
-            select(OverseasCpRow)
-            .where(OverseasCpRow.year == year_key, OverseasCpRow.version == version)
-            .order_by(*_ROW_ORDER)
-        )
-    )
-
-
-def next_version(db: Session, year: str, yyyymm: int) -> int:
-    """이 적용 시점에 저장할 차수.
-
-    그 달 세트가 이미 있으면 **그 차수를 그대로** 쓴다(= 덮어쓰기). 없으면 그 해의 마지막 차수 + 1.
-
-    왜 같은 달 재업로드가 새 차수를 만들지 않나: 차수는 "6월부터 2차"처럼 적용 시점과 짝지어
-    불리는 이름이다. 오타를 고쳐 다시 올린 것까지 차수가 되면 같은 달에 2·3·4차가 생겨서 그 이름이
-    가리키는 시점이 하나로 정해지지 않는다(모델의 uq_overseas_cp_rows_version_key가 그 상태를
-    아예 막는다).
-
-    뒤늦게 **과거 달** 세트를 끼워 넣으면 차수 번호와 적용 순서가 어긋날 수 있다(1차 1월 · 2차
-    6월에 3월을 넣으면 3차가 1차와 2차 사이에 적용된다). 그걸 막으려 번호를 다시 매기지는 않는다 —
-    이미 "2차"로 불린 세트가 "3차"가 되면 사람이 부르던 이름과 화면이 갈린다. 그래서 차수는 올라온
-    순서로 두고, 화면 목록은 적용 시점 순으로 보여 준다(cp_versions)."""
-    existing = db.scalar(
-        select(OverseasCpRow.version)
-        .where(OverseasCpRow.year == year, OverseasCpRow.yyyymm == yyyymm)
-        .limit(1)
-    )
-    if existing is not None:
-        return existing
-    last = db.scalar(select(func.max(OverseasCpRow.version)).where(OverseasCpRow.year == year))
-    return (last or 0) + 1
-
-
-def cp_versions(db: Session, year: int | str) -> CpVersionsOut:
-    """그 해 CP 계약 차수 목록 — 화면의 차수 select를 그대로 채울 수 있는 형태.
-
-    적용 시점 오름차순이다(차수 번호 순이 아니다). 각 차수의 적용 범위는 "자기 시작월부터 다음
-    차수 시작월의 전달까지"이고, 가장 나중 차수는 끝이 없다 — 이게 "6월에 2차를 올렸으니 1~5월은
-    1차로 계산된다"를 화면에서 바로 읽게 해 주는 값이다. 범위를 서버가 내려주는 이유는 계산이
-    실제로 이 규칙으로 돌기 때문이다(effective_set_at): 화면이 번호에서 범위를 되짚으면 두 벌이 된다.
-    """
-    year_int = int(year)
-    year_key = f"{year_int:04d}"
-    rows = list(
-        db.scalars(select(OverseasCpRow).where(OverseasCpRow.year == year_key).order_by(*_ROW_ORDER))
-    )
-    sets: dict[int, list[OverseasCpRow]] = {}
-    for r in rows:
-        sets.setdefault(r.yyyymm, []).append(r)
-
-    basis_ym = current_basis_yyyymm(db)
-    current_ef = effective_set_at(db, year_key, basis_ym)
-    order = sorted(sets)
-    out: list[CpVersionOut] = []
-    for i, ef in enumerate(order):
-        set_rows = sets[ef]
-        heads = fold_pocs(set_rows)
-        total = sum(float(h.poc_total) for h in heads.values())
-        until = prev_yyyymm(order[i + 1]) if i + 1 < len(order) else None
-        since = "처음부터" if ef == CP_EPOCH else f"{ym_label(ef)}부터"
-        out.append(
-            CpVersionOut(
-                version=set_rows[0].version,
-                yyyymm=ef,
-                applies_until=until,
-                is_current=(ef == current_ef),
-                is_latest=(i == len(order) - 1),
-                poc_count=len(heads),
-                row_count=len(set_rows),
-                year_total=total,
-                source_file=set_rows[0].source_file or "",
-                uploaded_at=set_rows[0].uploaded_at.strftime("%Y.%m.%d %H:%M") if set_rows[0].uploaded_at else "",
-                label=(
-                    f"{set_rows[0].version}차 · {since}"
-                    + (f" {ym_label(until)}까지" if until else "")
-                    + f" · POC {len(heads)}개 · {total:,.0f}$"
-                ),
-            )
-        )
-    current = next((v.version for v in out if v.is_current), 0)
-    return CpVersionsOut(
-        year=year_int,
-        current_version=current,
-        latest_version=out[-1].version if out else 0,
-        current_yyyymm=basis_ym,
-        versions=out,
-        note=(
-            f"{year_int}년 CP 계약 차수 {len(out)}개. 지금 편성 중인 기준월({ym_label(basis_ym)})은 "
-            f"{current}차로 계산된다. 차수는 적용 시점에 붙은 이름이라, 어느 달이 어느 차수로 "
-            f"계산되는지는 각 차수의 적용 범위가 정한다."
-            if out
-            else f"{year_int}년 CP 계약이 아직 올라오지 않았다. 집계의 CP 정산 칸은 0이 아니라 빈칸이다."
-        ),
     )
 
 
@@ -265,16 +170,9 @@ def replace_cp_rows(db: Session, rows: list[CpRow], effective_from: int) -> int:
     계약이 사라진 뒤다). 깨진 세트는 400으로 멈추고 기존 계약은 그대로 남는다.
 
     commit은 하지 않는다 — 호출부가 다른 쓰기와 한 트랜잭션으로 묶을 수 있어야 한다.
-
-    차수(version)는 여기서 정한다 — 들어온 rows의 version은 무시한다. 부르는 쪽이 번호를 매기면
-    경로마다(전용 API · 일괄 저장 · 금액 변경) 다르게 셀 수 있고, 그러면 같은 달 재업로드가 한
-    경로에서만 새 차수를 만든다.
     """
     validate_cp_rows(rows)
     years = {r.year for r in rows}
-    # 차수는 연도마다 따로 센다(2026년 2차와 2027년 1차는 서로 무관하다). 지우기 **전에** 읽는다 —
-    # 같은 달 재업로드는 그 달 차수를 그대로 써야 하는데, 지운 뒤에는 그 번호를 알 길이 없다.
-    versions = {year: next_version(db, year, effective_from) for year in years}
     if years:
         db.execute(
             delete(OverseasCpRow).where(
@@ -286,7 +184,7 @@ def replace_cp_rows(db: Session, rows: list[CpRow], effective_from: int) -> int:
             insert(OverseasCpRow),
             [
                 {
-                    "year": r.year, "yyyymm": effective_from, "version": versions[r.year],
+                    "year": r.year, "yyyymm": effective_from,
                     "poc_type": r.poc_type, "poc_proj": r.poc_proj, "poc_desc": r.poc_desc,
                     "title": r.title, "dedicated": r.dedicated, "common": r.common, "man_month": r.man_month,
                     "cost_year": r.cost_year, "poc_cost_sum": r.poc_cost_sum, "poc_mm_sum": r.poc_mm_sum,
@@ -297,15 +195,15 @@ def replace_cp_rows(db: Session, rows: list[CpRow], effective_from: int) -> int:
             ],
         )
         for year in years:
-            carry_cp_rates(db, year, effective_from, versions[year])
+            carry_cp_rates(db, year, effective_from)
     return len(years)
 
 
-def carry_cp_rates(db: Session, year: str, effective_from: int, version: int) -> None:
+def carry_cp_rates(db: Session, year: str, effective_from: int) -> None:
     """그 세트에 ① 단가표가 없으면 바로 앞 세트의 단가표를 옮겨 붙인다.
 
     금액만 바꾸는 경로(cp-contract-amount)·행만 보내는 저장(cp-rows · state)은 단가표를 모른다.
-    새 달에 그 경로로 세트가 생기면 단가표 없는 차수가 되어, CP 계약 화면이 Cost Year를 다시
+    새 달에 그 경로로 세트가 생기면 단가표 없는 세트가 되어, CP 계약 화면이 Cost Year를 다시
     계산할 단가를 잃는다. 단가표를 직접 보내는 저장(cp-sheet)은 이 뒤에 자기 단가표로 덮는다."""
     has = db.scalar(
         select(func.count()).select_from(OverseasCpRate).where(
@@ -313,11 +211,6 @@ def carry_cp_rates(db: Session, year: str, effective_from: int, version: int) ->
         )
     )
     if has:
-        db.execute(
-            OverseasCpRate.__table__.update()
-            .where(OverseasCpRate.year == year, OverseasCpRate.yyyymm == effective_from)
-            .values(version=version)
-        )
         return
     prev_ef = db.scalar(
         select(func.max(OverseasCpRate.yyyymm)).where(
@@ -334,7 +227,7 @@ def carry_cp_rates(db: Session, year: str, effective_from: int, version: int) ->
             insert(OverseasCpRate),
             [
                 {
-                    "year": year, "yyyymm": effective_from, "version": version, "row_no": r.row_no,
+                    "year": year, "yyyymm": effective_from, "row_no": r.row_no,
                     "cl": r.cl, "labor_cost": r.labor_cost, "pm": r.pm, "labor": r.labor,
                 }
                 for r in src
@@ -373,8 +266,8 @@ def shrink_note(db: Session, rows: list[CpRow], effective_from: int) -> str | No
         # 행마다 반복 저장돼 있어 행마다 더하면 직급 수만큼 부풀려진다.
         #
         # 양쪽을 **같은 순서로** 세운 뒤에 접는다. fold_pocs는 POC의 첫 행을 대표로 쓰는데, 저장된
-        # 행은 직급명 순(_ROW_ORDER)으로 오고 들어온 행은 엑셀 행 순서로 온다 — 그냥 접으면 비교
-        # 두 쪽이 서로 다른 행을 대표로 본다. 반복값이 서로 같으면 결과가 같지만, 어긋나 있으면
+        # 행과 들어온 행은 각자 다른 파일의 순서로 온다 — 그냥 접으면 비교 두 쪽이 서로 다른 행을
+        # 대표로 본다. 반복값이 서로 같으면 결과가 같지만, 어긋나 있으면
         # "줄어들었나"가 어느 행이 먼저 왔는지로 정해져서 확인창이 뜰 때와 안 뜰 때가 갈린다.
         def fold(rs) -> tuple[int, int, float]:
             heads = fold_pocs(sorted(rs, key=lambda r: (r.poc_type, r.poc_proj, r.title)))
@@ -410,7 +303,7 @@ def guard_cp_shrink(db: Session, rows: list[CpRow], effective_from: int, confirm
 # 부풀려진다. 읽는 쪽이 전부 이 규칙을 다시 구현하면 한 군데만 고쳐지고 숫자가 갈린다.
 
 
-def contract_at(db: Session, year: int, as_of: str) -> CpContractOut:
+def contract_at(db: Session, year: int, as_of: int) -> CpContractOut:
     """그 버전 시점의 CP 계약 요약 — POC별 금액 + 연 합계 + 분기 하나치(연 ÷ 4).
 
     계약이 없으면 비어 있는 요약을 registered=False로 돌려준다(예외를 던지지 않는다) — 집계 화면은
@@ -434,8 +327,6 @@ def contract_at(db: Session, year: int, as_of: str) -> CpContractOut:
     return CpContractOut(
         year=year,
         registered=registered,
-        # 이 시점이 보는 세트의 차수. 세트 안의 모든 행이 같은 차수다(차수 ↔ 적용 시점 1:1).
-        version=rows[0].version if rows else 0,
         poc_count=len(pocs),
         year_total=year_total,
         year_labor=year_labor,
@@ -445,7 +336,7 @@ def contract_at(db: Session, year: int, as_of: str) -> CpContractOut:
         uploaded_at=uploaded_at,
         pocs=list(pocs.values()),
         note=(
-            f"{year}년 CP 계약 POC {len(pocs)}개({ym_label(to_yyyymm(as_of))} 버전이 보는 {rows[0].version}차). 분기 정산 "
+            f"{year}년 CP 계약 POC {len(pocs)}개({ym_label(to_yyyymm(as_of))} 버전 기준). 분기 정산 "
             f"계약이라 연 금액 ÷ 4를 3 · 6 · 9 · 12월에 넣는다."
             if registered
             else f"{year}년 CP 계약이 {ym_label(to_yyyymm(as_of))} 버전 시점에 등록되지 않았다. 집계의 CP 정산 칸은 0이 아니라 빈칸이고 합계에서 빠진다."
@@ -486,7 +377,7 @@ def rescale_rows(rows: list[OverseasCpRow], factors: dict[tuple[str, str], float
 
 
 __all__ = [
-    "CP_EPOCH", "carry_cp_rates", "contract_at", "cp_rows_at", "cp_rows_of_version", "cp_versions", "effective_set_at",
-    "fold_pocs", "guard_cp_shrink", "next_version", "prev_yyyymm", "replace_cp_rows", "rescale_rows",
+    "CP_EPOCH", "carry_cp_rates", "contract_at", "contract_years_at", "cp_rows_at", "effective_set_at",
+    "fold_pocs", "guard_cp_shrink", "replace_cp_rows", "rescale_rows",
     "shrink_note", "validate_cp_rows",
 ]

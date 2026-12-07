@@ -14,7 +14,7 @@ class CostEntryValueIn(BaseModel):
     scope_code: str
     category_code: str
     yyyymm: int  # 편성 기준 연월 YYYYMM 6자리 정수 (예: 202609)
-    version: str  # forecast | actual
+    version_type: str  # forecast | actual
     label: str | None = None  # 커스텀 category_code일 때만 채움(한글)
     label_en: str | None = None  # 커스텀 category_code일 때만 채움(영문)
     anchor_key: str | None = None  # 커스텀 행을 끼워 넣을 위치(고정 category_code). 없으면 맨 끝
@@ -29,7 +29,7 @@ class CostEntryOut(BaseModel):
     scope_code: str
     category_code: str
     yyyymm: int
-    version: str
+    version_type: str
     label: str | None = None
     label_en: str | None = None
     anchor_key: str | None = None

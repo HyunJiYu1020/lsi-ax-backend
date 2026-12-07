@@ -8,7 +8,7 @@
 
 from app.shared.endpoints.chat import _anchor_missing_hint, _write_block_hint
 
-ROW = {"lab_pk": "SARC:CPU", "version": "forecast", "row_key": "r1", "label": "클라우드 사용료"}
+ROW = {"lab_pk": "SARC:CPU", "version_type": "forecast", "row_key": "r1", "label": "클라우드 사용료"}
 
 
 def test_blocks_a_raw_row_without_a_place():

@@ -22,7 +22,7 @@ from app.shared.schemas.close import (
     VoucherLine,
 )
 
-YEAR, MONTH = 2026, 9
+YM = 202609
 MK_CODE = "53790100"  # 시장조사비 — 붙일 곳이 연구소가 아니라 부서코드다
 DEPT = "C10I2010"
 
@@ -53,7 +53,7 @@ def seeded(db):
     )
     cl.ingest_vouchers(
         VoucherIngestIn(
-            basis_year=YEAR, basis_month=MONTH, source_file="테스트.xlsx",
+            yyyymm=YM, source_file="테스트.xlsx",
             rows=[_line("9900001"), _line("9900002")],
         ),
         db=db,
@@ -65,14 +65,14 @@ def test_non_overseas_account_can_save_mapping(seeded):
     """시장조사비 전표를 부서코드에 붙여 저장한다 — 연구소 목록 검증에 걸리지 않아야 한다."""
     res = cl.put_maps(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH, account_key="market",
+            yyyymm=YM, account_key="market",
             edits=[MapEdit(voucher_no="9900001", line_no=1, scope_key=DEPT)],
         ),
         db=seeded,
     )
     assert res.saved == 1
 
-    rows = {m.voucher_no: m for m in cl.list_maps(basis_year=YEAR, basis_month=MONTH, account_key="market", db=seeded)}
+    rows = {m.voucher_no: m for m in cl.list_maps(yyyymm=YM, account_key="market", db=seeded)}
     assert rows["9900001"].scope_key == DEPT
     # 사람이 고른 매핑에는 신뢰도 개념이 없고, 'AI 다시 매칭'이 되돌리지 않도록 user로 남아야 한다.
     assert (rows["9900001"].decided_by, rows["9900001"].confidence) == ("user", "")
@@ -85,7 +85,7 @@ def test_overseas_still_validates_lab(seeded):
     with pytest.raises(HTTPException) as e:
         cl.put_maps(
             MapEditIn(
-                basis_year=YEAR, basis_month=MONTH, account_key="overseas",
+                yyyymm=YM, account_key="overseas",
                 edits=[MapEdit(voucher_no="9900001", line_no=1, scope_key=DEPT)],
             ),
             db=seeded,
@@ -96,7 +96,7 @@ def test_overseas_still_validates_lab(seeded):
 def test_unknown_account_is_rejected(seeded):
     with pytest.raises(HTTPException) as e:
         cl.put_maps(
-            MapEditIn(basis_year=YEAR, basis_month=MONTH, account_key="없는계정", edits=[]),
+            MapEditIn(yyyymm=YM, account_key="없는계정", edits=[]),
             db=seeded,
         )
     assert e.value.status_code == 404
@@ -106,7 +106,7 @@ def test_exclude_and_transfer_round_trip(seeded):
     """제외·이관도 사람 판단이라 서버에 남아야 한다 — 화면은 이 값으로 '_ex' · '_mv:계정'을 그린다."""
     cl.put_maps(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH, account_key="market",
+            yyyymm=YM, account_key="market",
             edits=[
                 MapEdit(voucher_no="9900001", line_no=1, excluded=True, exclude_reason="대상 아님"),
                 MapEdit(voucher_no="9900002", line_no=1, transferred_to="consum"),
@@ -114,12 +114,12 @@ def test_exclude_and_transfer_round_trip(seeded):
         ),
         db=seeded,
     )
-    rows = {m.voucher_no: m for m in cl.list_maps(basis_year=YEAR, basis_month=MONTH, db=seeded)}
+    rows = {m.voucher_no: m for m in cl.list_maps(yyyymm=YM, db=seeded)}
     assert (rows["9900001"].excluded, rows["9900001"].exclude_reason) == (True, "대상 아님")
     assert rows["9900001"].status == "excluded"
     assert rows["9900002"].transferred_to == "consum"
     # 이관 보낸 전표는 보낸 계정 집계에서 빠져야 하니, 조회도 받는 계정 쪽에 잡힌다.
-    got = [m.voucher_no for m in cl.list_maps(basis_year=YEAR, basis_month=MONTH, account_key="consum", db=seeded)]
+    got = [m.voucher_no for m in cl.list_maps(yyyymm=YM, account_key="consum", db=seeded)]
     assert "9900002" in got
 
 
@@ -127,18 +127,18 @@ def test_mapping_survives_voucher_reload(seeded):
     """전표가 다시 와도 매핑은 살아남는다(공통 RULE) — 화면이 매달 같은 수정을 반복하지 않는 근거."""
     cl.put_maps(
         MapEditIn(
-            basis_year=YEAR, basis_month=MONTH, account_key="market",
+            yyyymm=YM, account_key="market",
             edits=[MapEdit(voucher_no="9900001", line_no=1, scope_key=DEPT)],
         ),
         db=seeded,
     )
     res = cl.ingest_vouchers(
         VoucherIngestIn(
-            basis_year=YEAR, basis_month=MONTH, source_file="재수신.xlsx",
+            yyyymm=YM, source_file="재수신.xlsx",
             rows=[_line("9900001", krw_amount=2_000_000), _line("9900003")],
         ),
         db=seeded,
     )
     assert res.kept_maps >= 1
-    rows = {m.voucher_no: m for m in cl.list_maps(basis_year=YEAR, basis_month=MONTH, account_key="market", db=seeded)}
+    rows = {m.voucher_no: m for m in cl.list_maps(yyyymm=YM, account_key="market", db=seeded)}
     assert rows["9900001"].scope_key == DEPT and rows["9900001"].decided_by == "user"

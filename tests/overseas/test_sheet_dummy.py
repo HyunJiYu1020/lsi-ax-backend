@@ -68,9 +68,9 @@ def test_vendor_rows_carry_master_detail_shape():
     rows = _vendor_rows("DSRA", 202609, OUTS)
     first = rows[0]
     assert first["lab_code"] == "DSRA"
-    assert first["version"] == "cur"
+    assert first["version_type"] == "cur"
     assert first["row_no"] == 1
     assert first["source_file"] == "OV_DSRA_2609.xlsx"
     assert len(first["m"]) == 12
     assert [r["row_no"] for r in rows] == list(range(1, len(rows) + 1))
-    assert set(first) == {"lab_code", "version", "row_no", "category", "project", "company", "description", "source_file", "m"}
+    assert set(first) == {"lab_code", "version_type", "row_no", "category", "project", "company", "description", "source_file", "m"}

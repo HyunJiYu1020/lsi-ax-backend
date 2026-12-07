@@ -17,13 +17,13 @@
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-import re
 from dataclasses import dataclass
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.accounts.overseas import cost_groups
 from app.accounts.overseas.cost_groups import (
     AGGREGATE_ROWS,
     CATEGORY_LABELS,
@@ -32,12 +32,11 @@ from app.accounts.overseas.cost_groups import (
     VARIANCE_ROWS,
     resolve_leaves,
 )
-from app.shared.core.periods import PERIOD_IX, month_value, yyyymm
+from app.shared.core.periods import PERIOD_IX, month_value, ym_month, ym_year, yyyymm
 from app.shared.core.values import n, source_hash
 from app.accounts.overseas.services.entries import (
-    current_basis_month,
     entry_months_bulk,
-    pick_plan_no,
+    pick_plan_version_code,
     plan_entry_months_bulk,
 )
 from app.accounts.overseas.services.aggregate import (
@@ -59,14 +58,17 @@ from app.accounts.overseas.services.labs import ACCOUNT_KEY, LabView, all_labs, 
 # 쓰는데, 여기 두면 그쪽이 증감분석을 import해야 하고 labor_split과 순환이 된다.
 from app.accounts.overseas.services.versions import (
     BASE_LABELS,
-    KIND_LABELS,
+    VERSION_TYPE_LABELS,
     active_labs,
-    check_kind,
-    default_plan_no,
+    basis_spec,
+    basis_yyyymm,
+    check_version_type_with_plan,
+    default_plan_version_code,
     fx_specs,
     has_cost_data,
     latest_cost_yyyymm,
     load_basis,
+    row_version_key,
     load_cost_version,
     load_plan_version,
     plan_revisions,
@@ -132,7 +134,16 @@ DEFAULT_REASON_THRESHOLD_PCT = 10.0
 DEFAULT_REASON_THRESHOLD_AMOUNT = 0.0
 # 합계·집계 행은 하위 계정의 합이라 사유를 따로 쓰지 않는다 — 경고 목록에서 뺀다
 # (개발비(매출)에 사유를 쓰라고 하면 담당자는 같은 말을 두 번 쓰게 된다).
-GROUP_KEYS = {key for key, _, _ in VARIANCE_ROWS if len(resolve_leaves(key)) > 1}
+# 보는 달의 계층에서 뽑는다(달마다 다를 수 있다).
+GROUP_KEYS = cost_groups.derived_set("VARIANCE_GROUP_KEYS")
+
+
+def _rebuild_group_keys() -> None:
+    GROUP_KEYS.clear()
+    GROUP_KEYS.update(key for key, _, _ in VARIANCE_ROWS if len(resolve_leaves(key)) > 1)
+
+
+cost_groups.on_reload(_rebuild_group_keys)
 
 
 def check_period(period: str) -> tuple[int, ...]:
@@ -142,12 +153,12 @@ def check_period(period: str) -> tuple[int, ...]:
     return ix
 
 
-def check_stage(stage: str, kind: str) -> str:
+def check_stage(stage: str, version_type: str) -> str:
     """실적만 1차/2차로 갈린다. 속보에 stage를 넣으면 같은 화면 값이 두 군데에 나뉘어 저장되므로 막는다."""
     stage = stage or ""
     if stage not in ("", "first", "second"):
         raise HTTPException(400, "stage는 first(1차) | second(2차) 또는 빈 값(속보)만 쓸 수 있다.")
-    if stage and kind != "actual":
+    if stage and version_type != "actual":
         raise HTTPException(400, "1차/2차 구분은 실적 버전에만 있다 — 속보는 stage를 비워라.")
     return stage
 
@@ -413,58 +424,61 @@ class _VarianceSetup:
     base_fx: tuple
     split_fx: bool
     basis: object
-    plan_no: str
+    plan_version_code: str
     note: str
+    # 비교 버전 달과 보는 달 사이에 상위 계정이 바뀐 계정 — (코드, 그때 상위, 지금 상위). 비교 값은 보는 달
+    # 계층으로 다시 묶어 계산하므로(소계가 옮겨 간 만큼 움직인다) 초안에 그 사실을 적어 준다.
+    moves: tuple = ()
 
 
-def _extra_rows_at(db: Session, spec, basis_year: int, basis_month: int) -> list:
+def _extra_rows_at(db: Session, spec, ym: int) -> list:
     """그 버전 슬롯의 추가 행 목록(접지 않은 원본).
 
     집계표가 쓰는 경로(services/versions.table_inputs)와 같은 규칙으로 읽는다: 경영계획은 추가 행을
-    담는 슬롯이 없어서 보고 있는 버전(속보)의 행을 쓴다.
+    담는 슬롯이 없어서 보고 있는 버전(속보, 편성 기준연월 ym)의 행을 쓴다.
     """
     spec_year, spec_month, spec_kind, _ = spec
     if not spec_kind:
         return []
-    version = spec_kind if spec_kind in ("forecast", "actual") else "forecast"
+    version_type = spec_kind if spec_kind in ("forecast", "actual") else "forecast"
     year, month = (
-        (spec_year, spec_month) if spec_kind in ("forecast", "actual") else (basis_year, basis_month)
+        (spec_year, spec_month) if spec_kind in ("forecast", "actual") else (ym_year(ym), ym_month(ym))
     )
-    return read_extra_rows(db, yyyymm=yyyymm(year, month), version=version)
+    return read_extra_rows(db, yyyymm=yyyymm(year, month), version_type=version_type)
 
 
-def _extras_at(db: Session, spec, basis_year: int, basis_month: int) -> dict:
+def _extras_at(db: Session, spec, ym: int) -> dict:
     """그 버전 슬롯의 추가 행 월 값 — {연구소 pk: {얹힐 계정 키: 12개월}}."""
-    return extra_row_months(_extra_rows_at(db, spec, basis_year, basis_month))
+    return extra_row_months(_extra_rows_at(db, spec, ym))
 
 
 def _variance_setup(
-    db: Session, basis_year: int, basis_month: int, kind: str, base_version: str,
-    lab_scope: str, plan_no: str | None,
+    db: Session, ym: int, version_type: str, base_version: str,
+    lab_scope: str, plan_version_code: str | None,
 ) -> _VarianceSetup:
     if base_version not in BASE_LABELS:
         raise HTTPException(400, "base_version은 prev(전실행) | prior(전년) | plan(경영계획)만 쓸 수 있다.")
-    resolved = resolve_bases(db, basis_year, basis_month, kind, plan_no)
+    resolved = resolve_bases(db, ym, version_type, plan_version_code)
     basis = next(b for b in resolved.bases if b.key == base_version)
     if not basis.has_data:
         raise HTTPException(404, basis.fallback_note or f"{basis.label} 데이터가 없어 증감을 낼 수 없다.")
 
-    labs = active_labs(db, basis_year, basis_month)
+    labs = active_labs(db, ym)
     pks = scope_pks(labs, lab_scope)
     lab_pks = set(labs)
 
     cur_spec = (
-        (basis_year, basis_month, "plan", resolved.cur_plan_no or resolved.default_plan_no)
-        if kind == "plan"
-        else (basis_year, basis_month, kind, "")
+        (ym_year(ym), ym_month(ym), "plan", resolved.version_code or resolved.default_plan_version_code)
+        if version_type == "plan"
+        else (ym_year(ym), ym_month(ym), version_type, "")
     )
-    base_spec = (basis.year, basis.month, basis.kind, basis.plan_no)
+    base_spec = basis_spec(basis)
     cur_d = load_basis(db, cur_spec, lab_pks)
     base_d = load_basis(db, base_spec, lab_pks)
     # 추가 행은 그 버전이 저장된 슬롯에서 읽는다 — 집계표(versions.table_inputs)와 같은 규칙이다.
     # 접은 값(얹힌 계정별 합)과 원본 목록을 둘 다 들고 간다 — 한 번 읽어 두 군데에 쓴다.
-    cur_extra_rows = _extra_rows_at(db, cur_spec, basis_year, basis_month)
-    base_extra_rows = _extra_rows_at(db, base_spec, basis_year, basis_month)
+    cur_extra_rows = _extra_rows_at(db, cur_spec, ym)
+    base_extra_rows = _extra_rows_at(db, base_spec, ym)
     cur_extras = extra_row_months(cur_extra_rows)
     base_extras = extra_row_months(base_extra_rows)
     # 고정 45행이 비어도 추가 행이 올라온 달은 "데이터 있는 달"로 본다 — 그 금액도 연구소가 올린
@@ -480,50 +494,53 @@ def _variance_setup(
             404, f"{basis.label}({basis.resolved_label}) 데이터가 없어 증감을 낼 수 없다."
         )
 
-    # 경영계획이 한쪽에라도 끼면 환차를 가를 수 없다(환율 기준이 없다) — 그때는 환차 칸을 0으로
-    # 두고 증감 전부를 환차外로 본다. 0을 "환차가 없었다"로 읽지 않도록 note에 적어 내려보낸다.
-    split_fx = "plan" not in (cur_spec[2], base_spec[2])
+    # 각 버전은 자기 환율로 원화 환산한다 — 경영계획은 경영 환율(services/fxcalc.plan_rate_arrays).
+    split_fx = True
     cur_fx, base_fx = fx_specs(cur_spec, base_spec)
     note = (
         "환차 = 환율이 움직여서 변한 몫, 환차外 = 금액 자체의 증감이다. USD가 아닌 통화를 쓰는 "
         "연구소는 환차를 현지→$(fx_local)와 $→원(fx_usd)으로 가른다 — USD 연구소는 fx_local이 0이다. "
         "금액 단위는 원이다."
     )
-    if not split_fx:
-        note += " 경영계획은 속보/실적 환율 기준이 없어 환차를 가를 수 없다 — 환차 칸은 0이고 증감 전부가 환차外로 들어가 있다."
+    if "plan" in (cur_spec[2], base_spec[2]):
+        note += " 경영계획은 경영 환율로 원화 환산했다 — 환차는 경영 환율과 비교 버전 환율의 차이다."
+    # 경영계획은 달별 계층이 없다(보는 달 계층으로만 묶는다) — 이동 문구는 속보 · 실적 비교에만 낸다.
+    moves: tuple = ()
+    if base_spec[2] in ("forecast", "actual"):
+        base_ym = yyyymm(base_spec[0], base_spec[1])
+        if base_ym != ym:
+            moves = tuple(cost_groups.moves_between(db, base_ym, ym))
     return _VarianceSetup(
         labs, pks, cur_d, base_d, cur_extras, base_extras, cur_extra_rows, base_extra_rows,
-        cur_fx, base_fx, split_fx, basis, basis.plan_no, note
+        cur_fx, base_fx, split_fx, basis, basis.version_code, note, moves
     )
 
 
 def compute_variance(
     db: Session,
-    basis_year: int,
-    basis_month: int,
-    kind: str,
+    ym: int,
+    version_type: str,
     base_version: str,
     period: str,
     lab_scope: str,
-    plan_no: str | None,
+    plan_version_code: str | None,
     stage: str = "",
 ) -> VarianceResult:
     ix = check_period(period)
-    st = _variance_setup(db, basis_year, basis_month, kind, base_version, lab_scope, plan_no)
+    st = _variance_setup(db, ym, version_type, base_version, lab_scope, plan_version_code)
     cells = variance_cells(
         db, st.labs, st.pks, st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
         st.cur_extras, st.base_extras,
     )
     return VarianceResult(
-        basis_year=basis_year,
-        basis_month=basis_month,
-        kind=kind,
+        yyyymm=ym,
+        version_type=version_type,
         stage=stage,
         base_version=base_version,
         base_label=st.basis.resolved_label,
         period=period,
         lab_scope=(lab_scope or "ALL"),
-        plan_no=st.plan_no,
+        plan_version_code=st.plan_version_code,
         rows=variance_rows(cells),
         fallback_note=st.basis.fallback_note,
         note=st.note,
@@ -532,26 +549,29 @@ def compute_variance(
 
 
 # ---------- 증감사유 ----------
-def reason_filters(key, model=VarianceReason):
+def reason_filters(key, model=VarianceReason, all_labs: bool = False):
     # variance_reasons·variance_drivers는 전 계정 공용 테이블이다 —
     # 계정을 안 걸면 다른 계정의 증감사유가 섞인다. 이 함수가 모든 조회의 단일 관문이다.
+    # all_labs=True면 연구소 조건만 뺀다(연구소별 요약 표가 모든 연구소의 사유를 한 번에 읽는다).
+    # 증감사유는 경영계획 차수(version_code)까지 건다 — 같은 연도의 P00 사유와 P02 사유가 섞이지 않게.
+    # key의 version_code는 부르는 쪽이 versions.row_version_key로 정해 둔 값이다(경영계획이면 차수, 아니면 '').
     return (
         model.account_key == ACCOUNT_KEY,
-        model.basis_year == key.basis_year,
-        model.basis_month == key.basis_month,
-        model.kind == key.kind,
+        model.yyyymm == key.yyyymm,
+        model.version_type == key.version_type,
         model.stage == key.stage,
         model.base_version == key.base_version,
         model.period == key.period,
-        model.lab_scope == key.lab_scope,
+    ) + ((model.version_code == key.version_code,) if hasattr(model, "version_code") else ()) + (
+        () if all_labs else (model.lab_scope == key.lab_scope,)
     )
 
 
 def reason_out(row: VarianceReason, current_diff: float | None = None) -> VarianceReasonOut:
     return VarianceReasonOut(
-        basis_year=row.basis_year,
-        basis_month=row.basis_month,
-        kind=row.kind,
+        yyyymm=row.yyyymm,
+        version_type=row.version_type,
+        version_code=row.version_code,
         stage=row.stage,
         base_version=row.base_version,
         period=row.period,
@@ -574,16 +594,20 @@ RECHECK_TOLERANCE_KRW = 1_000_000.0
 
 
 def diff_by_category(
-    db: Session, key, plan_no: str | None
+    db: Session, key, plan_version_code: str | None
 ) -> dict[str, tuple[float, float | None]]:
     """그 화면 조합의 계정별 (증감액, 증감률). 사유의 재확인 판정과 확정 경고에 쓴다.
 
     데이터가 없어 증감을 낼 수 없는 조합(비교 기준 미존재 등)에서는 빈 dict를 돌려준다 — 사유 조회
-    자체는 막지 않는다(담당자가 써 둔 글은 비교 기준과 무관하게 보여야 한다)."""
+    자체는 막지 않는다(담당자가 써 둔 글은 비교 기준과 무관하게 보여야 한다).
+
+    경영계획 칸(version_type=plan)이면 그 칸의 차수(key.version_code)가 곧 "보고 있는 차수"라 그것으로 계산한다."""
+    if key.version_type == "plan" and getattr(key, "version_code", ""):
+        plan_version_code = key.version_code
     try:
         result = compute_variance(
-            db, key.basis_year, key.basis_month, key.kind, key.base_version, key.period,
-            key.lab_scope, plan_no, key.stage,
+            db, key.yyyymm, key.version_type, key.base_version, key.period,
+            key.lab_scope, plan_version_code, key.stage,
         )
     except HTTPException:
         return {}
@@ -678,12 +702,11 @@ def driver_rows(cells: dict[str, dict[str, float]], factors: list[dict]) -> list
     return rows
 
 
-def driver_out(row: VarianceDriver, basis_year: int, basis_month: int, kind: str) -> VarianceDriverOut:
-    created_here = (row.basis_year, row.basis_month, row.kind) == (basis_year, basis_month, kind)
+def driver_out(row: VarianceDriver, ym: int, version_type: str) -> VarianceDriverOut:
+    created_here = (row.yyyymm, row.version_type) == (ym, version_type)
     return VarianceDriverOut(
-        basis_year=row.basis_year,
-        basis_month=row.basis_month,
-        kind=row.kind,
+        yyyymm=row.yyyymm,
+        version_type=row.version_type,
         lab_scope=row.lab_scope,
         driver_key=row.driver_key,
         title=row.title,
@@ -692,69 +715,65 @@ def driver_out(row: VarianceDriver, basis_year: int, basis_month: int, kind: str
         requested_text=row.requested_text,
         carry_over=row.carry_over,
         created_here=created_here,
-        created_basis=ym_label(row.basis_year, row.basis_month, row.kind),
+        created_basis=ym_label(ym_year(row.yyyymm), ym_month(row.yyyymm), row.version_type),
         created_at=row.created_at.isoformat() if row.created_at else "",
     )
 
 
 def visible_drivers(
-    db: Session, basis_year: int, basis_month: int, kind: str, lab_scope: str
+    db: Session, ym: int, version_type: str, lab_scope: str
 ) -> list[VarianceDriver]:
     """이 버전에서 보이는 동인 표 = 이 버전에 붙인 것 + 이전 버전에서 carry_over로 켜 둔 것.
 
     같은 driver_key가 양쪽에 다 있으면 이 버전에 붙인 것을 쓴다 — 담당자가 이번에 고쳐 둔 표가
     지난달 설정에 덮이면 안 된다."""
-    cur_ym = basis_year * 100 + basis_month
     rows = list(
         db.scalars(
             select(VarianceDriver)
             .where(VarianceDriver.account_key == ACCOUNT_KEY, VarianceDriver.lab_scope == lab_scope)
-            .order_by(VarianceDriver.basis_year, VarianceDriver.basis_month)
+            .order_by(VarianceDriver.yyyymm)
         )
     )
     by_key: dict[str, VarianceDriver] = {}
     for r in rows:
-        r_ym = r.basis_year * 100 + r.basis_month
-        here = (r.basis_year, r.basis_month, r.kind) == (basis_year, basis_month, kind)
+        here = (r.yyyymm, r.version_type) == (ym, version_type)
         if here:
             by_key[r.driver_key] = r
-        elif r.carry_over and r_ym < cur_ym and r.driver_key not in by_key:
+        elif r.carry_over and r.yyyymm < ym and r.driver_key not in by_key:
             by_key[r.driver_key] = r
     return list(by_key.values())
 
 
 # ---------- 실적 1차/2차 ----------
-def stage_row(db: Session, basis_year: int, basis_month: int) -> CloseAccountStage | None:
+def stage_row(db: Session, yyyymm: int) -> CloseAccountStage | None:
     """그 연월 해외연구소의 결산 단계 행. "1차 완료"는 mapping_done 하나가 진실이다."""
     return db.scalar(
         select(CloseAccountStage).where(
             CloseAccountStage.account_key == ACCOUNT_KEY,
-            CloseAccountStage.basis_year == basis_year,
-            CloseAccountStage.basis_month == basis_month,
+            CloseAccountStage.yyyymm == yyyymm,
         )
     )
 
 
-def require_first_unlocked(db: Session, basis_year: int, basis_month: int, what: str) -> None:
-    row = stage_row(db, basis_year, basis_month)
+def require_first_unlocked(db: Session, yyyymm: int, what: str) -> None:
+    row = stage_row(db, yyyymm)
     if row is not None and row.first_locked:
         raise HTTPException(
             409,
-            f"{basis_year}년 {basis_month}월 1차가 고정돼 있어 {what}를 고칠 수 없다. "
+            f"{ym_year(yyyymm)}년 {ym_month(yyyymm)}월 1차가 고정돼 있어 {what}를 고칠 수 없다. "
             "[1차 고정]을 해제한 뒤 다시 시도하라.",
         )
 
 
-def stage_out(db: Session, basis_year: int, basis_month: int) -> ActualStageOut:
-    row = stage_row(db, basis_year, basis_month)
-    labs = active_labs(db, basis_year, basis_month)
+def stage_out(db: Session, yyyymm: int) -> ActualStageOut:
+    row = stage_row(db, yyyymm)
+    labs = active_labs(db, yyyymm)
     lab_codes = {lab.lab_code for lab in labs.values()}
     filled = db.scalar(
         select(func.count())
         .select_from(OverseasActualFirstRow)
         .where(
-            OverseasActualFirstRow.basis_year == basis_year,
-            OverseasActualFirstRow.basis_month == basis_month,
+            OverseasActualFirstRow.yyyymm == yyyymm,
             OverseasActualFirstRow.lab_code.in_(lab_codes or {""}),
         )
     ) or 0
@@ -768,8 +787,7 @@ def stage_out(db: Session, basis_year: int, basis_month: int) -> ActualStageOut:
         else f"1차 분석 입력: 연구소 {len(lab_codes)}개 중 {filled}개."
     )
     return ActualStageOut(
-        basis_year=basis_year,
-        basis_month=basis_month,
+        yyyymm=yyyymm,
         close_first_done=close_done,
         first_locked=locked,
         first_locked_at=row.first_locked_at.isoformat() if row and row.first_locked_at else "",
@@ -779,14 +797,11 @@ def stage_out(db: Session, basis_year: int, basis_month: int) -> ActualStageOut:
     )
 
 
-def first_rows(db: Session, basis_year: int, basis_month: int) -> dict[str, OverseasActualFirstRow]:
+def first_rows(db: Session, yyyymm: int) -> dict[str, OverseasActualFirstRow]:
     return {
         r.lab_code: r
         for r in db.scalars(
-            select(OverseasActualFirstRow).where(
-                OverseasActualFirstRow.basis_year == basis_year,
-                OverseasActualFirstRow.basis_month == basis_month,
-            )
+            select(OverseasActualFirstRow).where(OverseasActualFirstRow.yyyymm == yyyymm)
         )
     }
 
@@ -801,14 +816,13 @@ def lab_by_code(labs: dict[str, LabView]) -> dict[str, LabView]:
 
 def compute_reason_check(
     db: Session,
-    basis_year: int,
+    yyyymm: int | None = None,
     base_version: str = "prev",
     period: str = "y",
-    basis_month: int | None = None,
-    kind: str = "forecast",
+    version_type: str = "forecast",
     stage: str = "",
     lab_scope: str = "ALL",
-    plan_no: str | None = None,
+    plan_version_code: str | None = None,
     threshold_pct: float = DEFAULT_REASON_THRESHOLD_PCT,
     threshold_amount: float = DEFAULT_REASON_THRESHOLD_AMOUNT,
 ) -> VarianceReasonCheck:
@@ -825,15 +839,21 @@ def compute_reason_check(
     확정하는지 밝힌다). 화면이 이 목록을 보여주고 담당자가 결정한다.
 
     집계 행(개발비(매출)·개발비(A) 등)은 목록에서 뺀다 — 하위 계정의 합이라 같은 사유를 두 번 쓰게
-    된다. 인력(명)·(%) 행도 금액 증감이 아니라서 뺀다."""
-    check_kind(kind)
-    month = basis_month or current_basis_month(db) or 1
-    stage = check_stage(stage, kind)
+    된다. 인력(명)·(%) 행도 금액 증감이 아니라서 뺀다.
+
+    yyyymm(편성 기준연월)을 안 주면 지금 편성 기준월이다(versions.basis_yyyymm)."""
+    check_version_type_with_plan(version_type)
+    ym = basis_yyyymm(db, yyyymm)
+    stage = check_stage(stage, version_type)
+    # 경영계획이면 사유 칸의 자리는 (계획 연도*100+1, 보고 있는 차수)다 — 차수는 plan_version_code의 두 번째 뜻이다.
+    ym, version_code = row_version_key(db, version_type, plan_version_code if version_type == "plan" else "", ym)
+    if version_type == "plan":
+        plan_version_code = version_code
     key = VarianceReasonIn(
-        basis_year=basis_year, basis_month=month, kind=kind, stage=stage, base_version=base_version,
+        yyyymm=ym, version_type=version_type, version_code=version_code, stage=stage, base_version=base_version,
         period=period, lab_scope=lab_scope, category_key="",
     )
-    result = compute_variance(db, basis_year, month, kind, base_version, period, lab_scope, plan_no, stage)
+    result = compute_variance(db, ym, version_type, base_version, period, lab_scope, plan_version_code, stage)
     saved = {
         r.category_key: r
         for r in db.scalars(select(VarianceReason).where(*reason_filters(key)))
@@ -972,16 +992,24 @@ def _lab_draft(
         ),
         rate_base=tuple(rate_base.get("USD") or ()),
         rate_cur=tuple(rate_cur.get("USD") or ()),
+        moves=tuple(
+            (CATEGORY_LABELS.get(c, c), _parent_label(old), _parent_label(new))
+            for c, old, new in st.moves
+            if c in cells and (cells[c]["cur"] or cells[c]["base"])
+        ),
     ))
+
+
+def _parent_label(code: str | None) -> str:
+    return CATEGORY_LABELS.get(code, code) if code else "최상위"
 
 
 def compute_variance_labs(
     db: Session,
-    basis_year: int,
-    basis_month: int,
-    kind: str,
+    ym: int,
+    version_type: str,
     base_version: str,
-    plan_no: str | None,
+    plan_version_code: str | None,
     stage: str = "",
 ) -> VarianceLabsResult:
     """증감분석 **연구소별** 요약 표 — 17기간 × 연구소. 계정별 표(compute_variance_table)의 짝이다.
@@ -995,7 +1023,7 @@ def compute_variance_labs(
     인건비 분해(인원 효과·단가 효과)는 services/labor_split.py가 이미 연구소별로 주므로 그대로
     가져와 칸에 붙인다. 경영계획 대비처럼 환율 기준이 없어 분해할 수 없는 경우는 splittable=false다.
     """
-    st = _variance_setup(db, basis_year, basis_month, kind, base_version, "ALL", plan_no)
+    st = _variance_setup(db, ym, version_type, base_version, "ALL", plan_version_code)
 
     # 표의 행: 맨 위 "전체 연구소" + 연구소(파트가 있으면 파트를 합친 연구소 단위)
     by_code: dict[str, list[str]] = {}
@@ -1003,8 +1031,8 @@ def compute_variance_labs(
     for pk in st.pks:
         lab = st.labs[pk]
         by_code.setdefault(lab.lab_code, []).append(pk)
-        # 파트별 이름("SARC+ACL · CPU")이 아니라 연구소 이름으로 묶는다 — 표의 한 줄이 연구소다.
-        names.setdefault(lab.lab_code, re.sub(r"\s*·.*$", "", lab.name))
+        # 파트별 이름("SARC+ACL · CPU")이 아니라 연구소명으로 묶는다 — 표의 한 줄이 연구소다.
+        names.setdefault(lab.lab_code, lab.lab_name)
     groups: list[tuple[str, str, list[str], bool]] = [("ALL", "전체 연구소", list(st.pks), True)]
     groups += [
         (code, names[code], gpks, False)
@@ -1014,7 +1042,7 @@ def compute_variance_labs(
     # 인건비 분해: 연구소 전체를 한 번에 준비하고 기간마다 한 번씩 돌린다(연구소별 줄이 같이 온다).
     split_by_period: dict[str, dict[str, LaborSplitLab]] = {}
     try:
-        inp = labor_split_prepare(db, basis_year, base_version, "ALL", basis_month, kind, plan_no)
+        inp = labor_split_prepare(db, ym, base_version, "ALL", version_type, plan_version_code)
         for period, ix in PERIOD_IX.items():
             res = labor_split_for(db, inp, period, ix)
             # labor_split은 pk 단위다 — 표는 연구소 단위라 파트를 합친다.
@@ -1049,9 +1077,10 @@ def compute_variance_labs(
         if st.labs[pk].currency and st.labs[pk].currency != "USD"
     } if st.split_fx else set()
     rates_by_period: dict[str, tuple[dict, dict]] = {}
+    fx_cache: dict = {}
     for period, ix in PERIOD_IX.items():
-        rc = rate_arrays(db, *st.cur_fx, all_local, ix)
-        rb = rate_arrays(db, *st.base_fx, all_local, ix) if st.split_fx else rc
+        rc = rate_arrays(db, *st.cur_fx, all_local, ix, cache=fx_cache)
+        rb = rate_arrays(db, *st.base_fx, all_local, ix, cache=fx_cache) if st.split_fx else rc
         rates_by_period[period] = (rc, rb)
 
     rows: list[VarianceLabRow] = []
@@ -1092,20 +1121,19 @@ def compute_variance_labs(
         ))
 
     return VarianceLabsResult(
-        basis_year=basis_year, basis_month=basis_month, kind=kind, stage=stage,
-        base_version=base_version, base_label=st.basis.resolved_label, plan_no=st.plan_no,
+        yyyymm=ym, version_type=version_type, stage=stage,
+        base_version=base_version, base_label=st.basis.resolved_label, plan_version_code=st.plan_version_code,
         labs=rows, fallback_note=st.basis.fallback_note, note=st.note,
     )
 
 
 def compute_variance_table(
     db: Session,
-    basis_year: int,
-    basis_month: int,
-    kind: str,
+    ym: int,
+    version_type: str,
     base_version: str,
     lab_scope: str,
-    plan_no: str | None,
+    plan_version_code: str | None,
     stage: str = "",
 ) -> VarianceTable:
     """증감분석 화면이 그리는 표 전체 — 17기간(월 12 + 분기 4 + 연간) × 계정 전부.
@@ -1118,7 +1146,7 @@ def compute_variance_table(
     (인력은 평균, 비율은 분자·분모를 각각 더한 뒤 나눠야 한다). 서버가 기간마다 제대로 계산해서
     주고 화면은 고르기만 한다.
     """
-    st = _variance_setup(db, basis_year, basis_month, kind, base_version, lab_scope, plan_no)
+    st = _variance_setup(db, ym, version_type, base_version, lab_scope, plan_version_code)
     # 기간별 환율을 미리 한 번씩 읽는다(기간마다 다시 읽지 않도록 — 연구소별 표가 하는 것과 같다).
     # 추가 행 증감도 **같은 환율**을 써야 그 줄의 합이 얹힌 계정 합계와 맞는다.
     local_curs = {
@@ -1126,9 +1154,10 @@ def compute_variance_table(
         if st.labs[pk].currency and st.labs[pk].currency != "USD"
     } if st.split_fx else set()
     rates_by_period: dict[str, tuple[dict, dict]] = {}
+    fx_cache: dict = {}
     for period, ix in PERIOD_IX.items():
-        rc = rate_arrays(db, *st.cur_fx, local_curs, ix)
-        rb = rate_arrays(db, *st.base_fx, local_curs, ix) if st.split_fx else rc
+        rc = rate_arrays(db, *st.cur_fx, local_curs, ix, cache=fx_cache)
+        rb = rate_arrays(db, *st.base_fx, local_curs, ix, cache=fx_cache) if st.split_fx else rc
         rates_by_period[period] = (rc, rb)
     periods = {
         period: variance_rows(
@@ -1146,27 +1175,21 @@ def compute_variance_table(
     # 안 그리게 한다(없는 걸 0으로 주면 "분해했는데 0"으로 읽힌다).
     split: dict[str, LaborSplitTotals] = {}
     try:
-        inp = labor_split_prepare(db, basis_year, base_version, lab_scope, basis_month, kind, plan_no)
-        split = {
-            period: LaborSplitTotals(
-                **{
-                    f: getattr(labor_split_for(db, inp, period, ix), f)
-                    for f in LaborSplitTotals.model_fields
-                }
-            )
-            for period, ix in PERIOD_IX.items()
-        }
+        inp = labor_split_prepare(db, ym, base_version, lab_scope, version_type, plan_version_code)
+        split = {}
+        for period, ix in PERIOD_IX.items():
+            res = labor_split_for(db, inp, period, ix)
+            split[period] = LaborSplitTotals(**{f: getattr(res, f) for f in LaborSplitTotals.model_fields})
     except HTTPException:
         split = {}
     return VarianceTable(
-        basis_year=basis_year,
-        basis_month=basis_month,
-        kind=kind,
+        yyyymm=ym,
+        version_type=version_type,
         stage=stage,
         base_version=base_version,
         base_label=st.basis.resolved_label,
         lab_scope=(lab_scope or "ALL"),
-        plan_no=st.plan_no,
+        plan_version_code=st.plan_version_code,
         periods=periods,
         labor_split=split,
         extras=extra_variance_rows(st, rates_by_period),

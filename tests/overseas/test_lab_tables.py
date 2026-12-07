@@ -31,11 +31,11 @@ CP_TABLES = ("t2u", "t2k", "t5u", "t5", "t6u", "t6")
 # 연구소 모양을 실제와 같게 둔다: 파트가 있는 연구소(SARC) · 현지통화 연구소(SIRC) ·
 # 분기 정산 연구소(CP) · 표마다 이름이 달라지는 연구소(SRCX)를 모두 한 번에 지나간다.
 GROUPS = [
-    LabGroup("SARC", "SARC+ACL", "미국", ("SARC:CPU", "SARC:GPU"),
+    LabGroup("SARC", "SARC+ACL", ("SARC:CPU", "SARC:GPU"),
              (("SARC:CPU", "CPU"), ("SARC:GPU", "GPU (ACL)"))),
-    LabGroup("SIRC", "SIRC", "이스라엘", ("SIRC",)),
-    LabGroup("CP", "CP", "", ("CP",)),
-    LabGroup("SRCX", "SRCX", "", ("SRCX",)),
+    LabGroup("SIRC", "SIRC", ("SIRC",)),
+    LabGroup("CP", "CP", ("CP",)),
+    LabGroup("SRCX", "SRCX", ("SRCX",)),
 ]
 
 # 환율을 달마다 다르게 둔다 — 한 값으로 고정하면 "월별 환율을 쓰는지 연평균을 쓰는지"가 안 갈린다.

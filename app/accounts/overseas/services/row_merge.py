@@ -23,8 +23,9 @@ from app.accounts.overseas.services.entries import (
     get_or_create_entry,
     upsert_entry_months,
 )
-from app.accounts.overseas.services.extra_rows import check_version
+from app.accounts.overseas.services.extra_rows import check_version_type
 from app.accounts.overseas.services.labs import ACCOUNT_KEY
+from app.accounts.overseas.services.total_sheet import sync_totals, total_pks
 
 
 def _merge_adjustments(db: Session, target: CostEntry, rows: list[CostEntry]) -> None:
@@ -32,7 +33,7 @@ def _merge_adjustments(db: Session, target: CostEntry, rows: list[CostEntry]) ->
     최종(원본 + 조정)이 합친 뒤에도 같다. 같은 버전(scenario_code) · 같은 달끼리 더한다."""
     key = lambda e: (CostAdjustment.account_key == e.account_key, CostAdjustment.scope_code == e.scope_code,  # noqa: E731
                      CostAdjustment.category_code == e.category_code, CostAdjustment.yyyymm == e.yyyymm,
-                     CostAdjustment.version == e.version, CostAdjustment.scenario_code == e.scenario_code)
+                     CostAdjustment.version_type == e.version_type, CostAdjustment.scenario_code == e.scenario_code)
     moved: dict[tuple[int, int], float] = {}
     for e in rows:
         for a in db.scalars(select(CostAdjustment).where(*key(e))):
@@ -47,7 +48,7 @@ def _merge_adjustments(db: Session, target: CostEntry, rows: list[CostEntry]) ->
         else:
             db.add(CostAdjustment(
                 account_key=target.account_key, scope_code=target.scope_code, category_code=target.category_code,
-                yyyymm=target.yyyymm, version=target.version, scenario_code=target.scenario_code,
+                yyyymm=target.yyyymm, version_type=target.version_type, scenario_code=target.scenario_code,
                 year=y, month=m, amount=v,
             ))
 
@@ -93,7 +94,7 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
     계산한다(services/entries.bulk_upsert_cost_entries 주석). 합친 행에 그 칸이 저장돼 있었고 월 합과
     안 맞게 되면 업로드 미리보기가 색으로 알린다(anomaly: period_mismatch).
     """
-    version = check_version(body.version)
+    version_type = check_version_type(body.version_type)
     if not (2000 <= ym_year(body.yyyymm) <= 2999 and 1 <= ym_month(body.yyyymm) <= 12):
         raise HTTPException(400, "yyyymm은 YYYYMM 6자리 정수여야 합니다.")
     basis = current_basis_yyyymm(db)
@@ -117,23 +118,25 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
     # 파생 행은 월값을 저장하지 않아서 옮길 금액이 없다.
     stmt = select(CostEntry).where(
         CostEntry.account_key == ACCOUNT_KEY,
-        CostEntry.version == version,
+        CostEntry.version_type == version_type,
         CostEntry.yyyymm == body.yyyymm,
         CostEntry.label.is_not(None),
         CostEntry.is_derived.is_(False),
     )
+    # 총계 시트(SARC:TOTAL)의 행은 합치지 않는다 — 파트를 합친 뒤 sync_totals가 파트 합으로 다시 만든다.
+    tot = set(total_pks(db).values())
     sources = [
         e
         for e in db.scalars(stmt)
-        if row_match.normalize(e.label or "") in norms
-        or row_match.normalize(e.label_en or "") in norms
+        if e.scope_code not in tot
+        and (row_match.normalize(e.label or "") in norms or row_match.normalize(e.label_en or "") in norms)
     ]
 
     target_name = target_label or category_label(target_key)
     if not sources:
         return RowMergeResult(
-            dry_run=body.dry_run, yyyymm=body.yyyymm, version=version, target_label=target_name,
-            note=f"합칠 행이 없습니다 — {body.yyyymm} {version}에 "
+            dry_run=body.dry_run, yyyymm=body.yyyymm, version_type=version_type, target_label=target_name,
+            note=f"합칠 행이 없습니다 — {body.yyyymm} {version_type}에 "
                  f"{' · '.join(sorted(norms))} 이름으로 적재된 추가 행이 없습니다.",
         )
 
@@ -148,7 +151,7 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
     removed = 0
 
     for scope, rows in by_scope.items():
-        target_id = get_or_create_entry(db, scope, version, target_key, body.yyyymm)
+        target_id = get_or_create_entry(db, scope, version_type, target_key, body.yyyymm)
         target = db.get(CostEntry, target_id)
         months = entry_months_bulk(db, [target] + rows, "orig")
         before = months.get(target_id) or []
@@ -189,7 +192,7 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
         removed += len(rows)
 
     result = RowMergeResult(
-        dry_run=body.dry_run, yyyymm=body.yyyymm, version=version,
+        dry_run=body.dry_run, yyyymm=body.yyyymm, version_type=version_type,
         target_label=target_name, merged=preview, removed_rows=removed,
     )
     if body.dry_run:
@@ -203,7 +206,9 @@ def merge_rows(db: Session, body: RowMergeIn) -> RowMergeResult:
     # 쪽이 월에서 계산한다(services/entries.bulk_upsert_cost_entries 주석). 합친 뒤 저장된 분기 칸이
     # 월 합과 안 맞으면 업로드 미리보기가 색으로 알린다(anomaly: period_mismatch).
     # 값이 바뀌었으니 확정은 거짓이 된다 — 화면의 ovUnconfirm과 같은 처리를 서버도 한다.
-    result.unconfirmed = unconfirm_account(db, body.yyyymm, version, ACCOUNT_KEY)
+    result.unconfirmed = unconfirm_account(db, body.yyyymm, version_type, ACCOUNT_KEY)
+    # 파트의 추가 행이 옮겨졌다 — 총계 시트를 파트 합으로 다시 만든다(services/total_sheet.py).
+    sync_totals(db, body.yyyymm, version_type)
     db.commit()
     result.note = (
         f"{len(preview)}건을 '{target_name}'(으)로 합쳐 넣고 행 {removed}개를 지웠습니다."

@@ -26,7 +26,7 @@ from app.shared.models.reference import (
 # 초기 데이터를 심을 기준 — 연도표는 이 연도, 버전별 표는 이 버전(2026년 9월 속보)에 들어간다.
 # 화면 기본 기준월(core.js S.basis = "2026-09")과 같은 값이다.
 BASIS_YEAR = 2026
-BASIS_KIND = "forecast"
+BASIS_VERSION_TYPE = "forecast"
 BASIS_SEQ = 9
 
 COST_ELEMENTS: list[dict[str, str]] = [
@@ -181,7 +181,7 @@ def seed_reference(db: Session) -> dict[str, int]:
         )
         made["asset_classes"] = len(ASSET_CLASSES)
 
-    ver = dict(basis_year=BASIS_YEAR, version_kind=BASIS_KIND, version_seq=BASIS_SEQ)
+    ver = dict(basis_year=BASIS_YEAR, version_type=BASIS_VERSION_TYPE, version_seq=BASIS_SEQ)
     if not db.query(RefDeptCode).filter_by(**ver).count():
         db.add_all(
             RefDeptCode(

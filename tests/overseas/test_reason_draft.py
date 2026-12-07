@@ -234,7 +234,7 @@ def test_fx_line_skipped_when_small():
 def test_labs_table_carries_a_draft_per_lab(db):
     """연구소별 요약 표의 줄마다 초안이 같이 온다 — 화면이 그 줄의 사유 칸에 바로 꽂는다.
     합계행은 빈 문자열이다(화면의 그 줄에는 사유 칸이 없다)."""
-    out = compute_variance_labs(db, BASIS_YEAR, BASIS_MONTH, "forecast", "prev", None)
+    out = compute_variance_labs(db, BASIS_YEAR * 100 + BASIS_MONTH, "forecast", "prev", None)
 
     total = next(r for r in out.labs if r.is_total)
     assert total.reason_draft == ""
@@ -247,7 +247,7 @@ def test_labs_table_carries_a_draft_per_lab(db):
 def test_draft_numbers_match_the_table_cell(db):
     """초안의 첫 줄은 그 줄 연간 칸(diff · fx · fx_outside)을 그대로 읽은 문장이어야 한다 —
     문장과 바로 옆 숫자가 어긋날 자리를 없애는 게 서버로 옮긴 이유다."""
-    out = compute_variance_labs(db, BASIS_YEAR, BASIS_MONTH, "forecast", "prev", None)
+    out = compute_variance_labs(db, BASIS_YEAR * 100 + BASIS_MONTH, "forecast", "prev", None)
 
     checked = 0
     for row in (r for r in out.labs if not r.is_total):
@@ -269,7 +269,7 @@ def test_draft_numbers_match_the_table_cell(db):
 def test_draft_is_stable_across_calls(db):
     """같은 데이터면 몇 번 조회해도 글자까지 같다 — LLM이 끼지 않은 규칙 기반 문장이라 그래야
     하고, 담당자가 저장한 사유와 초안을 비교해 "수정됨"을 판정하는 쪽이 그 성질에 기대고 있다."""
-    args = (BASIS_YEAR, BASIS_MONTH, "forecast", "prev", None)
+    args = (BASIS_YEAR * 100 + BASIS_MONTH, "forecast", "prev", None)
     first = {r.lab_code: r.reason_draft for r in compute_variance_labs(db, *args).labs}
     second = {r.lab_code: r.reason_draft for r in compute_variance_labs(db, *args).labs}
 
@@ -285,20 +285,29 @@ def test_every_base_version_produces_a_draft(db, base_version):
     "경영계획 대비 초안이 나오는가"이지 어느 차수가 ★인가가 아니다. ★ 차수(예: 2026 P01)에 아직
     금액이 없으면 서버는 404로 "데이터가 없다"고 답하는 게 맞는 동작이라, ★에 기대면 담당자가
     ★를 옮길 때마다 이 테스트가 깨진다."""
-    plan_no = None
+    plan_version_code = None
     if base_version == "plan":
-        plan_no = db.scalar(
-            select(ManagementPlanEntry.plan_no)
+        plan_version_code = db.scalar(
+            select(ManagementPlanEntry.version_code)
             .where(ManagementPlanEntry.account_key == "overseas", ManagementPlanEntry.year == BASIS_YEAR)
-            .order_by(ManagementPlanEntry.plan_no.desc())
+            .order_by(ManagementPlanEntry.version_code.desc())
             .limit(1)
         )
-        if not plan_no:
+        if not plan_version_code:
             pytest.skip(f"{BASIS_YEAR}년 해외연구소 경영계획 금액이 있는 차수가 없다")
-    out = compute_variance_labs(db, BASIS_YEAR, BASIS_MONTH, "forecast", base_version, plan_no)
+    out = compute_variance_labs(db, BASIS_YEAR * 100 + BASIS_MONTH, "forecast", base_version, plan_version_code)
 
     labs = [r for r in out.labs if not r.is_total]
     assert all(r.reason_draft.startswith(rd.DRAFT_TAG) for r in labs)
     if base_version == "plan":
         labor = [x for r in labs for x in r.reason_draft.split("\n") if x.startswith("· 인건비 ")]
         assert labor and all("분해 불가" in x for x in labor)
+
+
+def test_account_move_is_noted_last():
+    """비교 달과 보는 달 사이에 상위 계정이 바뀐 계정은 초안 끝에 이동 문구로 적는다 — 변동이 없어도."""
+    mv = (("출장비", "인원성경비", "자산성경비"),)
+    lines = rd.draft_lines(inputs(moves=mv))
+    assert lines[-1] == "계정 이동 — 출장비: 인원성경비 → 자산성경비"
+    quiet = rd.draft_lines(inputs(diff=0.0, fx=0.0, fx_outside=0.0, moves=mv))
+    assert quiet == ["변동 없음", "계정 이동 — 출장비: 인원성경비 → 자산성경비"]

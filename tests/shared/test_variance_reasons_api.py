@@ -22,7 +22,7 @@ ACC = "dep"
 def _put(db, rows, base="prev", account_key=ACC, **kw):
     return ep.put_reasons(
         ReasonsIn(
-            account_key=account_key, basis_year=Y, basis_month=M, base_version=base,
+            account_key=account_key, yyyymm=Y * 100 + M, base_version=base,
             rows=rows, **kw,
         ),
         db=db,
@@ -31,7 +31,7 @@ def _put(db, rows, base="prev", account_key=ACC, **kw):
 
 def _get(db, base="prev", account_key=ACC, **kw):
     return ep.list_reasons(
-        account_key=account_key, basis_year=Y, basis_month=M, base_version=base, db=db, **kw
+        account_key=account_key, yyyymm=Y * 100 + M, base_version=base, db=db, **kw
     )
 
 
@@ -67,7 +67,7 @@ def test_empty_text_deletes_but_unsent_rows_survive(db):
 def test_recheck_keeps_text(db):
     """편성값을 다시 올리면 금액이 바뀐다 — 사유는 유지하고 표시만 켠다(사람이 다시 확인한다)."""
     _put(db, [ReasonRow(category_key="up", reason_text="장비 입고 증가", diff=1_000)])
-    res = ep.mark_recheck(account_key=ACC, basis_year=Y, basis_month=M, db=db)
+    res = ep.mark_recheck(account_key=ACC, yyyymm=Y * 100 + M, db=db)
     assert res["marked"] >= 1
     row = _get(db).rows[0]
     assert row.reason_text == "장비 입고 증가" and row.needs_recheck is True
@@ -78,9 +78,9 @@ def test_recheck_keeps_text(db):
 
 def test_delete_one_cell_and_whole_place(db):
     _put(db, [ReasonRow(category_key="up", reason_text="a"), ReasonRow(category_key="dn", reason_text="b")])
-    ep.delete_reasons(account_key=ACC, basis_year=Y, basis_month=M, category_key="up", db=db)
+    ep.delete_reasons(account_key=ACC, yyyymm=Y * 100 + M, category_key="up", db=db)
     assert [r.category_key for r in _get(db).rows] == ["dn"]
-    ep.delete_reasons(account_key=ACC, basis_year=Y, basis_month=M, db=db)
+    ep.delete_reasons(account_key=ACC, yyyymm=Y * 100 + M, db=db)
     assert _get(db).rows == []
 
 
@@ -88,7 +88,7 @@ def test_bad_inputs(db):
     with pytest.raises(HTTPException) as e:
         _put(db, [ReasonRow(category_key="up", reason_text="x")], account_key="없는계정")
     assert e.value.status_code == 404
-    for kw in ({"kind": "plan"}, {"stage": "third"}, {"base": "전년"}, {"period": "Y"}):
+    for kw in ({"version_type": "plan"}, {"stage": "third"}, {"base": "전년"}, {"period": "Y"}):
         with pytest.raises(HTTPException) as e:
             _put(db, [ReasonRow(category_key="up", reason_text="x")], **kw)
         assert e.value.status_code == 400
@@ -108,5 +108,5 @@ def test_overseas_path_still_sees_its_own_rows(db):
         account_key="overseas",
         scope="ALL",
     )
-    rows = list_variance_reasons(basis_year=Y, base_version="prev", basis_month=M, db=db)
+    rows = list_variance_reasons(yyyymm=Y * 100 + M, base_version="prev", db=db)
     assert ("labor", "인건비 증가") in [(r.category_key, r.reason_text) for r in rows]

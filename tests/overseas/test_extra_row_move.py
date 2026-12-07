@@ -26,17 +26,17 @@ MONTHS = [float(m) for m in range(1, 13)]
 def row(db):
     upsert_extra_row(
         body=ExtraRowIn(
-            lab_pk=LAB, version=VERSION, row_key=ROW, label="클라우드 사용료",
-            yyyymm=YYYYMM, anchor_key="misc", v=MONTHS,
+            lab_pk=LAB, version_type=VERSION, row_key=ROW, label="클라우드 사용료",
+            yyyymm=YYYYMM, anchor_key="misc", v=MONTHS, source="upload",
         ),
         db=db,
     )
     yield
-    delete_extra_row(lab_pk=LAB, version=VERSION, row_key=ROW, yyyymm=YYYYMM, step="취합", db=db)
+    delete_extra_row(lab_pk=LAB, version_type=VERSION, row_key=ROW, yyyymm=YYYYMM, step="취합", db=db)
 
 
 def _stored(db) -> dict:
-    rows = list_extra_rows(lab_pk=LAB, version=VERSION, yyyymm=YYYYMM, db=db)
+    rows = list_extra_rows(lab_pk=LAB, version_type=VERSION, yyyymm=YYYYMM, db=db)
     return next(r for r in rows if r.row_key == ROW).model_dump()
 
 
@@ -44,7 +44,7 @@ def test_moving_keeps_the_amounts(db, row):
     """v 없이 부르면 자리만 바뀌고 금액은 그대로다."""
     out = upsert_extra_row(
         body=ExtraRowIn(
-            lab_pk=LAB, version=VERSION, row_key=ROW, label="클라우드 사용료",
+            lab_pk=LAB, version_type=VERSION, row_key=ROW, label="클라우드 사용료",
             yyyymm=YYYYMM, anchor_key="itx",
         ),
         db=db,
@@ -61,8 +61,8 @@ def test_a_brand_new_row_still_needs_its_amounts(db):
     with pytest.raises(HTTPException) as e:
         upsert_extra_row(
             body=ExtraRowIn(
-                lab_pk=LAB, version=VERSION, row_key="test_move_missing",
-                label="없는 행", yyyymm=YYYYMM, anchor_key="misc",
+                lab_pk=LAB, version_type=VERSION, row_key="test_move_missing",
+                label="없는 행", yyyymm=YYYYMM, anchor_key="misc", source="upload",
             ),
             db=db,
         )
@@ -74,7 +74,7 @@ def test_sending_amounts_still_overwrites(db, row):
     zeros = [0.0] * 12
     upsert_extra_row(
         body=ExtraRowIn(
-            lab_pk=LAB, version=VERSION, row_key=ROW, label="클라우드 사용료",
+            lab_pk=LAB, version_type=VERSION, row_key=ROW, label="클라우드 사용료",
             yyyymm=YYYYMM, anchor_key="itx", v=zeros,
         ),
         db=db,
@@ -94,19 +94,19 @@ def test_amount_follows_the_row_to_the_new_anchor(db):
     from app.accounts.overseas.services.extra_rows import read_extra_rows
 
     def totals():
-        per = extra_row_months(read_extra_rows(db, yyyymm=YYYYMM, version=VERSION)).get(LAB, {})
+        per = extra_row_months(read_extra_rows(db, yyyymm=YYYYMM, version_type=VERSION)).get(LAB, {})
         return sum(per.get("misc") or [0]), sum(per.get("it") or [0])
 
     upsert_extra_row(
-        ExtraRowIn(lab_pk=LAB, version=VERSION, row_key="t_anchor_move", label="클라우드",
-                   yyyymm=YYYYMM, anchor_key="misc", v=[10.0] * 12),
+        ExtraRowIn(lab_pk=LAB, version_type=VERSION, row_key="t_anchor_move", label="클라우드",
+                   yyyymm=YYYYMM, anchor_key="misc", v=[10.0] * 12, source="upload"),
         db,
     )
     assert totals() == (120.0, 0.0)
 
     # v 없이 anchor만 바꾼다 = 옮기기
     upsert_extra_row(
-        ExtraRowIn(lab_pk=LAB, version=VERSION, row_key="t_anchor_move", label="클라우드",
+        ExtraRowIn(lab_pk=LAB, version_type=VERSION, row_key="t_anchor_move", label="클라우드",
                    yyyymm=YYYYMM, anchor_key="it", v=None),
         db,
     )

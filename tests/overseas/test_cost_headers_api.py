@@ -35,17 +35,17 @@ def labs(db):
     return pks[0], pks[1]
 
 
-def _put(db, lab_pk, labels, version="forecast", yyyymm=YM, source_file="SARC_2095.xlsx"):
+def _put(db, lab_pk, labels, version_type="forecast", yyyymm=YM, source_file="SARC_2095.xlsx"):
     return upsert_cost_headers(
         CostHeaderIn(
-            lab_pk=lab_pk, version=version, yyyymm=yyyymm, labels=labels, source_file=source_file
+            lab_pk=lab_pk, version_type=version_type, yyyymm=yyyymm, labels=labels, source_file=source_file
         ),
         db=db,
     )
 
 
-def _labels(db, lab_pk, version="forecast", yyyymm=YM):
-    rows = list_cost_headers(yyyymm=yyyymm, version=version, lab_pk=lab_pk, db=db)
+def _labels(db, lab_pk, version_type="forecast", yyyymm=YM):
+    rows = list_cost_headers(yyyymm=yyyymm, version_type=version_type, lab_pk=lab_pk, db=db)
     return rows[0].labels if rows else {}
 
 
@@ -84,21 +84,21 @@ def test_빈_한벌을_보내면_머리글이_지워진다(db, labs):
     assert out.labels == {}
     assert _labels(db, lab) == {}
     # 머리글이 없는 연구소는 목록에 아예 나오지 않는다 — "없다"와 "빈 머리글이 있다"는 다르다.
-    assert [r.lab_pk for r in list_cost_headers(yyyymm=YM, version="forecast", lab_pk=lab, db=db)] == []
+    assert [r.lab_pk for r in list_cost_headers(yyyymm=YM, version_type="forecast", lab_pk=lab, db=db)] == []
 
 
 def test_다른_연구소_버전_기준월은_건드리지_않는다(db, labs):
     lab, other = labs
     _put(db, lab, {"m1": "내 연구소 1월"})
     _put(db, other, {"m1": "다른 연구소 1월"})
-    _put(db, lab, {"m1": "같은 달 실적본 1월"}, version="actual")
+    _put(db, lab, {"m1": "같은 달 실적본 1월"}, version_type="actual")
     _put(db, lab, {"m1": "다른 달 1월"}, yyyymm=OTHER_YM)
 
     # 같은 연구소·같은 달의 속보를 다시 올려 교체한다 — 나머지 셋은 그대로여야 한다.
     _put(db, lab, {"m2": "속보 2월"})
     assert _labels(db, lab) == {"m2": "속보 2월"}
     assert _labels(db, other) == {"m1": "다른 연구소 1월"}
-    assert _labels(db, lab, version="actual") == {"m1": "같은 달 실적본 1월"}
+    assert _labels(db, lab, version_type="actual") == {"m1": "같은 달 실적본 1월"}
     assert _labels(db, lab, yyyymm=OTHER_YM) == {"m1": "다른 달 1월"}
 
 
@@ -142,5 +142,5 @@ def test_알_수_없는_연구소와_버전은_거절한다(db, labs):
         _put(db, "NOPE", {"m1": "1월"})
     assert e.value.status_code == 400
     with pytest.raises(HTTPException) as e:
-        _put(db, lab, {"m1": "1월"}, version="sokbo")
+        _put(db, lab, {"m1": "1월"}, version_type="sokbo")
     assert e.value.status_code == 400

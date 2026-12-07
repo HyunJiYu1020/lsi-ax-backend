@@ -45,9 +45,8 @@ from pathlib import Path
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS, CATEGORY_LABELS_EN, GROUP_CALC, resolve_leaves
 from app.accounts.overseas.endpoints.collect import months_by_category
 from app.accounts.overseas.services.anomaly_rules import scan_pks
-from app.accounts.overseas.services.versions import load_basis, resolve_bases
+from app.accounts.overseas.services.versions import basis_spec, load_basis, resolve_bases
 from app.db.session import SessionLocal
-from app.shared.core.periods import yyyymm
 from tests.overseas.test_upload_to_grid import HDR, MONTHS, _xlsx
 
 # 파일에 적을 소계·합계 행. GROUP_CALC 전부가 아니라 양식에 실제로 있는 것만 넣는다 —
@@ -79,10 +78,10 @@ def build(lab: str, basis: str, out_dir: Path) -> Path:
         # (여기서 베껴 계산하지 않는다). 파트가 나뉜 연구소는 증감분석이 연구소 단위 시트라 파트를
         # 합쳐서 본다.
         pks = set(scan_pks(db, lab, True))
-        by_key = {b.key: b for b in resolve_bases(db, int(y), int(m), "forecast").bases}
+        by_key = {b.key: b for b in resolve_bases(db, int(y) * 100 + int(m), "forecast").bases}
         prev = by_key["prev"]
-        base_ym = yyyymm(prev.year, prev.month)
-        base = months_by_category(db, lab, prev.kind, base_ym) if prev.has_data else {}
+        base_ym = prev.yyyymm
+        base = months_by_category(db, lab, prev.version_type, base_ym) if prev.has_data else {}
 
         def basis_months(key: str, what: str) -> dict:
             b = by_key.get(key)
@@ -91,7 +90,7 @@ def build(lab: str, basis: str, out_dir: Path) -> Path:
                     f"{lab}의 {what} 값이 DB에 없다 ({(b.fallback_note if b else '') or '비교 기준 없음'})"
                     " — 증감분석 세 열 중 하나라도 상대가 없으면 '경고 0건' 파일을 만들 수 없다."
                 )
-            loaded = load_basis(db, (b.year, b.month, b.kind, b.plan_no), pks)
+            loaded = load_basis(db, basis_spec(b), pks)
             out: dict[str, list[float]] = {}
             for pk in pks:
                 for cat, months in loaded.get(pk, {}).items():

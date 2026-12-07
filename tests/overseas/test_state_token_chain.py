@@ -37,15 +37,15 @@ def lab(db):
 
 def _row(db, lab, token, row_key="ux_tok"):
     return upsert_extra_row(
-        ExtraRowIn(lab_pk=lab, version="forecast", row_key=row_key, label="지문시험",
-                   yyyymm=YM, v=[0.0] * 12, state_token=token),
+        ExtraRowIn(lab_pk=lab, version_type="forecast", row_key=row_key, label="지문시험",
+                   yyyymm=YM, v=[0.0] * 12, state_token=token, source="upload"),
         db=db,
     )
 
 
 def _cell(db, lab, token, value="메모"):
     return upsert_cost_extra(
-        ExtraValueIn(lab_pk=lab, version="forecast", row_key="hc", yyyymm=YM,
+        ExtraValueIn(lab_pk=lab, version_type="forecast", row_key="hc", yyyymm=YM,
                      label="지문열", value=value, state_token=token),
         db=db,
     )
@@ -82,7 +82,7 @@ def test_사슬_전용저장_둘_뒤_전체저장이_통과한다(db, lab):
     t2 = _row(db, lab, t1).state_token
     out = save_state(
         db,
-        OverseasState(step=1, basis_year=2095, basis_month=9, V={}, files={}, note={}, state_token=t2),
+        OverseasState(yyyymm=209509, V={}, state_token=t2),
     )
     assert out.get("status") == "ok"
 
@@ -92,12 +92,12 @@ def test_삭제는_지문이_맞을_때만_새_지문을_준다(db, lab):
     _row(db, lab, t0, row_key="ux_tokdel")
     fresh = state_token(db)
     # 낡은 지문으로 삭제 — 거부하지 않고 지워 주되 새 지문은 안 준다
-    out = delete_extra_row(lab_pk=lab, version="forecast", row_key="ux_tokdel", yyyymm=YM,
+    out = delete_extra_row(lab_pk=lab, version_type="forecast", row_key="ux_tokdel", yyyymm=YM,
                            step="취합", client_token=t0, db=db)
     assert out["status"] == "ok" and out["state_token"] is None
     # 맞는 지문으로 삭제 — 새 지문이 온다
     _row(db, lab, None, row_key="ux_tokdel2")
     cur = state_token(db)
-    out = delete_extra_row(lab_pk=lab, version="forecast", row_key="ux_tokdel2", yyyymm=YM,
+    out = delete_extra_row(lab_pk=lab, version_type="forecast", row_key="ux_tokdel2", yyyymm=YM,
                            step="취합", client_token=cur, db=db)
     assert out["status"] == "ok" and out["state_token"]

@@ -28,11 +28,12 @@ def _array(name: str) -> list[dict]:
 
 
 def test_lab_fixture_matches_the_seed() -> None:
-    want = [
-        {"pk": pk, "lab_code": code, "part_code": part, "name": name,
-         "country": country, "sort_order": order, "currency": currency, "is_active": True}
-        for pk, code, part, name, country, order, currency in OVERSEAS_LABS
-    ]
+    want = []
+    for pk, code, part, name, order, currency in OVERSEAS_LABS:
+        # /overseas/labs 응답 모양 — 연구소명 · 파트명은 시드 이름("SARC+ACL · CPU")을 나눈 것이다(seed.py와 같은 규칙).
+        lab_name, _, part_name = name.partition(" · ") if part else (name, "", "")
+        want.append({"pk": pk, "lab_code": code, "part_code": part, "name": name, "lab_name": lab_name,
+                     "part_name": part_name or None, "sort_order": order, "currency": currency, "is_active": True})
     assert _array("LABS") == want, "ref_fixture.mjs의 LABS가 seed.OVERSEAS_LABS와 다르다 — seed에서 다시 생성할 것"
 
 

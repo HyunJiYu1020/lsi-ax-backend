@@ -5,7 +5,7 @@ from app.accounts.overseas.endpoints.aggregate import check_overseas_confirm, ge
 
 BASIS_YEAR = 2026
 # CP 계약은 시점별 스냅샷이라 "어느 버전에서 보는가"를 같이 줘야 한다(services/cp.py).
-AS_OF = f"{BASIS_YEAR:04d}-12"
+AS_OF = BASIS_YEAR * 100 + 12
 
 
 def test_cp_contract_folds_poc_rows_and_quarters(db):
@@ -24,7 +24,7 @@ def test_cp_contract_folds_poc_rows_and_quarters(db):
 def test_cp_contract_missing_year_is_not_zero_but_unregistered(db):
     """계약이 없는 연도는 404도, "0원"도 아니다 — registered=False로 알려야 화면이 CP 정산 칸을
     빈칸으로 둘 수 있다(0으로 채우면 "CP 비용이 0원"으로 읽힌다)."""
-    c = get_cp_contract(year=1999, as_of="1999-12", db=db)
+    c = get_cp_contract(year=1999, as_of=199912, db=db)
 
     assert c.registered is False
     assert c.poc_count == 0 and c.pocs == []
@@ -35,7 +35,7 @@ def test_cp_contract_missing_year_is_not_zero_but_unregistered(db):
 def test_confirm_check_blocks_only_on_missing_fx(db):
     """공통 RULE: 환율 미등록 월이 있으면 확정 불가, 미업로드·사유 미작성은 경고 후 확정 가능.
     그래서 can_confirm은 blocking이 비었는지와 정확히 같아야 하고, 경고만으로는 막히지 않는다."""
-    r = check_overseas_confirm(basis_year=BASIS_YEAR, kind="forecast", db=db)
+    r = check_overseas_confirm(version_type="forecast", db=db)
 
     assert r.can_confirm == (not r.blocking)
     assert bool(r.fx_missing_months) == bool(r.blocking)
@@ -50,24 +50,24 @@ def test_confirm_check_blocks_only_on_missing_fx(db):
 
 def test_confirm_check_blocks_year_without_fx_rates(db):
     """환율이 아예 없는 연도는 12개월 모두 미등록이라 확정할 수 없다."""
-    r = check_overseas_confirm(basis_year=1999, basis_month=9, kind="forecast", db=db)
+    r = check_overseas_confirm(yyyymm=199909, version_type="forecast", db=db)
 
     assert r.can_confirm is False
     assert r.fx_missing_months == list(range(1, 13))
     assert "기준정보 › 환율" in r.blocking[0]
 
 
-def test_confirm_check_rejects_bad_kind(db):
+def test_confirm_check_rejects_bad_version_type(db):
     with pytest.raises(HTTPException) as e:
-        check_overseas_confirm(basis_year=BASIS_YEAR, kind="sokbo", db=db)
+        check_overseas_confirm(version_type="sokbo", db=db)
     assert e.value.status_code == 400
 
 
 def test_labor_ratio_divides_period_sums_not_monthly_ratios(db):
     """공통 RULE(인건비율): 분기·연간은 월별 비율을 평균 내지 않고 합계끼리 나눈다.
     그래서 연간 비율은 분기 4개의 (인건비 합 ÷ 개발비 합)과 같아야 한다."""
-    year = get_labor_ratio(basis_year=BASIS_YEAR, db=db)
-    quarters = [get_labor_ratio(basis_year=BASIS_YEAR, period=f"q{q}", db=db) for q in (1, 2, 3, 4)]
+    year = get_labor_ratio(db=db)
+    quarters = [get_labor_ratio(period=f"q{q}", db=db) for q in (1, 2, 3, 4)]
 
     a = year.rows[0]
     assert a.lab_code == "ALL"
@@ -80,7 +80,7 @@ def test_labor_ratio_divides_period_sums_not_monthly_ratios(db):
 
 def test_labor_ratio_all_row_is_the_sum_of_labs(db):
     """전체 줄은 연구소 줄의 합이다 — 따로 계산해서 어긋나면 "전체 인건비율"이 어느 범위인지 알 수 없다."""
-    r = get_labor_ratio(basis_year=BASIS_YEAR, db=db)
+    r = get_labor_ratio(db=db)
     labs = r.rows[1:]
 
     assert sum(x.total for x in labs) == pytest.approx(r.rows[0].total)
@@ -92,37 +92,37 @@ def test_labor_ratio_all_row_is_the_sum_of_labs(db):
 
 def test_labor_ratio_rejects_bad_arguments(db):
     with pytest.raises(HTTPException) as e:
-        get_labor_ratio(basis_year=BASIS_YEAR, period="h1", db=db)
+        get_labor_ratio(period="h1", db=db)
     assert e.value.status_code == 400
 
     with pytest.raises(HTTPException) as e:
-        get_labor_ratio(basis_year=BASIS_YEAR, version="draft", db=db)
+        get_labor_ratio(version="draft", db=db)
     assert e.value.status_code == 400
 
 
 # ---------- 인건비율도 "어느 버전인가"를 받는다 ----------
 def test_labor_ratio_takes_the_version(db):
-    """집계표와 같은 파라미터(basis_month · kind)로 버전을 고른다 — 기준월을 DB 최신 속보로
+    """집계표와 같은 파라미터(yyyymm · version_type)로 버전을 고른다 — 기준월을 DB 최신 속보로
     혼자 정하면 과거 버전의 인건비율을 낼 수 없다."""
     from app.accounts.overseas.endpoints.aggregate import get_labor_ratio
 
-    f = get_labor_ratio(basis_year=BASIS_YEAR, basis_month=9, kind="forecast", db=db)
-    a = get_labor_ratio(basis_year=BASIS_YEAR, basis_month=8, kind="actual", db=db)
+    f = get_labor_ratio(yyyymm=BASIS_YEAR * 100 + 9, version_type="forecast", db=db)
+    a = get_labor_ratio(yyyymm=BASIS_YEAR * 100 + 8, version_type="actual", db=db)
 
-    assert (f.basis_month, f.kind, f.version_label) == (9, "forecast", "26.09 속보")
-    assert (a.basis_month, a.kind, a.version_label) == (8, "actual", "26.08 실적")
+    assert ((f.yyyymm % 100), f.version_type, f.version_label) == (9, "forecast", "26.09 속보")
+    assert ((a.yyyymm % 100), a.version_type, a.version_label) == (8, "actual", "26.08 실적")
     assert f.rows[0].lab_code == "ALL" and a.rows[0].lab_code == "ALL"
     assert f.rows[0].ratio != a.rows[0].ratio, "속보와 실적이 같은 비율이면 버전이 안 먹은 것이다"
 
 
 def test_labor_ratio_default_is_the_latest_forecast(db):
-    """기준월을 안 보내는 기존 호출은 종전과 같아야 한다."""
+    """기준월을 안 보내면 지금 편성 중인 속보를 본다."""
     from app.accounts.overseas.endpoints.aggregate import get_labor_ratio
 
-    d = get_labor_ratio(basis_year=BASIS_YEAR, db=db)
-    f = get_labor_ratio(basis_year=BASIS_YEAR, basis_month=d.basis_month, kind="forecast", db=db)
+    d = get_labor_ratio(db=db)
+    f = get_labor_ratio(yyyymm=d.yyyymm, version_type="forecast", db=db)
 
-    assert d.kind == "forecast"
+    assert d.version_type == "forecast"
     assert [(r.lab_code, r.ratio) for r in d.rows] == [(r.lab_code, r.ratio) for r in f.rows]
 
 
@@ -132,8 +132,8 @@ def test_labor_ratio_uses_the_same_materials_as_the_aggregate_table(db):
     from app.accounts.overseas.endpoints.aggregate import get_labor_ratio
     from app.accounts.overseas.services.versions import table_inputs
 
-    inp = table_inputs(db, BASIS_YEAR, "cur", False, 9, "forecast")
-    r = get_labor_ratio(basis_year=BASIS_YEAR, basis_month=9, kind="forecast", db=db)
+    inp = table_inputs(db, BASIS_YEAR * 100 + 9, "cur", False, "forecast")
+    r = get_labor_ratio(yyyymm=BASIS_YEAR * 100 + 9, version_type="forecast", db=db)
 
     # 비율이 나온 연구소는 모두 집계표가 세는 연구소 안에 있어야 한다.
     counted = {inp.labs[pk].lab_code for pk in inp.pks}
@@ -145,20 +145,20 @@ def test_labor_split_takes_the_version(db):
     "무엇과 비교한 분해인지"가 응답만 보고 드러나야 한다."""
     from app.accounts.overseas.endpoints.collect import get_labor_split
 
-    s = get_labor_split(basis_year=BASIS_YEAR, basis_month=9, kind="forecast", db=db)
+    s = get_labor_split(yyyymm=BASIS_YEAR * 100 + 9, version_type="forecast", db=db)
 
-    assert (s.basis_month, s.kind) == (9, "forecast")
+    assert ((s.yyyymm % 100), s.version_type) == (9, "forecast")
     assert s.base_label and "." in s.base_label  # "26.08 실적"
     # 두 효과의 합(+ 인력 없는 연구소 몫)이 환차外와 맞아야 한다 — 분해의 정의다.
     assert abs((s.hc_effect + s.rate_effect + s.unsplit) - s.fx_outside) < 1.0
 
 
-def test_labor_split_rejects_bad_month_and_kind(db):
+def test_labor_split_rejects_bad_month_and_version_type(db):
     from app.accounts.overseas.endpoints.collect import get_labor_split
 
     with pytest.raises(HTTPException) as e:
-        get_labor_split(basis_year=BASIS_YEAR, basis_month=13, db=db)
+        get_labor_split(yyyymm=BASIS_YEAR * 100 + 13, db=db)
     assert e.value.status_code == 400
     with pytest.raises(HTTPException) as e:
-        get_labor_split(basis_year=BASIS_YEAR, kind="sok", db=db)
+        get_labor_split(version_type="sok", db=db)
     assert e.value.status_code == 400

@@ -31,8 +31,8 @@ def ym(db):
 
 def _add(db, ym, key, label, monthly, lab=PK):
     ov.upsert_extra_row(
-        ExtraRowIn(lab_pk=lab, version=VER, row_key=key, label=label, yyyymm=ym,
-                   anchor_key="misc", v=[monthly] * 12),
+        ExtraRowIn(lab_pk=lab, version_type=VER, row_key=key, label=label, yyyymm=ym,
+                   anchor_key="misc", v=[monthly] * 12, source="upload"),
         db,
     )
 
@@ -41,7 +41,7 @@ def _entry(db, ym, category_code, lab=PK):
     return db.scalar(
         select(CostEntry).where(
             CostEntry.account_key == "overseas", CostEntry.scope_code == lab,
-            CostEntry.version == VER, CostEntry.yyyymm == ym,
+            CostEntry.version_type == VER, CostEntry.yyyymm == ym,
             CostEntry.category_code == category_code,
         )
     )
@@ -55,7 +55,7 @@ def _total(db, ym, category_code, lab=PK):
 
 
 def _body(ym, **kw):
-    base = dict(yyyymm=ym, version=VER, source_labels=["Other"], target_kind="category",
+    base = dict(yyyymm=ym, version_type=VER, source_labels=["Other"], target_kind="category",
                 target_key="misc", lab_pk=PK, dry_run=True)
     base.update(kw)
     return RowMergeIn(**base)
@@ -203,7 +203,7 @@ def test_rejects_bad_input(db, ym):
 def test_derived_row_is_not_merged(db, ym):
     """파생 행은 합치지 않는다 — 월별 값을 저장하지 않고 계산식만 갖고 있어서 옮길 금액이 없다."""
     ov.upsert_extra_row(
-        ExtraRowIn(lab_pk="ALL", version=VER, row_key="ux_derived_t", label="Other",
+        ExtraRowIn(lab_pk="ALL", version_type=VER, row_key="ux_derived_t", label="Other",
                    yyyymm=ym, anchor_key="misc", is_derived=True,
                    formula={"op": "sum_elementwise", "operands": ["travel", "edu"]}),
         db,
@@ -223,18 +223,15 @@ def test_merge_unconfirms_the_account(db, ym):
     from app.shared.models.version import Version
     from app.shared.schemas.version import VersionAccountStatusUpdate
 
-    year, month = ym // 100, ym % 100
     # 버전 행이 없으면 만든다(바깥 트랜잭션이 롤백되니 DB에는 안 남는다). 스킵하지 않는 이유:
     # 이 테스트가 지키려는 건 "값이 바뀌면 확정이 거짓이 된다"이고, 그건 버전 행 유무와 무관하게
     # 반드시 성립해야 한다 — 로컬 DB에 버전 행이 없다고 조용히 안 돌면 회귀를 못 잡는다.
-    if not db.scalar(
-        select(Version).where(Version.year == year, Version.month == month, Version.kind == VER)
-    ):
-        db.add(Version(year=year, month=month, kind=VER, status="drafting"))
+    if not db.scalar(select(Version).where(Version.yyyymm == ym, Version.version_type == VER)):
+        db.add(Version(yyyymm=ym, version_type=VER, status="drafting"))
         db.flush()
 
     update_version_account(
-        year, month, VER, "overseas",
+        ym, VER, "overseas",
         VersionAccountStatusUpdate(status="done", note="미업로드 2개 포함 확정"), db,
     )
     _add(db, ym, "ux_other_t", "Other", 1.0)
@@ -246,7 +243,7 @@ def test_merge_unconfirms_the_account(db, ym):
     after = next(
         a for a in __import__(
             "app.shared.endpoints.version", fromlist=["x"]
-        ).list_version_accounts(year, month, VER, db)
+        ).list_version_accounts(ym, VER, db)
         if a.account_key == "overseas"
     )
     assert after.status == "drafting"

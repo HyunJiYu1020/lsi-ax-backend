@@ -30,7 +30,7 @@ EN2 = "Decrease due to delayed tape-out"
 
 
 def _rows(**kw):
-    base = dict(lab_code=LAB, version=VER, yyyymm=YM, category_key="labor", block="y",
+    base = dict(lab_code=LAB, version_type=VER, yyyymm=YM, category_key="labor", block="y",
                 remark_plan=EN1, remark_prev=EN2)
     base.update(kw)
     return [ReasonRow(**base)]

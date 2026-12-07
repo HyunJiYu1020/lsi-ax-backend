@@ -13,7 +13,6 @@
 양쪽에 같은 환율(경영계획이 아닌 쪽 버전의 환율)을 써서 환차가 0이고 증감 전부가 환차外다.
 """
 
-import re
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -39,31 +38,34 @@ from app.accounts.overseas.services.variance import (
     variance_rows,
 )
 from app.accounts.overseas.services.versions import (
-    KIND_LABELS,
+    VERSION_TYPE_LABELS,
     active_labs,
-    check_kind,
+    check_version_type_with_plan,
     load_basis,
     scope_pks,
     ym_label,
 )
 
 
-def side_label(year: int, month: int, kind: str, plan_no: str) -> str:
+def side_label(year: int, month: int, version_type: str, version_code: str) -> str:
     """"26.09 속보" · "'27 경영계획 P02" — 화면 verLabel과 같은 모양."""
-    if kind == "plan":
-        return f"'{year % 100:02d} {KIND_LABELS['plan']} {plan_no}".rstrip()
-    return ym_label(year, month, kind)
+    if version_type == "plan":
+        return f"'{year % 100:02d} {VERSION_TYPE_LABELS['plan']} {version_code}".rstrip()
+    return ym_label(year, month, version_type)
 
 
-def _check_side(name: str, year: int, month: int | None, kind: str, plan_no: str | None) -> tuple:
-    check_kind(kind)
-    if kind == "plan":
-        if not plan_no:
-            raise HTTPException(400, f"버전 {name}가 경영계획이면 차수(plan_no)를 같이 줘야 한다.")
-        return (year, 0, "plan", plan_no)
-    if not month or not 1 <= month <= 12:
-        raise HTTPException(400, f"버전 {name}의 월(month)은 1~12여야 한다.")
-    return (year, month, kind, "")
+def _check_side(name: str, ym: int, version_type: str, version_code: str | None) -> tuple:
+    """한 쪽 버전을 (연, 월, 종류, 차수)로. ym은 편성 기준연월(YYYYMM)이고, 경영계획은 달이 없어
+    연도 자리만 쓴다(화면은 YYYY01로 보낸다)."""
+    check_version_type_with_plan(version_type)
+    year, month = ym_year(ym), ym_month(ym)
+    if version_type == "plan":
+        if not version_code:
+            raise HTTPException(400, f"버전 {name}가 경영계획이면 차수({name.lower()}_version_code)를 같이 줘야 한다.")
+        return (year, 0, "plan", version_code)
+    if not 1 <= month <= 12:
+        raise HTTPException(400, f"버전 {name}의 연월(yyyymm)은 월 자리가 01~12여야 한다.")
+    return (year, month, version_type, "")
 
 
 def _slot_month(db: Session, spec: tuple, other: tuple) -> tuple[int, int]:
@@ -73,8 +75,8 @@ def _slot_month(db: Session, spec: tuple, other: tuple) -> tuple[int, int]:
     환차가 0으로 맞는다), 둘 다 경영계획이면 **적용 환율이 실제로 있는** 가장 최근 속보 달을 쓴다.
     "가장 최근 속보 달"만 보면 다음 해 1월처럼 행은 있어도 환율이 아직 없는 달이 걸려 멈춘다.
     """
-    year, month, kind, _ = spec
-    if kind != "plan":
+    year, month, version_type, _ = spec
+    if version_type != "plan":
         return year, month
     if other[2] != "plan":
         return other[0], other[1]
@@ -84,7 +86,7 @@ def _slot_month(db: Session, spec: tuple, other: tuple) -> tuple[int, int]:
 def _latest_forecast_with_rates(db: Session) -> tuple[int, int]:
     yms = db.scalars(
         select(CostEntry.yyyymm).where(
-            CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == "forecast"
+            CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == "forecast"
         ).distinct().order_by(CostEntry.yyyymm.desc()).limit(24)
     ).all()
     for ym in yms:
@@ -107,7 +109,7 @@ def _sim_setup(db: Session, a: tuple, b: tuple) -> tuple[_VarianceSetup, bool, b
     a_year, a_month = _slot_month(db, a, b)
     b_year, b_month = _slot_month(db, b, a)
     # 기준정보(통화 등)는 A 버전 시점 값 — 증감분석이 "지금 보고 있는 버전 시점"을 쓰는 것과 같다.
-    labs = active_labs(db, a_year, a_month)
+    labs = active_labs(db, a_year * 100 + a_month)
     lab_pks = set(labs)
     a_load = (a[0], a_month, a[2], a[3])
     b_load = (b[0], b_month, b[2], b[3])
@@ -116,30 +118,24 @@ def _sim_setup(db: Session, a: tuple, b: tuple) -> tuple[_VarianceSetup, bool, b
     # 추가 행은 그 버전이 저장된 슬롯에서 읽는다. 경영계획은 추가 행 슬롯이 없다 — 증감분석은 그때
     # 보고 있는 속보의 행을 빌리지만, 시뮬레이션은 버전을 자유롭게 고르므로 빌려 올 "보고 있는 속보"가
     # 없다. 아무 달 속보의 행을 붙이면 데이터 없는 경영계획 차수가 그 행만으로 "값 있음"이 된다.
-    cur_extra_rows = [] if a[2] == "plan" else _extra_rows_at(db, a_load, a_year, a_month)
-    base_extra_rows = [] if b[2] == "plan" else _extra_rows_at(db, b_load, b_year, b_month)
+    cur_extra_rows = [] if a[2] == "plan" else _extra_rows_at(db, a_load, a_year * 100 + a_month)
+    base_extra_rows = [] if b[2] == "plan" else _extra_rows_at(db, b_load, b_year * 100 + b_month)
     cur_extras = extra_row_months(cur_extra_rows)
     base_extras = extra_row_months(base_extra_rows)
 
-    split_fx = "plan" not in (a[2], b[2])
-    if split_fx:
-        cur_fx, base_fx = (a[0], a[1], a[2]), (b[0], b[1], b[2])
-    else:
-        # 경영계획이 아닌 쪽의 환율을 양쪽에 쓴다. 둘 다 경영계획이면 A 해의 속보 환율.
-        other = a if a[2] != "plan" else b if b[2] != "plan" else None
-        cur_fx = base_fx = (
-            (other[0], other[1], other[2]) if other else (a_year, a_month, "forecast")
-        )
+    # 각 버전은 자기 환율로 원화 환산한다 — 경영계획은 경영 환율(services/fxcalc.plan_rate_arrays).
+    # 값이 없는 쪽은 0과 비교하므로 그쪽 환율은 쓰이지 않는다 — 다른 쪽 환율을 넣어 둔다(그 해 환율이 없다고 멈추지 않게).
+    split_fx = True
+    cur_fx, base_fx = (a[0], a[1], a[2]), (b[0], b[1], b[2])
+    if not (base_d or base_extras):
+        base_fx = cur_fx
+    elif not (cur_d or cur_extras):
+        cur_fx = base_fx
     note = (
         "증감 = A − B. 환차 = 환율이 움직여서 변한 몫, 환차外 = 증감 − $→원(현지→$ 효과 포함), "
         "환차外(현지→$ 환차 포함) = 증감 − 환차 계. 각 버전은 자기 버전의 적용 환율로 "
-        "원화 환산했다. 금액 단위는 원이다."
+        "원화 환산했다(경영계획은 경영 환율). 금액 단위는 원이다."
     )
-    if not split_fx:
-        note += (
-            " 경영계획이 끼어 있어 환차를 가를 수 없다 — 양쪽에 같은 환율을 써서 환차 칸은 0이고 "
-            "증감 전부가 환차外로 들어가 있다(증감분석과 같은 규칙)."
-        )
     st = _VarianceSetup(
         labs, sorted(labs), cur_d, base_d, cur_extras, base_extras, cur_extra_rows, base_extra_rows,
         cur_fx, base_fx, split_fx, None, "", note,
@@ -149,13 +145,13 @@ def _sim_setup(db: Session, a: tuple, b: tuple) -> tuple[_VarianceSetup, bool, b
 
 def compute_variance_sim(
     db: Session,
-    a_year: int, a_month: int | None, a_kind: str, a_plan_no: str | None,
-    b_year: int, b_month: int | None, b_kind: str, b_plan_no: str | None,
+    a_yyyymm: int, a_version_type: str, a_version_code: str | None,
+    b_yyyymm: int, b_version_type: str, b_version_code: str | None,
     lab_scope: str = "ALL",
 ) -> VarianceSimResult:
     """연구소별 요약(17기간 × 연구소) + lab_scope의 계정별 상세(17기간 × 계정)."""
-    a = _check_side("A", a_year, a_month, a_kind, a_plan_no)
-    b = _check_side("B", b_year, b_month, b_kind, b_plan_no)
+    a = _check_side("A", a_yyyymm, a_version_type, a_version_code)
+    b = _check_side("B", b_yyyymm, b_version_type, b_version_code)
     if a == b:
         raise HTTPException(400, "버전 A와 B가 같다 — 다른 버전을 골라야 비교할 수 있다.")
     st, has_a, has_b = _sim_setup(db, a, b)
@@ -176,7 +172,7 @@ def compute_variance_sim(
     for pk in st.pks:
         lab = st.labs[pk]
         by_code.setdefault(lab.lab_code, []).append(pk)
-        names.setdefault(lab.lab_code, re.sub(r"\s*·.*$", "", lab.name))
+        names.setdefault(lab.lab_code, lab.lab_name)
     groups = [("ALL", "전체 연구소", list(st.pks), True)] + [
         (code, names[code], gpks, False)
         for code, gpks in sorted(by_code.items(), key=lambda kv: (st.labs[kv[1][0]].sort_order, kv[0]))
@@ -219,10 +215,11 @@ def compute_variance_sim(
     )
 
     def side(spec: tuple, has: bool) -> VarianceSimSide:
-        year, month, kind, plan_no = spec
+        year, month, version_type, version_code = spec
+        plan = version_type == "plan"
         return VarianceSimSide(
-            year=year, month=month, kind=kind, plan_no=plan_no,
-            label=side_label(year, month, kind, plan_no), has_data=has,
+            yyyymm=0 if plan else year * 100 + month, year=year if plan else 0, version_type=version_type, version_code=version_code,
+            label=side_label(year, month, version_type, version_code), has_data=has,
         )
 
     return VarianceSimResult(

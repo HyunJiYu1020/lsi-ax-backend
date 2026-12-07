@@ -17,7 +17,7 @@ YYYYMM = 202609
 
 
 def _match(db, labels):
-    r = ov.match_row_labels(RowMatchIn(labels=labels, yyyymm=YYYYMM, version="forecast"), db=db)
+    r = ov.match_row_labels(RowMatchIn(labels=labels, yyyymm=YYYYMM, version_type="forecast"), db=db)
     return {i.label: i for i in r.items}
 
 
@@ -102,7 +102,7 @@ def test_bad_alias_requests_are_rejected(db):
 def test_duplicate_and_blank_labels_collapse(db):
     """같은 이름을 여러 번 보내도 한 건으로 묶고, 빈 이름은 버린다(파일에 빈 행이 섞여 온다)."""
     r = ov.match_row_labels(
-        RowMatchIn(labels=["Travel Expense", "travel expense", "", "   "], yyyymm=YYYYMM, version="forecast"), db=db
+        RowMatchIn(labels=["Travel Expense", "travel expense", "", "   "], yyyymm=YYYYMM, version_type="forecast"), db=db
     )
     assert len(r.items) == 1
 

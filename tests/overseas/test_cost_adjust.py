@@ -36,7 +36,7 @@ def sc(db, lab_pk):
 
 
 def _save(db, pk, cells, code):
-    return cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version="forecast", scenario_code=code, pk=pk, cells=cells))
+    return cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version_type="forecast", scenario_code=code, pk=pk, cells=cells))
 
 
 def _row(t, key):
@@ -65,7 +65,7 @@ def test_final_is_orig_plus_adjust_and_readers_get_final(db, lab_pk, sc):
 
 
 def test_origin_takes_no_adjust(db, lab_pk):
-    """원본(A)에는 조정을 넣지 않는다 — 표의 줄이 전부 조정 불가, 저장 · 미리보기 · 일괄 수정은 400."""
+    """원본(ORG)에는 조정을 넣지 않는다 — 표의 줄이 전부 조정 불가, 저장 · 미리보기 · 일괄 수정은 400."""
     t = cost_adjust.adjust_table(db, YM, "forecast", "ORG", lab_pk)
     assert t.editable and not any(r.adjustable for r in t.rows)
     with pytest.raises(HTTPException):
@@ -110,13 +110,12 @@ def test_each_scenario_has_its_own_adjust(db, lab_pk, sc):
     s2 = scenarios.create_scenario(db, YM, "forecast", "v2").scenario_code
     _save(db, lab_pk, {"k:sal": [-300.0] + [None] * 11}, sc)
     _save(db, lab_pk, {"k:sal": [-100.0] + [None] * 11}, s2)
-    # 시나리오의 [수정](원본 칸 수정표) 저장이 그 시나리오의 조정을 지우면 안 된다
+    # 시나리오 비용 행을 원본에서 다시 복사해도 그 시나리오의 조정은 남는다
     scenarios.save_scenario_lab(
-        db, CostScenarioSaveIn(yyyymm=YM, version="forecast", scenario_code=sc, lab_pk=lab_pk,
-                               cells={"sal": [None, 1500.0] + [None] * 10})
+        db, CostScenarioSaveIn(yyyymm=YM, version_type="forecast", scenario_code=sc, lab_pk=lab_pk, cells={})
     )
     v = _row(cost_adjust.adjust_table(db, YM, "forecast", sc, lab_pk), "k:sal")
-    assert v.adjust[0] == -300.0 and v.final[0] == 700.0 and v.orig[1] == 1500.0
+    assert v.adjust[0] == -300.0 and v.final[0] == 700.0 and v.orig[1] == 1000.0
     assert _row(cost_adjust.adjust_table(db, YM, "forecast", s2, lab_pk), "k:sal").adjust[0] == -100.0
 
 
@@ -142,7 +141,7 @@ def test_finalize_switches_what_reports_read(db, lab_pk, sc):
     assert d["sal"][0] == 1000.0 and d["bonus"][0] == 50.0
     # 불러오기 — 실적 M은 속보 M의 시나리오 목록. 맨 앞 원본은 조정이 없어 고를 수 없는 줄(origin)
     src = load_sources(db, YM, "actual")
-    assert (src["yyyymm"], src["version"]) == (YM, "forecast")
+    assert (src["yyyymm"], src["version_type"]) == (YM, "forecast")
     assert [(i["scenario_code"], i.get("origin", False)) for i in src["items"]] == [("ORG", True), (sc, False)]
     # 실적 1월에 불러오면 속보 1월에서 전망 달(2~12월)만 — 1월 조정(−300)은 실적 달이라 안 온다
     ld = load_adjust(db, YM, "actual", sc, lab_pk)
@@ -161,9 +160,9 @@ def test_actual_month_has_versions_and_finalize_too(db, lab_pk):
     assert s.scenario_code == "SV01"
     # 실적 1월 — 1월은 실적이 들어온 달이라 조정할 수 없고, 2~12월(전망)에 넣는다
     with pytest.raises(HTTPException):
-        cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version="actual", scenario_code="SV01", pk=lab_pk,
+        cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version_type="actual", scenario_code="SV01", pk=lab_pk,
                                                      cells={"k:sal": [-50.0] + [None] * 11}))
-    t = cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version="actual", scenario_code="SV01", pk=lab_pk,
+    t = cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version_type="actual", scenario_code="SV01", pk=lab_pk,
                                                      cells={"k:sal": [None, -50.0] + [None] * 10}))
     assert t.months == list(range(2, 13))
     set_final(db, YM, "actual", "SV01")
@@ -172,7 +171,7 @@ def test_actual_month_has_versions_and_finalize_too(db, lab_pk):
     assert load_cost_version(db, "forecast", YM, {lab_pk})[lab_pk]["sal"][1] == 1000.0
     # 일괄 수정 · 미리보기도 실적 달은 막는다
     with pytest.raises(HTTPException):
-        cost_adjust.bulk_adjust(db, CostAdjustBulkIn(yyyymm=YM, version="actual", scenario_code="SV01", pk=lab_pk,
+        cost_adjust.bulk_adjust(db, CostAdjustBulkIn(yyyymm=YM, version_type="actual", scenario_code="SV01", pk=lab_pk,
                                                      keys=["k:sal"], months=[0], value=1.0))
     with pytest.raises(HTTPException):
         cost_adjust.adjust_table(db, YM, "actual", "SV01", lab_pk, pending_adjust={"k:sal": {0: 1.0}})
@@ -194,12 +193,12 @@ def test_server_gives_every_computed_cell(db, lab_pk):
     labor = _row(t, "k:labor")
     assert labor.mismatch and labor.mismatch[0] == 9999.0 and labor.orig[0] != 9999.0
     # 경영계획 — 조정 없이 원본 표
-    p = db.scalar(select(__import__("app.shared.models.plan", fromlist=["ManagementPlanEntry"]).ManagementPlanEntry.plan_no).limit(1))
+    p = db.scalar(select(__import__("app.shared.models.plan", fromlist=["ManagementPlanEntry"]).ManagementPlanEntry.version_code).limit(1))
     if p:
         from app.shared.models.plan import ManagementPlanEntry
 
         e = db.scalars(select(ManagementPlanEntry).limit(1)).first()
-        pt = cost_adjust.adjust_table(db, e.year * 100 + 1, "plan", "ORG", e.scope_code, e.plan_no)
+        pt = cost_adjust.adjust_table(db, e.year * 100 + 1, "plan", "ORG", e.scope_code, e.version_code)
         assert not pt.editable and all(v is None for r in pt.rows for v in r.adjust)
 
 
@@ -294,7 +293,7 @@ def test_preview_with_unsaved_orig(db, lab_pk, sc):
 
 
 def _bulk(db, pk, code, **kw):
-    return cost_adjust.bulk_adjust(db, CostAdjustBulkIn(yyyymm=YM, version="forecast", scenario_code=code, pk=pk, **kw))
+    return cost_adjust.bulk_adjust(db, CostAdjustBulkIn(yyyymm=YM, version_type="forecast", scenario_code=code, pk=pk, **kw))
 
 
 def test_bulk_moves_final_by_value(db, lab_pk, sc):
@@ -337,9 +336,9 @@ def test_load_all_labs_replaces_forecast_months_only(db, lab_pk, sc):
     # 불러올 곳: 속보 YM 시나리오의 조정 — 1월 · 5월
     _save(db, lab_pk, {"k:sal": [-1.0, None, None, None, -5.0] + [None] * 7}, sc)
     # 대상: 실적 YM 시나리오 — 6월에 이미 조정이 있다
-    cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version="actual", scenario_code=tgt, pk=lab_pk,
+    cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version_type="actual", scenario_code=tgt, pk=lab_pk,
                                                   cells={"k:sal": [None] * 5 + [-6.0] + [None] * 6}))
-    body = dict(yyyymm=YM, version="actual", scenario_code=tgt, src_code=sc)
+    body = dict(yyyymm=YM, version_type="actual", scenario_code=tgt, src_code=sc)
     # 목록이 시나리오마다 가져올 달(2~12월)의 조정 칸 수를 센다 — 1월(실적 달)은 안 센다
     it = cost_adjust.load_sources(db, YM, "actual", lab_pk)["items"][1]
     assert (it["scenario_code"], it["n"], it["n_all"], it["labs"]) == (sc, 1, 1, 1)
@@ -359,15 +358,15 @@ def test_load_from_chosen_version(db, lab_pk, sc):
     """불러올 버전은 고를 수 있다 — 같은 달 속보의 다른 시나리오에서도 가져온다. 목록은 시나리오가 있는 버전만."""
     s2 = scenarios.create_scenario(db, YM, "forecast", "v2").scenario_code
     _save(db, lab_pk, {"k:sal": [None, -7.0] + [None] * 10}, sc)
-    src = cost_adjust.load_sources(db, YM, "forecast", lab_pk, src_yyyymm=YM, src_version="forecast")
-    assert {"yyyymm": YM, "version": "forecast", "label": "31.01 속보"} in src["versions"]
+    src = cost_adjust.load_sources(db, YM, "forecast", lab_pk, src_yyyymm=YM, src_version_type="forecast")
+    assert {"yyyymm": YM, "version_type": "forecast", "label": "31.01 속보"} in src["versions"]
     assert [i["scenario_code"] for i in src["items"]] == ["ORG", sc, s2] and src["items"][1]["n"] == 1
     # 지금 넣고 있는 시나리오 자신은 목록에서 빠진다
-    me = cost_adjust.load_sources(db, YM, "forecast", lab_pk, src_yyyymm=YM, src_version="forecast", scenario_code=s2)
+    me = cost_adjust.load_sources(db, YM, "forecast", lab_pk, src_yyyymm=YM, src_version_type="forecast", scenario_code=s2)
     assert [i["scenario_code"] for i in me["items"]] == ["ORG", sc]
     # 기본값은 여전히 실적 M-1
-    assert (src["default"]["yyyymm"], src["default"]["version"]) == (203012, "actual")
-    ld = cost_adjust.load_adjust(db, YM, "forecast", sc, lab_pk, src_yyyymm=YM, src_version="forecast")
+    assert (src["default"]["yyyymm"], src["default"]["version_type"]) == (203012, "actual")
+    ld = cost_adjust.load_adjust(db, YM, "forecast", sc, lab_pk, src_yyyymm=YM, src_version_type="forecast")
     assert ld["cells"]["k:sal"][1] == -7.0
 
 
@@ -397,15 +396,15 @@ def test_prev_scenario_pick_reads_chosen_prev_scenario(db, lab_pk):
     bulk_upsert_cost_entries(db, [(lab_pk, "actual", "sal", YM, [800.0] * 12), (lab_pk, "forecast", "sal", YM + 1, [900.0] * 12)])
     db.flush()
     a1 = scenarios.create_scenario(db, YM, "actual", "실적 v1").scenario_code
-    cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version="actual", scenario_code=a1, pk=lab_pk,
+    cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM, version_type="actual", scenario_code=a1, pk=lab_pk,
                                                   cells={"k:sal": [None, -50.0] + [None] * 10}))
     try:
-        prev_scenario_pick(basis_year=2031, basis_month=2, kind="forecast", base_version="prev", prev_sc=a1, db=db)
+        prev_scenario_pick(yyyymm=203102, version_type="forecast", base_version="prev", prev_sc=a1, db=db)
         assert db.info[SCENARIO_PICK] == ("overseas", YM, "actual", a1)
         assert load_cost_version(db, "actual", YM, {lab_pk})[lab_pk]["sal"][1] == 750.0
         assert load_cost_version(db, "forecast", YM + 1, {lab_pk})[lab_pk]["sal"][1] == 900.0  # 기준은 최종 그대로
     finally:
         db.info.pop(SCENARIO_PICK, None)
     # 비교 기준이 전실행이 아니면 아무것도 걸지 않는다
-    prev_scenario_pick(basis_year=2031, basis_month=2, kind="forecast", base_version="prior", prev_sc=a1, db=db)
+    prev_scenario_pick(yyyymm=203102, version_type="forecast", base_version="prior", prev_sc=a1, db=db)
     assert SCENARIO_PICK not in db.info

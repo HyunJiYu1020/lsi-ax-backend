@@ -15,7 +15,7 @@ from app.accounts.overseas.cost_groups import AGGREGATE_ROWS, CATEGORY_LABELS, C
 from app.shared.core import row_match
 from app.shared.core.values import n
 from app.accounts.overseas.models import OverseasLab
-from app.shared.core.periods import ym_month, ym_year
+from app.shared.core.periods import ym_year
 from app.db.session import FINAL_VIEW
 from app.shared.models.common import CostEntry, CostEntryDetail
 from app.accounts.overseas.schemas import ExtraRowIn, ExtraRowOut
@@ -42,10 +42,10 @@ def check_lab_pk(db: Session, pk: str, allow_all: bool = False) -> str:
         raise HTTPException(status_code=400, detail=f"알 수 없는 연구소 코드: {pk}")
     return pk
 
-def check_version(version: str) -> str:
-    if version not in ("forecast", "actual"):
-        raise HTTPException(status_code=400, detail='version은 "forecast" 또는 "actual"이어야 합니다.')
-    return version
+def check_version_type(version_type: str) -> str:
+    if version_type not in ("forecast", "actual"):
+        raise HTTPException(status_code=400, detail='version_type은 "forecast" 또는 "actual"이어야 합니다.')
+    return version_type
 
 def operand_months(key: str, by_category: dict[str, list[float]], width: int) -> list[float]:
     """계정 키 하나를 월 배열로 바꾼다. 집계 그룹(인건비 등)이면 리프까지 전개해서 월별로 더한다."""
@@ -55,14 +55,14 @@ def operand_months(key: str, by_category: dict[str, list[float]], width: int) ->
             out[i] += v
     return [round(v, 4) for v in out]
 
-def months_by_category(db: Session, lab_pk: str, version: str, yyyymm: int) -> dict[str, list[float]]:
+def months_by_category(db: Session, lab_pk: str, version_type: str, yyyymm: int) -> dict[str, list[float]]:
     """그 연구소·버전·연월에 저장된 모든 행의 월별 값을 category_code -> 월 배열로 모아 온다.
     파생 행(is_derived)은 제외한다 — 파생값을 다시 파생의 재료로 쓰면 평가가 꼬이고 순환할 수 있다.
     lab_pk가 ALL_SCOPE면 전체 연구소를 계정별로 합산한다(집계 화면의 파생 행이 쓰는 범위) —
     비율은 연구소별로 따로 계산해서 더하면 뜻이 없어지므로, 재료를 먼저 다 더한 뒤 계산해야 한다."""
     stmt = select(CostEntry).where(
         CostEntry.account_key == ACCOUNT_KEY,
-        CostEntry.version == version,
+        CostEntry.version_type == version_type,
         CostEntry.yyyymm == yyyymm,
         CostEntry.is_derived.is_(False),
     )
@@ -74,7 +74,7 @@ def months_by_category(db: Session, lab_pk: str, version: str, yyyymm: int) -> d
         # 틀린다(집계표는 전부터 빼고 있어서 같은 급여 행인데 표와 파생 행 숫자가 달랐다).
         # 빼는 판정은 집계표와 같은 한 곳에서 온다(labs.is_summable).
         stmt = stmt.where(
-            CostEntry.scope_code.in_(summable_pks(db, f"{ym_year(yyyymm):04d}-{ym_month(yyyymm):02d}"))
+            CostEntry.scope_code.in_(summable_pks(db, yyyymm))
         )
     # 파생 행의 재료는 확정 버전의 최종값이다(집계 화면이 쓰는 값).
     entries = list(db.scalars(stmt.execution_options(**{FINAL_VIEW: True})))
@@ -219,7 +219,7 @@ def extra_cell_value(data_type: str, value: str | None, amount: float) -> float 
 def read_extra_rows(
     db: Session,
     yyyymm: int,
-    version: str | None = None,
+    version_type: str | None = None,
     lab_pk: str | None = None,
     rate: list[float] | None = None,
     values: str = "final",
@@ -231,8 +231,8 @@ def read_extra_rows(
     stmt = select(CostEntry).where(
         CostEntry.account_key == ACCOUNT_KEY, CostEntry.label.is_not(None), CostEntry.yyyymm == yyyymm,
     )
-    if version:
-        stmt = stmt.where(CostEntry.version == check_version(version))
+    if version_type:
+        stmt = stmt.where(CostEntry.version_type == check_version_type(version_type))
     if lab_pk:
         stmt = stmt.where(CostEntry.scope_code == check_lab_pk(db, lab_pk, allow_all=True))
 
@@ -263,14 +263,14 @@ def read_extra_rows(
     for entry in entries:
         values, basis = months_by_entry[entry.id], None
         if entry.is_derived and entry.formula:
-            cache_key = (entry.scope_code, entry.version)
+            cache_key = (entry.scope_code, entry.version_type)
             if cache_key not in by_category_cache:
-                materials = months_by_category(db, entry.scope_code, entry.version, yyyymm)
+                materials = months_by_category(db, entry.scope_code, entry.version_type, yyyymm)
                 by_category_cache[cache_key] = scale_materials(materials, rate) if rate else materials
             values, basis = eval_row_formula(by_category_cache[cache_key], entry.formula)
         out.append(
             ExtraRowOut(
-                lab_pk=entry.scope_code, version=entry.version, row_key=entry.category_code, label=entry.label,
+                lab_pk=entry.scope_code, version_type=entry.version_type, row_key=entry.category_code, label=entry.label,
                 label_en=entry.label_en or "", yyyymm=yyyymm, anchor_key=entry.anchor_key, v=values,
                 per=None if entry.is_derived else per_by_entry.get(entry.id),
                 is_derived=entry.is_derived, formula=entry.formula, basis=basis,
@@ -338,7 +338,12 @@ def check_row_formula(formula: dict | None) -> dict:
         )
     if op == "sum_elementwise" and len(operands) < 2:
         raise HTTPException(status_code=400, detail="sum_elementwise는 operands가 2개 이상이어야 합니다.")
-    return {"op": op, "operands": operands}
+    # 1Q~4Q · 연간을 월 결과의 합(sum)으로 낼지 평균(avg)으로 낼지 — 집계 [+ 행 추가]에서 고른다. 없으면 연산별 기본
+    # (나누기는 구간 분자 합 ÷ 분모 합, 나머지는 합).
+    period = formula.get("period")
+    if period is not None and period not in ("sum", "avg"):
+        raise HTTPException(status_code=400, detail="formula.period는 sum | avg만 쓸 수 있습니다.")
+    return {"op": op, "operands": operands, **({"period": period} if period else {})}
 
 
 def check_col_formula(formula: dict | None) -> dict:
@@ -401,7 +406,7 @@ def block_duplicate_label(db: Session, body: ExtraRowIn, existing: CostEntry | N
                 select(CostEntry).where(
                     CostEntry.account_key == ACCOUNT_KEY,
                     CostEntry.scope_code == body.lab_pk,
-                    CostEntry.version == body.version,
+                    CostEntry.version_type == body.version_type,
                     CostEntry.yyyymm == body.yyyymm,
                     CostEntry.label.is_not(None),
                     CostEntry.category_code != body.row_key,

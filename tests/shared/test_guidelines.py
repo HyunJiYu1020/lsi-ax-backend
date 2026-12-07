@@ -154,7 +154,7 @@ def test_past_draft_edits_skips_unedited(db):
     from app.shared.models.generic import VarianceReason
 
     common = dict(
-        account_key=ACCT, basis_year=2099, basis_month=1, kind="forecast", stage="",
+        account_key=ACCT, yyyymm=209901, version_type="forecast", stage="",
         base_version="prev", lab_scope="ALL", saved_at=datetime(2099, 1, 1, tzinfo=timezone.utc),
     )
     db.add_all([

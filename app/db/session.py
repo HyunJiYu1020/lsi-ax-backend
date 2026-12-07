@@ -2,7 +2,7 @@ from collections.abc import Generator
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, and_, create_engine, event, exists, func, or_
+from sqlalchemy import DateTime, and_, create_engine, event, exists, func, or_
 from sqlalchemy.orm import DeclarativeBase, Mapped, ORMExecuteState, Session, mapped_column, sessionmaker, with_loader_criteria
 
 from app.shared.core.config import settings
@@ -17,17 +17,15 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
 class AuditColumns:
-    """모든 테이블이 갖는 네 칸 — 생성자 · 생성일시 · 수정자 · 수정일시. 모델에 같은 이름을 직접 적으면
-    그 정의가 이긴다(설명 문구만 다른 경우). *_by_id는 로그인이 붙으면 채운다 — 지금은 비어 있다."""
+    """모든 테이블이 갖는 두 칸 — 생성일시 · 수정일시. 모델에 같은 이름을 직접 적으면 그 정의가 이긴다
+    (설명 문구만 다른 경우). 생성자 · 수정자 칸은 로그인이 붙을 때 사용자 테이블과 같이 만든다."""
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="최초 입력 시각"
     )
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="최초 입력한 사용자 (users.id)")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
 
 
 class Base(AuditColumns, DeclarativeBase):
@@ -57,7 +55,7 @@ INCLUDE_SCENARIOS = "include_scenarios"
 # **원본을 고치는** 쪽은 최종이 SV01이어도 늘 ORG를 찾고 고쳐야 한다(UPDATE · DELETE도 이 조건을 탄다).
 FINAL_VIEW = "final_view"
 # 집계 화면의 시나리오 셀렉트 · 증감분석의 전실행 시나리오 — 그 요청 동안 "이 달은 최종 대신 이 시나리오"로 읽는다.
-# Session.info[SCENARIO_PICK] = (account_key, yyyymm, version, scenario_code). 다른 달은 그대로 최종을 읽는다.
+# Session.info[SCENARIO_PICK] = (account_key, yyyymm, version_type, scenario_code). 다른 달은 그대로 최종을 읽는다.
 # 요청마다 세션이 새로 열리고 닫히므로(get_db) 다른 요청으로 새지 않는다.
 SCENARIO_PICK = "scenario_pick"
 
@@ -83,7 +81,7 @@ def _values_origin_only(state: ORMExecuteState) -> None:
         # 그 행의 시나리오(같은 계정 · 달 · 속보/실적 · 코드)가 cost_scenarios에서 최종인가
         return exists().where(
             CostScenario.account_key == m.account_key, CostScenario.yyyymm == m.yyyymm,
-            CostScenario.version == m.version, CostScenario.scenario_code == m.scenario_code,
+            CostScenario.version_type == m.version_type, CostScenario.scenario_code == m.scenario_code,
             CostScenario.is_final.is_(True),
         )
 
@@ -93,7 +91,7 @@ def _values_origin_only(state: ORMExecuteState) -> None:
         if not pick:
             return is_final(m)
         acct, ym, ver, code = pick
-        here = and_(m.account_key == acct, m.yyyymm == ym, m.version == ver)
+        here = and_(m.account_key == acct, m.yyyymm == ym, m.version_type == ver)
         return or_(and_(here, m.scenario_code == code), and_(~here, is_final(m)))
 
     state.statement = state.statement.options(

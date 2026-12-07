@@ -1,6 +1,6 @@
 // VM 하네스용 — 서버 없이 돌리는 core.js에 기준정보(연구소 · 비용계정)를 꽂는다.
 //
-// core.js는 이 둘을 코드에 들고 있지 않다(2026-11-25에 걷어냈다): 연구소는 /overseas/labs,
+// core.js는 이 둘을 코드에 들고 있지 않다: 연구소는 /overseas/labs,
 // 비용계정은 공통코드(OVERSEAS_CATEGORY)에서 받는다. 브라우저 하네스(screens_harness ·
 // upload_grid_harness)는 실제 서버에 붙으니 그냥 되지만, vm으로 돌리는 하네스는 fetch가
 // stub이라 아무것도 안 들어온다 — 안 꽂으면 연구소 탭도 계정 행도 빈 채로 돌아서, 업로드

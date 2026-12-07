@@ -31,12 +31,13 @@ def _empty_cells() -> dict[str, dict[str, float]]:
 
 def _table(db, base_version="prev", lab_scope="ALL"):
     """증감분석 표 한 장. 비교할 데이터가 없으면 스킵한다."""
-    from app.accounts.overseas.services.variance import compute_variance_table, current_basis_month
+    from app.accounts.overseas.services.entries import current_basis_month
+    from app.accounts.overseas.services.variance import compute_variance_table
     from fastapi import HTTPException
 
     month = current_basis_month(db) or 1
     try:
-        return compute_variance_table(db, 2026, month, "forecast", base_version, lab_scope, None)
+        return compute_variance_table(db, 2026 * 100 + month, "forecast", base_version, lab_scope, None)
     except HTTPException as e:
         pytest.skip(f"{base_version}/{lab_scope}: 비교할 데이터가 없다 — {e.detail}")
 
@@ -45,11 +46,11 @@ def _labs_by_currency(db) -> dict[str, list[str]]:
     """연구소 코드를 통화별로 묶는다 — 현지통화 연구소가 있는지로 환차 분해 테스트를 가른다."""
     from app.accounts.overseas.services.labs import lab_views
 
-    from app.accounts.overseas.services.variance import current_basis_month
+    from app.accounts.overseas.services.entries import current_basis_month
 
     month = current_basis_month(db) or 1
     out: dict[str, list[str]] = {}
-    for lab in lab_views(db, f"2026-{month:02d}"):
+    for lab in lab_views(db, 202600 + month):
         if not lab.is_active:
             continue
         cur = (lab.currency or "USD").upper()
@@ -252,7 +253,7 @@ def test_endpoint_and_table_use_the_same_split(db):
     if not t.labor_split:
         pytest.skip("인건비 분해를 낼 수 없는 기준이다")
     try:
-        one = get_labor_split(basis_year=2026, base_version="prev", period="y", lab_scope="ALL", db=db)
+        one = get_labor_split(base_version="prev", period="y", lab_scope="ALL", db=db)
     except HTTPException as e:
         pytest.skip(f"비교할 데이터가 없다 — {e.detail}")
 

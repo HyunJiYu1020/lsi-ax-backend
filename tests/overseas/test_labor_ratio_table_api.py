@@ -20,12 +20,12 @@ YEAR_IX = 16  # 17칸 중 연간
 
 @pytest.fixture
 def ratio(db):
-    return get_labor_ratio_table(BASIS_YEAR, "cur", BASIS_MONTH, "forecast", None, db)
+    return get_labor_ratio_table(BASIS_YEAR * 100 + BASIS_MONTH, "cur", "forecast", None, db)
 
 
 @pytest.fixture
 def monthly(db):
-    return get_lab_monthly(BASIS_YEAR, "cur", BASIS_MONTH, "forecast", None, db)
+    return get_lab_monthly(BASIS_YEAR * 100 + BASIS_MONTH, "cur", "forecast", None, db)
 
 
 # ---------- 인건비율 팝업 ----------
@@ -80,7 +80,7 @@ def test_parts_add_up_to_their_lab(ratio):
 
 def test_needs_no_applied_rate(db):
     """달러 표라 환율을 안 쓴다 — 적용 환율이 없는 달이 있어도 비율은 나와야 한다."""
-    t = get_labor_ratio_table(BASIS_YEAR, "cur", BASIS_MONTH, "forecast", None, db)
+    t = get_labor_ratio_table(BASIS_YEAR * 100 + BASIS_MONTH, "cur", "forecast", None, db)
     assert any(b.ratio[YEAR_IX] is not None for b in t.blocks)
 
 
@@ -122,6 +122,6 @@ def test_cp_is_quarter_end_only(monthly):
 def test_rejects_bad_month(db):
     """1~12 밖은 막는다. 0은 "안 줬다"와 같아서 최신 속보 월로 떨어진다(기존 호출 호환)."""
     with pytest.raises(HTTPException) as e:
-        get_lab_monthly(BASIS_YEAR, "cur", 13, "forecast", None, db)
+        get_lab_monthly(BASIS_YEAR * 100 + 13, "cur", "forecast", None, db)
     assert e.value.status_code == 400
-    assert get_lab_monthly(BASIS_YEAR, "cur", 0, "forecast", None, db).basis_month in range(1, 13)
+    assert get_lab_monthly(0, "cur", "forecast", None, db).yyyymm % 100 in range(1, 13)

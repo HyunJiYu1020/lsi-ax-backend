@@ -1,16 +1,15 @@
 from sqlalchemy import select
 
 from app.accounts.overseas.endpoints.collect import ACCOUNT_KEY
-from app.accounts.overseas.services.notes import bulk_upsert_notes as _bulk_upsert_notes
 from app.accounts.overseas.services.reason_rows import upsert_reason_rows
 from app.accounts.overseas.models import OverseasReasonRow
-from app.shared.models.common import CostEntry, CostEntryDetail, Note
+from app.shared.models.common import CostEntry, CostEntryDetail
 from app.shared.models.plan import ManagementPlanEntry, ManagementPlanEntryDetail
 from app.accounts.overseas.services.entries import (
     bulk_upsert_cost_entries,
     bulk_upsert_plan_entries,
     entry_months_bulk,
-    pick_plan_no,
+    pick_plan_version_code,
 )
 from app.accounts.overseas.services.extra_rows import months_by_category
 from app.accounts.overseas.schemas import ReasonRow
@@ -21,7 +20,7 @@ TEST_YM = 209901
 # 그 가상 행이 없어졌을 때 테스트가 "무엇을 덮어쓰는지" 모르는 채로 통과한다).
 TEST_SCOPE = "SARC:CPU"
 TEST_YEAR = 2099
-TEST_PLAN_NO = "P01"
+TEST_PLAN_VERSION_CODE = "P01"
 
 
 def _months(start: float, step: float = 1.0) -> list[float]:
@@ -38,7 +37,7 @@ def test_bulk_upsert_cost_entries_inserts_header_and_details(db):
 
     entries = db.scalars(
         select(CostEntry).where(
-            CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == TEST_YM, CostEntry.version == "forecast"
+            CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == TEST_YM, CostEntry.version_type == "forecast"
         )
     ).all()
     assert {(e.scope_code, e.category_code) for e in entries} == {("SARC:CPU", "hc"), ("SARC:GPU", "hc")}
@@ -57,7 +56,7 @@ def test_bulk_upsert_cost_entries_inserts_header_and_details(db):
 
 
 def test_bulk_upsert_cost_entries_dedup_last_wins(db):
-    """같은 (scope,version,category,yyyymm) 키가 두 번 들어오면 마지막 값이 이겨야 한다."""
+    """같은 (scope,version_type,category,yyyymm) 키가 두 번 들어오면 마지막 값이 이겨야 한다."""
     rows = [
         (TEST_SCOPE, "forecast", "misc", TEST_YM, [0.0] * 12),
         (TEST_SCOPE, "forecast", "misc", TEST_YM, [999.0] * 12),
@@ -70,7 +69,7 @@ def test_bulk_upsert_cost_entries_dedup_last_wins(db):
             CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.scope_code == TEST_SCOPE,
             CostEntry.yyyymm == TEST_YM,
-            CostEntry.version == "forecast",
+            CostEntry.version_type == "forecast",
         )
     )
     amounts = {
@@ -94,7 +93,7 @@ def test_bulk_upsert_cost_entries_conflict_reuses_same_header(db):
             CostEntry.scope_code == "SARC:CPU",
             CostEntry.category_code == "hc",
             CostEntry.yyyymm == TEST_YM,
-            CostEntry.version == "forecast",
+            CostEntry.version_type == "forecast",
         )
     )
 
@@ -106,7 +105,7 @@ def test_bulk_upsert_cost_entries_conflict_reuses_same_header(db):
             CostEntry.scope_code == "SARC:CPU",
             CostEntry.category_code == "hc",
             CostEntry.yyyymm == TEST_YM,
-            CostEntry.version == "forecast",
+            CostEntry.version_type == "forecast",
         )
     )
     assert first_id == second_id
@@ -126,7 +125,7 @@ def test_bulk_upsert_cost_entries_empty_rows_is_noop(db):
 
 
 def test_bulk_upsert_plan_entries(db):
-    bulk_upsert_plan_entries(db, [("SARC:CPU", "hc", TEST_YEAR, _months(1.0))], TEST_PLAN_NO)
+    bulk_upsert_plan_entries(db, [("SARC:CPU", "hc", TEST_YEAR, _months(1.0))], TEST_PLAN_VERSION_CODE)
     db.flush()
 
     entry = db.scalar(
@@ -135,7 +134,7 @@ def test_bulk_upsert_plan_entries(db):
             ManagementPlanEntry.scope_code == "SARC:CPU",
             ManagementPlanEntry.category_code == "hc",
             ManagementPlanEntry.year == TEST_YEAR,
-            ManagementPlanEntry.plan_no == TEST_PLAN_NO,
+            ManagementPlanEntry.version_code == TEST_PLAN_VERSION_CODE,
         )
     )
     assert entry is not None
@@ -153,34 +152,14 @@ def test_bulk_upsert_plan_entries(db):
 
 
 def test_bulk_upsert_plan_entries_empty_rows_is_noop(db):
-    bulk_upsert_plan_entries(db, [], TEST_PLAN_NO)
-
-
-def test_bulk_upsert_notes_dedup_last_wins(db):
-    rows = [
-        ("cur", "y", "ALL", "cat0", "first"),
-        ("cur", "y", "ALL", "cat0", "second"),
-        ("cur", "y", "ALL", "cat1", "other"),
-    ]
-    _bulk_upsert_notes(db, rows)
-    db.flush()
-
-    saved = {
-        n.category_key: n.note_text
-        for n in db.scalars(
-            select(Note).where(
-                Note.account_key == ACCOUNT_KEY, Note.base_version == "cur", Note.period == "y", Note.scope == "ALL"
-            )
-        )
-    }
-    assert saved == {"cat0": "second", "cat1": "other"}
+    bulk_upsert_plan_entries(db, [], TEST_PLAN_VERSION_CODE)
 
 
 def test_bulk_upsert_reason_rows(db):
     reasons = [
         ReasonRow(
             lab_code="SARC",
-            version="forecast",
+            version_type="forecast",
             category_key="c0",
             block="y",
             mon_label="",
@@ -221,37 +200,37 @@ def test_bulk_upsert_reason_rows(db):
 
 
 # ---------- 적용 차수 고르기 ----------
-# 규칙은 pick_plan_no 한 곳에 있다 — 차수 상수를 박아 두면 P01·P02를 확정해도 화면·챗봇이 계속
+# 규칙은 pick_plan_version_code 한 곳에 있다 — 차수 상수를 박아 두면 P01·P02를 확정해도 화면·챗봇이 계속
 # 한 차수만 보고, 저장도 거기로만 들어간다.
 class _Rev:
-    def __init__(self, plan_no, is_final=False, is_confirmed=False):
-        self.plan_no, self.is_final, self.is_confirmed = plan_no, is_final, is_confirmed
+    def __init__(self, version_code, is_final=False, is_confirmed=False):
+        self.version_code, self.is_final, self.is_confirmed = version_code, is_final, is_confirmed
 
 
-def test_pick_plan_no_prefers_the_designated_official_revision():
+def test_pick_plan_version_code_prefers_the_designated_official_revision():
     """★(그 연도 공식 비교 기준)이 있으면 그게 적용 차수다 — 확정 상태보다 사람의 지정이 이긴다."""
     rows = [_Rev("P00", is_confirmed=True), _Rev("P01", is_final=True), _Rev("P02", is_confirmed=True)]
-    assert pick_plan_no(rows) == "P01"
+    assert pick_plan_version_code(rows) == "P01"
 
 
-def test_pick_plan_no_falls_back_to_the_latest_confirmed():
+def test_pick_plan_version_code_falls_back_to_the_latest_confirmed():
     """★가 없으면 **확정된 차수 중 최신**이다. 작성 중인 P02가 있어도 그걸로 넘어가지 않는다 —
     작성 중 숫자로 경영계획 대비를 내면 아직 합의되지 않은 값과 비교하게 된다."""
     rows = [_Rev("P00", is_confirmed=True), _Rev("P01", is_confirmed=True), _Rev("P02")]
-    assert pick_plan_no(rows) == "P01"
+    assert pick_plan_version_code(rows) == "P01"
 
 
-def test_pick_plan_no_uses_a_draft_only_when_nothing_is_confirmed():
+def test_pick_plan_version_code_uses_a_draft_only_when_nothing_is_confirmed():
     """확정된 게 하나도 없으면 가장 최근 차수를 쓴다(빈 화면보다 낫다 — 라벨로 밝힌다).
     차수가 아예 없으면 빈 문자열이다 = "경영계획 데이터 없음"이고 0원이 아니다."""
-    assert pick_plan_no([_Rev("P00"), _Rev("P01")]) == "P01"
-    assert pick_plan_no([]) == ""
+    assert pick_plan_version_code([_Rev("P00"), _Rev("P01")]) == "P01"
+    assert pick_plan_version_code([]) == ""
 
 
-def test_plan_no_order_does_not_depend_on_input_order():
-    """차수 순서는 입력 순서가 아니라 plan_no 순이다 — DB 정렬이 흔들려도 같은 차수를 골라야 한다."""
+def test_plan_version_order_does_not_depend_on_input_order():
+    """차수 순서는 입력 순서가 아니라 version_code 순이다 — DB 정렬이 흔들려도 같은 차수를 골라야 한다."""
     rows = [_Rev("P02", is_confirmed=True), _Rev("P00", is_confirmed=True), _Rev("P01", is_confirmed=True)]
-    assert pick_plan_no(rows) == "P02"
+    assert pick_plan_version_code(rows) == "P02"
 
 
 def test_bulk_upsert_plan_entries_needs_a_revision():
@@ -284,7 +263,7 @@ def test_blank_month_deletes_the_stored_row(db):
     entry = db.scalars(
         select(CostEntry).where(
             CostEntry.account_key == "overseas", CostEntry.scope_code == pk,
-            CostEntry.version == "forecast", CostEntry.yyyymm == ym, CostEntry.category_code == cat,
+            CostEntry.version_type == "forecast", CostEntry.yyyymm == ym, CostEntry.category_code == cat,
         )
     ).one()
     months = entry_months_bulk(db, [entry])[entry.id]

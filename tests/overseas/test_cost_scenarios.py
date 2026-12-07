@@ -1,4 +1,4 @@
-"""시나리오(cost_scenarios 한 줄 · 값 테이블의 scenario_code) — 원본 복사 · 원본 + 수정표 = 최종본 · 원본만 읽기.
+"""시나리오(cost_scenarios 한 줄 · 값 테이블의 scenario_code) — 원본 복사 · 비용은 원본 그대로 · 원본만 읽기.
 
 실제 데이터는 건드리지 않는다: 아무도 안 쓰는 달(2031-03)에 연구소 한 곳의 원본을 만들어 쓰고,
 conftest의 db 픽스처가 끝나면 전부 롤백한다."""
@@ -45,26 +45,24 @@ def test_create_copies_origin_and_reads_stay_origin_only(db, lab_pk):
     assert n_all == n_default * 2
 
 
-def test_save_merges_override_onto_origin(db, lab_pk):
+def test_scenario_cost_cells_cannot_be_edited(db, lab_pk):
+    """시나리오 비용의 원본 칸은 고치지 않는다 — 값이 든 cells는 400, 바꿀 값은 조정으로 넣는다."""
+    from fastapi import HTTPException
+
     s = scenarios.create_scenario(db, YM, "forecast", "v1")
     cells = {"sal": [None] * 12}
     cells["sal"][2] = 1500.0
+    with pytest.raises(HTTPException) as e:
+        scenarios.save_scenario_lab(
+            db, CostScenarioSaveIn(yyyymm=YM, version_type="forecast", scenario_code=s.scenario_code, lab_pk=lab_pk, cells=cells)
+        )
+    assert e.value.status_code == 400 and "조정" in e.value.detail
+    # 빈 cells는 원본에서 다시 복사만 한다 — 시나리오 값 = 원본
     t = scenarios.save_scenario_lab(
-        db, CostScenarioSaveIn(yyyymm=YM, version="forecast", scenario_code=s.scenario_code, lab_pk=lab_pk, cells=cells)
+        db, CostScenarioSaveIn(yyyymm=YM, version_type="forecast", scenario_code=s.scenario_code, lab_pk=lab_pk, cells={})
     )
     sal = next(r for r in t.rows if r.key == "sal")
-    assert sal.final[2] == 1500.0 and sal.final[3] == 1000.0  # 적은 칸만 바뀐다
-    assert sal.override[2] == 1500.0 and sal.override[3] is None
-    assert sal.final[16] == 1000.0 * 11 + 1500.0  # 연간은 월에서 계산
-    labor = next(r for r in t.rows if r.key == "labor")
-    assert labor.final[2] == 1500.0 and not labor.editable  # 소계는 서버가 다시 더한다
-    # 원본은 그대로다.
-    assert load_cost_version(db, "forecast", YM, {lab_pk})[lab_pk]["sal"][2] == 1000.0
-    # 수정표를 비워 다시 저장하면 원본으로 돌아간다.
-    t = scenarios.save_scenario_lab(
-        db, CostScenarioSaveIn(yyyymm=YM, version="forecast", scenario_code=s.scenario_code, lab_pk=lab_pk, cells={})
-    )
-    assert next(r for r in t.rows if r.key == "sal").final[2] == 1000.0
+    assert sal.final[2] == 1000.0 and sal.override[2] is None and sal.final[16] == 12000.0
 
 
 def test_rejects_subtotal_and_duplicate_name(db, lab_pk):
@@ -163,7 +161,7 @@ def test_origin_scenario_row_is_made_by_db(db, lab_pk):
     """원본 줄은 그 달 값이 처음 들어올 때 DB 트리거가 만든다 — 그 달에 최종이 없으면 원본이 최종."""
     bulk_upsert_cost_entries(db, [(lab_pk, "actual", "sal", YM, [1.0] * 12)])
     db.flush()
-    got = {(x.version, x.scenario_code, x.is_final) for x in db.scalars(select(CostScenario).where(CostScenario.yyyymm == YM))}
+    got = {(x.version_type, x.scenario_code, x.is_final) for x in db.scalars(select(CostScenario).where(CostScenario.yyyymm == YM))}
     assert got == {("forecast", "ORG", True), ("actual", "ORG", True)}
 
 
@@ -175,7 +173,7 @@ def test_rows_must_point_to_a_scenario_and_one_final_per_month(db, lab_pk):
     s = scenarios.create_scenario(db, YM, "forecast", "v1")
     sp = db.begin_nested()
     with pytest.raises(IntegrityError):
-        db.add(CostEntry(account_key="overseas", scope_code=lab_pk, yyyymm=YM, version="forecast", category_code="bonus", scenario_code="SV09"))
+        db.add(CostEntry(account_key="overseas", scope_code=lab_pk, yyyymm=YM, version_type="forecast", category_code="bonus", scenario_code="SV09"))
         db.flush()
     sp.rollback()
     sp = db.begin_nested()
@@ -197,3 +195,104 @@ def test_reason_and_vendor_rows_follow_the_scenario(db, lab_pk, sheets):
     for model in (CostEntry, OverseasReasonRow, OverseasVendorRow):
         got = set(db.scalars(scenarios._any(select(model.scenario_code).where(model.yyyymm == YM))))
         assert got == {"ORG"}, model.__tablename__
+
+
+# ---------- 추가 행은 시나리오에서도 모든 연구소에 같은 줄 ----------
+def _two_labs(db):
+    from app.accounts.overseas.models import OverseasLab
+
+    pks = db.scalars(select(OverseasLab.pk).where(OverseasLab.part_code.is_(None)).order_by(OverseasLab.id).limit(2)).all()
+    if len(pks) < 2:
+        pytest.skip("연구소 기준정보가 둘 이상 필요합니다")
+    for pk in pks:
+        bulk_upsert_cost_entries(db, [(pk, "forecast", "sal", YM, [1000.0] * 12)])
+    db.flush()
+    return pks
+
+
+def _extra_row(db, pk, key, label, jan):
+    from app.shared.models.common import CostEntryDetail
+
+    e = CostEntry(
+        yyyymm=YM, account_key="overseas", scope_code=pk, version_type="forecast", category_code=key,
+        label=label, label_en="", anchor_key="misc",
+    )
+    db.add(e)
+    db.flush()
+    db.add(CostEntryDetail(cost_entry_id=e.id, year=YM // 100, period_type="MONTH", period=1, col_name="", amount=jan))
+    db.flush()
+
+
+def _row(t, label):
+    got = [r for r in t.rows if r.custom and r.label == label]
+    return got[0] if got else None
+
+
+def test_other_labs_extra_row_stands_blank_in_the_scenario(db):
+    a, b = _two_labs(db)
+    _extra_row(db, a, "cloud_a", "클라우드 사용료", 7000.0)
+    s = scenarios.create_scenario(db, YM, "forecast", "v1")
+
+    ra = _row(scenarios.scenario_table(db, YM, "forecast", s.scenario_code, a), "클라우드 사용료")
+    rb = _row(scenarios.scenario_table(db, YM, "forecast", s.scenario_code, b), "클라우드 사용료")
+    assert ra and ra.final[0] == 7000.0
+    # 값이 없는 연구소에도 같은 줄이 선다 — 빈칸이지 0이 아니다(미제출과 구분)
+    assert rb and rb.editable and rb.final[:12] == [None] * 12 and rb.original[:12] == [None] * 12
+
+
+def test_typing_into_the_shared_row_is_rejected(db):
+    """다른 연구소에만 있는 추가 행도 시나리오에서 값을 적을 수 없다 — 원본 칸이라서."""
+    from fastapi import HTTPException
+
+    a, b = _two_labs(db)
+    _extra_row(db, a, "cloud_a", "클라우드 사용료", 7000.0)
+    s = scenarios.create_scenario(db, YM, "forecast", "v1")
+    key = _row(scenarios.scenario_table(db, YM, "forecast", s.scenario_code, b), "클라우드 사용료").key
+    with pytest.raises(HTTPException):
+        scenarios.save_scenario_lab(
+            db, CostScenarioSaveIn(yyyymm=YM, version_type="forecast", scenario_code=s.scenario_code, lab_pk=b,
+                                   cells={key: [500.0] + [None] * 11})
+        )
+    assert not db.scalars(select(CostEntry).where(CostEntry.scope_code == b, CostEntry.label.is_not(None),
+                                                  CostEntry.yyyymm == YM)).all()
+
+
+def test_row_added_to_origin_after_the_scenario_shows_the_origin_value(db):
+    a, _ = _two_labs(db)
+    s = scenarios.create_scenario(db, YM, "forecast", "v1")
+    _extra_row(db, a, "cloud_a", "클라우드 사용료", 7000.0)
+
+    ra = _row(scenarios.scenario_table(db, YM, "forecast", s.scenario_code, a), "클라우드 사용료")
+    assert ra.original[0] == 7000.0 and ra.final[0] == 7000.0 and ra.override[0] is None
+
+
+def test_origin_reason_and_vendor_are_edited_in_place(db, lab_pk, sheets):
+    """원본 [수정] — 증감분석 · 외주용역 원본 행을 그 자리에서 고친다(적은 칸만). 사유를 빈 글자로 보내면 지운다."""
+    from app.accounts.overseas.models import OverseasReasonRow, OverseasVendorRow
+    from app.accounts.overseas.schemas import ScenarioReasonCell, ScenarioReasonSaveIn, ScenarioVendorSaveIn
+
+    t = scenarios.reason_table(db, YM, "forecast", "ORG", sheets)
+    assert t.scenario_name == "원본" and t.rows[0].final["cur_value"] == 300
+    t = scenarios.save_reason_lab(
+        db, ScenarioReasonSaveIn(yyyymm=YM, scenario_code="ORG", lab_code=sheets,
+                                 cells={"sal|y": ScenarioReasonCell(cur_value=350, remark_plan="")})
+    )
+    r = t.rows[0]
+    assert r.original["cur_value"] == 350 and r.original["diff_plan"] == 250 and r.original["diff_prev"] == 150
+    assert r.original["remark_plan"] == "" and r.original["remark_prev"] == "prev why"
+
+    cells = [None] * 12
+    cells[2] = 0.0
+    v = scenarios.save_vendor_lab(
+        db, ScenarioVendorSaveIn(yyyymm=YM, scenario_code="ORG", lab_code=sheets, cells={"1": cells})
+    )
+    assert v.rows[0].original[:4] == [10.0, 10.0, 0.0, 10.0]
+    # 행을 다시 만들지 않는다 — 한 벌 그대로.
+    assert len(db.scalars(select(OverseasReasonRow).where(OverseasReasonRow.yyyymm == YM)).all()) == 1
+    assert len(db.scalars(select(OverseasVendorRow).where(OverseasVendorRow.yyyymm == YM)).all()) == 1
+
+
+def test_origin_cost_table_is_still_not_a_scenario(db, lab_pk):
+    """비용 원본은 이 길(시나리오 표)로 고치지 않는다 — 취합 저장(PUT /overseas/state)으로 간다."""
+    with pytest.raises(Exception):
+        scenarios.save_scenario_lab(db, CostScenarioSaveIn(yyyymm=YM, scenario_code="ORG", lab_pk=lab_pk, cells={}))

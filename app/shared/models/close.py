@@ -27,6 +27,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     SmallInteger,
     String,
@@ -38,6 +39,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
+from app.shared.models.common import YYYYMM_CHECK
 
 
 class CloseVoucher(Base):
@@ -48,14 +50,14 @@ class CloseVoucher(Base):
 
     account_key는 분류 **결과**다(부서코드 + 비용계정 → 19개 계정 중 하나). 빈 문자열이면 미분류이고,
     그건 오류가 아니라 "기준정보에 아직 없는 조합"이라는 뜻이다 — 화면이 알림으로 띄우고 담당자가
-    기준정보(close_dept_rules)를 고치거나 직접 지정한다.
+    전표 분류 조건(close_account_criteria)을 고치거나 직접 지정한다.
     """
 
     __tablename__ = "close_vouchers"
     __table_args__ = (
-        UniqueConstraint("basis_year", "basis_month", "voucher_no", "line_no", name="uq_close_vouchers_key"),
-        Index("ix_close_vouchers_period_account", "basis_year", "basis_month", "account_key"),
-        CheckConstraint("basis_month BETWEEN 1 AND 12", name="ck_close_vouchers_basis_month"),
+        UniqueConstraint("yyyymm", "voucher_no", "line_no", name="uq_close_vouchers_key"),
+        Index("ix_close_vouchers_period_account", "yyyymm", "account_key"),
+        CheckConstraint(YYYYMM_CHECK, name="ck_close_vouchers_yyyymm_format"),
         {
             "comment": "실적결산 ERP 전표 라인(연월×전표번호×라인). 받은 값은 고치지 않고, 분류 결과"
             "(account_key)만 채운다. 매핑 판단은 close_voucher_maps에 따로 둔다."
@@ -63,8 +65,9 @@ class CloseVoucher(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="결산 대상 연도(전기일이 아니라 결산 귀속 연도)")
-    basis_month: Mapped[int] = mapped_column(SmallInteger, comment="결산 대상 월(1~12)")
+    yyyymm: Mapped[int] = mapped_column(
+        Integer, comment="결산 대상 연월 YYYYMM 6자리 정수 (예: 202609). 전기일이 아니라 결산 귀속 연월"
+    )
     voucher_no: Mapped[str] = mapped_column(String(20), comment="ERP 전표번호")
     line_no: Mapped[int] = mapped_column(SmallInteger, default=1, comment="전표 안의 라인 번호(한 전표가 여러 줄로 온다)")
     posted_on: Mapped[date | None] = mapped_column(Date, comment="전기일. 결산 귀속월과 다를 수 있어 따로 담는다")
@@ -133,7 +136,8 @@ class CloseVoucherMap(Base):
 
     __tablename__ = "close_voucher_maps"
     __table_args__ = (
-        UniqueConstraint("basis_year", "basis_month", "voucher_no", "line_no", name="uq_close_voucher_maps_key"),
+        UniqueConstraint("yyyymm", "voucher_no", "line_no", name="uq_close_voucher_maps_key"),
+        CheckConstraint(YYYYMM_CHECK, name="ck_close_voucher_maps_yyyymm_format"),
         CheckConstraint(
             "decided_by IN ('ai', 'rule', 'user')", name="ck_close_voucher_maps_decided_by"
         ),
@@ -148,8 +152,7 @@ class CloseVoucherMap(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="결산 대상 연도")
-    basis_month: Mapped[int] = mapped_column(SmallInteger, comment="결산 대상 월(1~12)")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="결산 대상 연월 YYYYMM 6자리 정수 (예: 202609)")
     voucher_no: Mapped[str] = mapped_column(String(20), comment="ERP 전표번호(close_vouchers와 같은 값, FK는 아니다)")
     line_no: Mapped[int] = mapped_column(SmallInteger, default=1, comment="전표 라인 번호")
     account_key: Mapped[str] = mapped_column(String(32), default="", comment="이 매핑이 속한 계정 key(이관 후에는 받은 계정)")
@@ -186,7 +189,7 @@ class CloseMatchRule(Base):
     왜 필요한가: 같은 거래처·같은 과제가 매달 똑같이 온다. AI가 매번 '중간' 신뢰도로 추천하고
     담당자가 매번 같은 연구소로 고치면, 그 수정은 담당자의 머릿속에만 남는다. 두 번 이상 같은 수정을
     하면 화면이 "앞으로 이렇게 할까요?"를 묻고, 승인한 것만 여기 남겨 다음부터는 rule로 자동 적용한다
-    (overseas_carry_defs가 파생 행 유지를 한 번 묻고 남기는 것과 같은 방식).
+    (carry_defs가 파생 행 유지를 한 번 묻고 남기는 것과 같은 방식).
 
     자동으로 규칙을 만들지 않는 이유: 한 달만 예외로 옮긴 전표(그 달에만 다른 연구소가 부담한 비용)도
     두 번 고치면 반복으로 보인다. 규칙이 되면 다음 달에 조용히 틀린 곳으로 붙어서, 틀렸다는 걸
@@ -267,7 +270,8 @@ class CloseAccountStage(Base):
 
     __tablename__ = "close_account_stages"
     __table_args__ = (
-        UniqueConstraint("basis_year", "basis_month", "account_key", name="uq_close_account_stages_key"),
+        UniqueConstraint("yyyymm", "account_key", name="uq_close_account_stages_key"),
+        CheckConstraint(YYYYMM_CHECK, name="ck_close_account_stages_yyyymm_format"),
         {
             "comment": "계정별 결산 전표매핑 상태. 해외연구소는 여기서 '1차 완료'까지만 하고 계정 완료는 "
             "실적 시뮬레이션 [확정]으로만 된다(versions 쪽과 다른 층)."
@@ -275,8 +279,7 @@ class CloseAccountStage(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="결산 대상 연도")
-    basis_month: Mapped[int] = mapped_column(SmallInteger, comment="결산 대상 월(1~12)")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="결산 대상 연월 YYYYMM 6자리 정수 (예: 202609)")
     account_key: Mapped[str] = mapped_column(String(32), comment="계정 key")
     mapping_done: Mapped[bool] = mapped_column(
         Boolean, default=False, comment="전표 매핑을 끝냈는지. 해외연구소는 이게 곧 '1차 완료'다"
@@ -302,7 +305,7 @@ class CloseAccountStage(Base):
 class CloseAccountCriterion(Base):
     """1단계 분류 조건 한 줄 — "어떤 전표가 이 계정인가".
 
-    close_dept_rules와 가른 이유: 그쪽은 (부서코드 × 비용계정) **한 쌍**밖에 못 담는다. 그런데 실제
+    (부서코드 × 비용계정) 한 쌍짜리 표로 두지 않는 이유: 실제
     요구는 "Cost Center가 19개 중 하나" · "적요에 'CP'가 없음" · "Assignment가 'CP-'로 시작" 처럼
     값이 여러 개이고 비교 방식이 여러 가지이며, 둘 이상을 **동시에** 만족해야 하는 경우가 있다.
 

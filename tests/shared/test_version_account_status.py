@@ -14,22 +14,22 @@ from app.shared.models.account import Account
 from app.shared.models.version import Version
 from app.shared.schemas.version import VersionAccountStatusUpdate as Upd
 
-KIND = "forecast"
+VERSION_TYPE = "forecast"
 
 
 @pytest.fixture
 def ver(db):
     """테스트용으로 안 쓰는 연월 버전 하나를 연다(바깥 트랜잭션이 롤백되니 DB에는 안 남는다)."""
-    v = db.scalar(select(Version).where(Version.year == 2099, Version.month == 1, Version.kind == KIND))
+    v = db.scalar(select(Version).where(Version.yyyymm == 209901, Version.version_type == VERSION_TYPE))
     if not v:
-        v = Version(year=2099, month=1, kind=KIND, status="drafting")
+        v = Version(yyyymm=209901, version_type=VERSION_TYPE, status="drafting")
         db.add(v)
         db.flush()
     return v
 
 
 def _args(ver):
-    return dict(year=ver.year, month=ver.month, kind=ver.kind)
+    return dict(yyyymm=ver.yyyymm, version_type=ver.version_type)
 
 
 def test_confirm_stamps_time_and_note(db, ver):
@@ -74,7 +74,7 @@ def test_accounts_without_a_row_come_back_not_started(db, ver):
 def test_unknown_version_or_account_is_rejected(db, ver):
     """열리지 않은 버전이나 없는 계정에는 확정을 남길 수 없다."""
     with pytest.raises(HTTPException) as e:
-        update_version_account(year=1999, month=1, kind=KIND, account_key="overseas", body=Upd(status="done"), db=db)
+        update_version_account(yyyymm=199901, version_type=VERSION_TYPE, account_key="overseas", body=Upd(status="done"), db=db)
     assert e.value.status_code == 404
 
     with pytest.raises(HTTPException) as e:
@@ -124,10 +124,10 @@ def test_unconfirming_a_done_account_reopens_the_version(db, ver):
 def test_confirming_one_account_does_not_undo_an_already_done_version(db):
     """1~8월처럼 버전 단위로 이미 완료된 버전에는 계정별 행이 없다. 거기서 계정 하나를 새로 확정했다고
     "아직 다 안 끝났다"며 작성 중으로 내리면 아무것도 안 바뀌었는데 완료가 풀린다."""
-    v = Version(year=2099, month=2, kind=KIND, status="done")
+    v = Version(yyyymm=209902, version_type=VERSION_TYPE, status="done")
     db.add(v)
     db.flush()
-    out = update_version_account(year=2099, month=2, kind=KIND, account_key="overseas", body=Upd(status="done"), db=db)
+    out = update_version_account(yyyymm=209902, version_type=VERSION_TYPE, account_key="overseas", body=Upd(status="done"), db=db)
 
     assert out.version_done is True
     db.refresh(v)

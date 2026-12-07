@@ -53,8 +53,7 @@ class VoucherIngestIn(BaseModel):
     """전표 적재. 같은 (연월·전표번호·라인)이 다시 오면 전표는 덮어쓰고 매핑은 남긴다
     (공통 RULE: 전표 재수신 시 기존 매핑 유지, 신규만 매칭)."""
 
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     source_file: str = ""
     # True면 이 연월의 기존 전표 중 이번에 안 온 것을 지운다(전기 취소분 반영). 매핑은 지우지 않는다.
     replace: bool = True
@@ -115,8 +114,7 @@ class AccountCriteriaIn(BaseModel):
 
 
 class VoucherIngestResult(BaseModel):
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     received: int = 0
     deleted: int = 0
     # 기존 매핑이 그대로 살아남은 전표 수 / 새로 AI 매칭한 전표 수.
@@ -159,8 +157,7 @@ class MatchRuleIn(BaseModel):
     # 제안이 다음 조회에 다시 뜨지 않게만 한다(TC-085).
     rejected: bool = False
     # True면 등록과 동시에 이 연월의 미매핑·AI 추천 전표에 규칙을 적용한다(담당자 수정은 건드리지 않는다).
-    apply_basis_year: int | None = None
-    apply_basis_month: int | None = None
+    apply_yyyymm: int | None = None
 
 
 class RuleSuggestion(BaseModel):
@@ -210,8 +207,7 @@ class OverseasMappingResult(BaseModel):
     """2단계 가공 · 해외연구소 작업대 한 벌. 상단 표(labs) · 전표별 추천(vouchers/maps) ·
     제외·이관 집계 · 규칙 제안까지 한 번에 내려 화면이 합산을 다시 하지 않게 한다."""
 
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     prev_label: str = ""  # "2026년 9월 속보" 같은 전실행 라벨 — 비교 기준 이름은 서버가 만든다
     labs: list[LabMappingRow] = []
     vouchers: list[VoucherOut] = []
@@ -246,8 +242,7 @@ class MapEdit(BaseModel):
 
 
 class MapEditIn(BaseModel):
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     account_key: str = "overseas"
     edits: list[MapEdit]
 
@@ -263,8 +258,7 @@ class StageOut(BaseModel):
     """계정 하나의 결산 상태. 해외연구소는 mapping_done이 '1차 완료'이고 account_done(실적
     시뮬레이션 [확정])과 따로 간다 — 1차 없이도 2차를 진행할 수 있다."""
 
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     account_key: str
     account_name: str = ""
     mapping_done: bool = False
@@ -279,8 +273,7 @@ class StageOut(BaseModel):
 
 
 class StageIn(BaseModel):
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     account_key: str = "overseas"
     mapping_done: bool
     note: str = ""

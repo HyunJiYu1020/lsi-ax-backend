@@ -29,10 +29,10 @@ _row_no = iter(range(9000, 9999))
 
 # 금액을 넣는 달. 3월은 두 버전(4월 속보 · 3월 실적) 모두 실적 기간이라 같은 환율을 써서 환차가 0이
 # 된다 — 환율이 갈리는 전망 기간(6월)에 넣어야 "$→원 환차가 선다"를 볼 수 있다.
-def _add(db, lab: str, version: str, yyyymm: int, project: str, amount: float, month: int = 6) -> None:
+def _add(db, lab: str, version_type: str, yyyymm: int, project: str, amount: float, month: int = 6) -> None:
     # row_no는 (연구소 · 편성월) 안에서 UNIQUE다 — 실제 업로드와 겹치지 않게 큰 번호를 쓴다.
     row = OverseasVendorRow(
-        lab_code=lab, version=version, yyyymm=yyyymm, row_no=next(_row_no),
+        lab_code=lab, version_type=version_type, yyyymm=yyyymm, row_no=next(_row_no),
         category="테스트", project=project, company="업체", description="내용",
     )
     db.add(row)
@@ -43,7 +43,7 @@ def _add(db, lab: str, version: str, yyyymm: int, project: str, amount: float, m
 
 def _run(db, lab: str):
     return vendor_variance(
-        db, BASIS_YEAR, BASIS_MONTH, "forecast", "cur", "prev", lab, None
+        db, BASIS_YEAR * 100 + BASIS_MONTH, "forecast", "cur", "prev", lab, None
     )
 
 

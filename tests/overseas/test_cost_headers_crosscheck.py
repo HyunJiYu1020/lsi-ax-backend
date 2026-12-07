@@ -116,12 +116,12 @@ def test_프런트가_읽은_머리글을_서버가_그대로_저장한다(db):
     lab = next(lab.pk for lab in all_labs(db))
     out = upsert_cost_headers(
         CostHeaderIn(
-            lab_pk=lab, version="forecast", yyyymm=YM, labels=hdr, source_file="해외연구소_SIRC_M2509.xlsx"
+            lab_pk=lab, version_type="forecast", yyyymm=YM, labels=hdr, source_file="해외연구소_SIRC_M2509.xlsx"
         ),
         db=db,
     )
     assert out.labels == hdr
-    back = list_cost_headers(yyyymm=YM, version="forecast", lab_pk=lab, db=db)
+    back = list_cost_headers(yyyymm=YM, version_type="forecast", lab_pk=lab, db=db)
     assert back[0].labels == hdr
 
 

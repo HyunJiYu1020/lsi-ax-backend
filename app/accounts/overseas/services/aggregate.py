@@ -23,9 +23,6 @@ from app.shared.core.values import n
 from app.accounts.overseas.services.cp import cp_rows_at
 
 
-STEP_COUNT = 3
-
-
 def group_tree(key: str) -> set[str]:
     """그 그룹과 그 아래 모든 하위 키(그룹·리프 전부). 추가 행이 어느 집계에 얹히는지 판정에 쓴다."""
     out = {key}
@@ -34,25 +31,24 @@ def group_tree(key: str) -> set[str]:
     return out
 
 
-# 아래 네 개는 계정 정의(cost_groups)에서 뽑아 쓰는 파생값이다. 공통코드가 바뀌면 같이 바뀌어야
-# 하므로 **제자리 갱신이 되는 그릇**(list·set)에 담고, 갱신은 cost_groups의 reload 훅이 부른다 —
-# 다른 모듈이 `from aggregate import TOT_TREE`로 이름을 들고 있어서 새 객체를 대입하면 그쪽은
-# 옛 값을 계속 본다(frozenset·tuple을 쓰면 애초에 갱신이 불가능하다).
-TOT_LEAVES: list[str] = []
+# 아래는 계정 정의(cost_groups)에서 뽑아 쓰는 파생값이다. 계층이 달마다 다를 수 있어서 값이 아니라
+# **지금 요청이 보는 달의 트리에 붙은 그릇**을 비추는 창이다(cost_groups.derived_set) — 다른 모듈이
+# `from aggregate import TOT_TREE`로 이름을 들고 있어도 그 달 값을 본다. 채우는 건 아래 _rebuild_trees
+# (cost_groups가 달 트리를 만들 때마다 그 트리를 지금 트리로 두고 부른다).
+TOT_LEAVES = cost_groups.derived_list("TOT_LEAVES")
 #: 업로드 여부 판정에 보는 입력 칸(화면 OV_IN = 파생 아닌 모든 행 + 인력).
-INPUT_KEYS: set[str] = set()
-TOT_TREE: set[str] = set()
-LABOR_TREE: set[str] = set()
+INPUT_KEYS = cost_groups.derived_set("INPUT_KEYS")
+TOT_TREE = cost_groups.derived_set("TOT_TREE")
+LABOR_TREE = cost_groups.derived_set("LABOR_TREE")
 #: 추가 행의 anchor_key로 받아들이는 키(= 사용 중인 계정 전부). 여기 없거나 인력(hc)이면 화면과
 #: 똑같이 기타경비(misc)로 떨어뜨린다 — 공통코드에서 끈 코드도 여기서 빠진다.
-ANCHORABLE: set[str] = set()
+ANCHORABLE = cost_groups.derived_set("ANCHORABLE")
 #: "어느 소계에도 넣지 않는다"는 뜻의 특수 자리. anchor_key를 **안 정한 것**(None)과는 다르다 —
 #: None은 "아직 안 골랐다"라서 기타경비로 떨어지고, 이건 "골라서 뺐다"라 어느 합계에도 안 들어간다.
 #: 계정 코드와 섞이지 않게 밑줄 두 개로 감싼다(공통코드에 이런 코드는 만들 수 없다).
 NO_ANCHOR = "__none__"
 
 
-@cost_groups.on_reload
 def _rebuild_trees() -> None:
     TOT_LEAVES[:] = resolve_leaves("tot")
     INPUT_KEYS.clear()
@@ -67,14 +63,14 @@ def _rebuild_trees() -> None:
     REF_ONLY_ANCHORS.clear()
     REF_ONLY_ANCHORS.update(ANCHORABLE - TOT_TREE - {"pct"})
 
-def cp_quarter_amounts(db: Session, year: int, as_of: str) -> tuple[float, float]:
+def cp_quarter_amounts(db: Session, year: int, as_of: int) -> tuple[float, float]:
     """그 해 CP 계약의 분기 금액 (개발비 총액, 인건비) — **$**로 돌려준다.
 
     저장값(overseas_cp_rows)도 계약서 그대로 $ 단위라 환산이 없다 — 아래 식의 ÷4는 분기 분할뿐이다.
     POC 헤더값(poc_total · poc_cost_sum)은 직급 행마다 반복 저장돼 있어 POC 단위로 접어서 더한다
     (행마다 더하면 직급 수만큼 부풀려진다). 연 금액을 4로 나눠 분기 하나치를 만든다.
 
-    as_of("YYYY-MM")는 보고 있는 버전의 기준연월이다. 이 값은 **생략할 수 없다** — 분기 정산액은
+    as_of(YYYYMM)는 보고 있는 버전의 기준연월이다. 이 값은 **생략할 수 없다** — 분기 정산액은
     저장된 값이 아니라 여기서 매번 다시 계산되는 값이라, 시점 없이 "지금 계약"을 읽으면 이미
     마감한 과거 버전의 분기 정산액까지 새 계약액으로 다시 계산된다(services/cp.py 참고)."""
     pocs = {
@@ -95,10 +91,9 @@ def cp_quarter_amounts(db: Session, year: int, as_of: str) -> tuple[float, float
 # 참고 행에 붙은 추가 행을 개발비 합계에 따로 더하지 않는다 — 그러면 "행이 붙은 자리"와 "그 금액이
 # 세어지는 자리"가 달라져서 규칙을 설명할 수 없게 된다. 어느 합계에 넣고 싶은지는 자리를 고를 때
 # 정하면 되는 일이다. 화면도 같은 규칙이다(core.js ovPartEl) — 어긋나면 test_formula_crosscheck가 잡는다.
-REF_ONLY_ANCHORS: set[str] = set()
-# 위 네 개와 같은 이유로 제자리 갱신한다(_rebuild_trees가 채운다). 모듈을 다 읽은 지금 한 번
-# 돌려서 하드코딩 초기값 기준으로 채워 두고, DB를 읽은 뒤에는 reload 훅이 다시 채운다.
-_rebuild_trees()
+REF_ONLY_ANCHORS = cost_groups.derived_set("REF_ONLY_ANCHORS")
+# 위 창들을 채운다 — 이미 만든 트리(기본 트리)에도 지금 한 번 돌린다.
+cost_groups.on_reload(_rebuild_trees)
 
 
 def extra_keys(extra: dict[str, list[float]], tree: set[str]) -> list[str]:
@@ -317,7 +312,7 @@ def pl_rows(
     mode: usd(저장 단위 K$ 그대로) | krw(원화 환산 — rate 필요)
 
     세 가지가 행마다 다르다:
-    - 인력(hc)은 금액이 아니라 명수다 → 환율을 곱하지 않고, 분기·연간은 **합이 아니라 평균**이다
+    - 인력(hc)은 금액이 아니라 명수다 → 환율을 곱하지 않는다. 분기·연간은 계정마다 고른 방식(합 | 평균, 인력 기본 평균)이다
     - 비율(pct)은 MARK UP(B) ÷ **개발비(매출)(tot)** × 100 → 분모가 없으면 빈칸(0%가 아니다).
       분모가 tot인 근거는 화면이 사용자에게 적어 주는 문장이다 — "합계 화면은 MARK UP ÷
       개발비(매출) 계산값"(core.js의 집계표 안내). 지금 쓰지 않는 React(calc.js)는 분모를 A로
@@ -340,10 +335,11 @@ def pl_rows(
         if unit == "pct":
             values, fmt = pct_17(b17, tot17), "pct"
         elif unit == "hc":
-            # 인력은 환율과 무관하고(명수), 기간 집계는 평균이다 — 월별 인원을 더하면 뜻이 없다.
-            values, fmt = to_17(agg_across(pks, d, extras, group_tree(key), None), "avg"), "hc"
+            # 인력은 환율과 무관하다(명수). 분기 · 연간 방식은 계정 설정(기본 평균 — 월별 인원을 더하면 뜻이 없다).
+            values, fmt = to_17(agg_across(pks, d, extras, group_tree(key), None), cost_groups.period_how(key)), "hc"
         else:
-            values, fmt = to_17(agg_across(pks, d, extras, group_tree(key), money_rate)), money_fmt
+            # 금액 계정도 [업로드 양식 관리]에서 평균으로 고른 계정은 분기 · 연간이 월 평균이다.
+            values, fmt = to_17(agg_across(pks, d, extras, group_tree(key), money_rate), cost_groups.period_how(key)), money_fmt
         rows.append({
             "key": key,
             "label": CATEGORY_LABELS.get(key, key),
@@ -378,7 +374,6 @@ class LabGroup:
 
     code: str
     name: str
-    country: str
     pks: tuple[str, ...]
     parts: tuple[tuple[str, str], ...] = ()  # (pk, 하위 줄 라벨)
 
@@ -396,7 +391,7 @@ def _row(label, values, fmt, level=1, total=False, bold=False, muted=False, key=
 
 
 def _lab_label(
-    g: LabGroup, *, cp_quarterly: bool = False, with_country: bool = False, apjt: bool = False
+    g: LabGroup, *, cp_quarterly: bool = False, apjt: bool = False
 ) -> str:
     """연구소 줄 라벨. 프런트가 표마다 따로 붙이던 꼬리말을 그대로 옮긴다.
 
@@ -406,8 +401,6 @@ def _lab_label(
         return f"{g.name} (미청구) NRE · 분기 정산"
     if g.code == "SRCX" and apjt:
         return f"{g.name}(APJT포함)"
-    if with_country and g.country:
-        return f"{g.name} ({g.country})"
     return g.name
 
 
@@ -483,12 +476,12 @@ def lab_tables(
             ]
         return rows
 
-    def labor_rows(fmt, r, cp, *, country=False, ex_label=None, parts=False, head=None):
+    def labor_rows(fmt, r, cp, *, ex_label=None, parts=False, head=None):
         rows = [_row(head, col(all_pks, labor, r, cp), fmt, 0, total=True)]
         if ex_label:
             rows.append(_row(ex_label, col(without("CP", "SRCX"), labor, r, cp), fmt, 0, bold=True))
         for g in groups:
-            rows.append(_row(_lab_label(g, with_country=country), col(g.pks, labor, r, cp), fmt, key=g.code))
+            rows.append(_row(_lab_label(g), col(g.pks, labor, r, cp), fmt, key=g.code))
             if parts:
                 rows += [_row(lb, col([pk], labor, r, cp), fmt, 2, muted=True, key=pk) for pk, lb in g.parts]
         return rows
@@ -553,7 +546,7 @@ def lab_tables(
     out["t3"] = {
         "caption": "③ 인건비(CP_PL) (달러 기준)",
         "note": f"{labor_note} {cp_pl_note} 단위 {usd_unit}.",
-        "rows": labor_rows("usd", None, None, country=True, head=f"인건비({usd_unit})"),
+        "rows": labor_rows("usd", None, None, head=f"인건비({usd_unit})"),
     }
 
     if rate is None:

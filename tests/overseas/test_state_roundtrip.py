@@ -12,7 +12,8 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import select
 
-from app.accounts.overseas.endpoints.collect import yyyymm, get_overseas_state, save_overseas_state as _save_overseas_state
+from app.accounts.overseas.endpoints.collect import get_overseas_state, save_overseas_state as _save_overseas_state
+from app.shared.core.periods import yyyymm
 from app.accounts.overseas.services.entries import filled_cost_yyyymm
 from app.shared.models.common import CostEntry, CostEntryDetail
 
@@ -30,7 +31,7 @@ VERSIONS = ("cur", "prev", "prior", "plan")
 
 @pytest.fixture
 def state(db):
-    return get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    return get_overseas_state(db=db)
 
 
 def dump(s):
@@ -53,7 +54,7 @@ def test_get_put_get_is_identical(db, state):
     before = dump(state)
 
     assert save_overseas_state(state=state, db=db)["status"] == "ok"
-    after = dump(get_overseas_state(basis_year=BASIS_YEAR, db=db))
+    after = dump(get_overseas_state(db=db))
 
     assert after == before, "같은 상태를 저장했는데 다시 읽은 값이 달라졌다"
 
@@ -62,10 +63,10 @@ def test_put_twice_changes_nothing_more(db, state):
     """두 번 저장해도 결과가 같은지(멱등). 재시도·중복 저장이 데이터를 늘리지 않아야 한다 —
     vendor·cp는 '단위 교체'(delete+insert)라 특히 중복 누적이 생기기 쉬운 자리다."""
     save_overseas_state(state=state, db=db)
-    once = dump(get_overseas_state(basis_year=BASIS_YEAR, db=db))
+    once = dump(get_overseas_state(db=db))
 
-    save_overseas_state(state=get_overseas_state(basis_year=BASIS_YEAR, db=db), db=db)
-    twice = dump(get_overseas_state(basis_year=BASIS_YEAR, db=db))
+    save_overseas_state(state=get_overseas_state(db=db), db=db)
+    twice = dump(get_overseas_state(db=db))
 
     assert twice == once
     # 행 수가 늘지 않았는지도 따로 본다(값이 같아도 중복 행이 생기면 다음 단계에서 터진다).
@@ -80,12 +81,10 @@ def test_put_twice_changes_nothing_more(db, state):
 def test_state_shape_is_frozen(db, state):
     """응답 구조. 프런트와 MCP 도구가 이 모양을 그대로 집어 쓰므로 바뀌면 둘 다 깨진다."""
     assert set(state.V) == set(VERSIONS)
-    assert set(state.files) == set(VERSIONS)
-    assert 0 <= state.basis_month <= 12
-    assert state.basis_year == BASIS_YEAR
-    assert state.step >= 0
+    assert 0 <= state.yyyymm % 100 <= 12
+    assert state.yyyymm // 100 == BASIS_YEAR
 
-    # 실적 스냅샷은 cur에만 쓰인다(schemas/overseas.py:21-22).
+    # 실적 스냅샷은 cur에만 쓰인다(app/accounts/overseas/schemas.py OverseasState.actualV).
     assert set(state.actualV) <= {"cur"}
     for snap in state.actualV.values():
         assert 1 <= snap.thru_month <= 12
@@ -96,11 +95,6 @@ def test_state_shape_is_frozen(db, state):
             for key, months in cats.items():
                 # 12의 배수 — 기간을 다음 연도까지 늘려 받는 확장 지점(_entry_months_bulk).
                 assert len(months) % 12 == 0 and len(months) >= 12, f"{version}/{pk}/{key}"
-
-    # 메모 키는 "base|period|scope" 3토막이다 — PUT이 "|"로 쪼개 3개가 아니면 조용히 버린다
-    # (overseas.py:829-831). GET이 다른 모양을 내면 저장이 소리 없이 유실된다.
-    for key in state.note:
-        assert len(key.split("|")) == 3, f"메모 키 모양이 깨졌다: {key!r}"
 
     for row in state.vendor:
         assert len(row.m) == 12
@@ -121,8 +115,8 @@ def test_row_lists_have_a_defined_order(db, state):
     """
     # ① 정렬 키가 유일한지 — 같은 키가 둘 이상이면 그 사이 순서는 ORDER BY로도 정해지지 않는다.
     for name, rows, key in (
-        ("증감사유", state.reason, lambda r: (r.lab_code, r.version, r.category_key, r.block)),
-        ("외주용역", state.vendor, lambda r: (r.lab_code, r.version, r.row_no)),
+        ("증감사유", state.reason, lambda r: (r.lab_code, r.version_type, r.category_key, r.block)),
+        ("외주용역", state.vendor, lambda r: (r.lab_code, r.version_type, r.row_no)),
         ("CP", state.cp, lambda r: (r.year, r.poc_type, r.poc_proj, r.title)),
     ):
         keys = [key(r) for r in rows]
@@ -130,7 +124,7 @@ def test_row_lists_have_a_defined_order(db, state):
 
     # ② 저장을 한 번 끼워도 순서가 그대로인지(upsert가 물리 순서를 바꿔도 영향받지 않아야 한다).
     save_overseas_state(state=state, db=db)
-    after = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    after = get_overseas_state(db=db)
     assert [dump(r) for r in after.reason] == [dump(r) for r in state.reason]
     assert [dump(r) for r in after.cp] == [dump(r) for r in state.cp]
     assert [dump(r) for r in after.vendor] == [dump(r) for r in state.vendor]
@@ -151,7 +145,7 @@ def test_prev_follows_the_version_order_like_the_server_does(db):
     전실행과 집계·증감분석이 쓰는 전실행이 다른 달이 된다(26.09 속보를 열어도 전실행이 26.10 실적).
     그래서 resolve_bases 하나로 푼다. PUT은 prev·prior를 쓰지 않으므로 읽기 규칙만 고정한다."""
     cost = {
-        (e.version, e.yyyymm)
+        (e.version_type, e.yyyymm)
         for e in db.scalars(
             select(CostEntry).where(CostEntry.account_key == "overseas")
         )
@@ -160,13 +154,13 @@ def test_prev_follows_the_version_order_like_the_server_does(db):
         pytest.skip("26.09 속보 · 26.08 실적이 없어 버전 순서를 확인할 수 없다")
 
     # 속보 9월의 전실행 = 실적 8월
-    sok = get_overseas_state(basis_year=BASIS_YEAR, basis_month=9, kind="forecast", db=db)
-    aug = get_overseas_state(basis_year=BASIS_YEAR, basis_month=8, kind="actual", db=db)
+    sok = get_overseas_state(yyyymm=BASIS_YEAR * 100 + 9, version_type="forecast", db=db)
+    aug = get_overseas_state(yyyymm=BASIS_YEAR * 100 + 8, version_type="actual", db=db)
     assert sok.V["prev"].d == aug.V["cur"].d
 
     # 실적 9월의 전실행 = 속보 9월 (같은 달 속보다 — "그 해 최신 실적"이 아니다)
     if ("actual", f"{BASIS_YEAR}09") in cost:
-        act = get_overseas_state(basis_year=BASIS_YEAR, basis_month=9, kind="actual", db=db)
+        act = get_overseas_state(yyyymm=BASIS_YEAR * 100 + 9, version_type="actual", db=db)
         assert act.V["prev"].d == sok.V["cur"].d
 
 
@@ -183,8 +177,8 @@ def test_unregistered_months_survive_the_round_trip(db):
     미등록 칸을 테스트가 직접 만든다 — 시드 데이터는 12개월을 다 채우기 때문에 DB에 있는 걸
     그대로 쓰면 None 쪽은 한 번도 확인되지 않는다.
     detail 행을 지우는 게 "아직 안 올라온 달"의 실제 모양이다."""
-    state = get_overseas_state(basis_year=BASIS_YEAR, db=db)
-    if not state.basis_month:
+    state = get_overseas_state(db=db)
+    if not state.yyyymm % 100:
         pytest.skip("기준월이 없어 당월 속보를 읽을 수 없다")
 
     # 화면에 실제로 내려가는 칸에서 고른다 — 연구소가 추가한 행(label 있는 cost_entries)은 GET이
@@ -209,8 +203,8 @@ def test_unregistered_months_survive_the_round_trip(db):
         .join(CostEntry, CostEntry.id == CostEntryDetail.cost_entry_id)
         .where(
             CostEntry.account_key == "overseas",
-            CostEntry.version == "forecast",
-            CostEntry.yyyymm == yyyymm(BASIS_YEAR, state.basis_month),
+            CostEntry.version_type == "forecast",
+            CostEntry.yyyymm == yyyymm(BASIS_YEAR, state.yyyymm % 100),
             CostEntry.scope_code == pk,
             CostEntry.category_code == cat,
             CostEntryDetail.period_type == "MONTH",
@@ -222,24 +216,37 @@ def test_unregistered_months_survive_the_round_trip(db):
     db.delete(detail)
     db.flush()
 
-    state = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    state = get_overseas_state(db=db)
     assert state.V["cur"].d[pk][cat][j] is None, "detail을 지웠는데 미등록으로 읽히지 않는다"
 
+    # "0으로 올라옴"도 직접 만든다 — 데이터에 0.0 칸이 있으리라는 보장이 없다. 합계 시트(…:TOTAL)는
+    # 파트 합으로 다시 만들어지고 MARK UP %(pct)는 계산하는 줄이라, 둘 다 저장되는 칸이 아니어서 고르지 않는다.
+    zero = next(
+        (
+            (p, k, i)
+            for p, cats in state.V["cur"].d.items() if not p.endswith(":TOTAL")
+            for k, months in cats.items() if k != "pct"
+            for i, v in enumerate(months[:12])
+            if v not in (None, 0.0) and (p, k, i) != (pk, cat, j)
+        ),
+        None,
+    )
+    assert zero is not None, "0으로 바꿔 볼 칸이 없다"
+    state.V["cur"].d[zero[0]][zero[1]][zero[2]] = 0.0
     zeros = [
         (p, k, i)
-        for p, cats in state.V["cur"].d.items()
-        for k, months in cats.items()
+        for p, cats in state.V["cur"].d.items() if not p.endswith(":TOTAL")
+        for k, months in cats.items() if k != "pct"
         for i, v in enumerate(months)
         if v == 0.0
     ]
 
     save_overseas_state(state=state, db=db)
-    after = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    after = get_overseas_state(db=db)
 
     assert after.V["cur"].d[pk][cat][j] is None, f"미등록 칸이 값으로 바뀌었다: {pk}/{cat}[{j}]"
     for p, k, i in zeros:
         assert after.V["cur"].d[p][k][i] == 0.0, f"0으로 올라온 칸이 빈칸이 됐다: {p}/{k}[{i}]"
-    assert zeros, "0.0으로 올라온 칸이 하나도 없어 '0 vs 빈칸' 구분의 반쪽만 확인했다"
 
 
 def test_put_clears_a_month_back_to_blank(db, state):
@@ -268,17 +275,17 @@ def test_put_clears_a_month_back_to_blank(db, state):
     state.V["cur"].d[pk][key][j] = None
     save_overseas_state(state=state, db=db)
 
-    after = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    after = get_overseas_state(db=db)
     assert after.V["cur"].d[pk][key][j] is None, (
         f"None을 보냈는데 {kept}가 그대로 남았다 — 연구소가 비워 보낸 칸을 미제출로 되돌릴 수 없다"
     )
 
     # 다시 숫자를 넣으면 돌아온다(지우기가 한쪽 방향으로만 가는 문이 아닌지 확인).
     # 저장을 한 번 했으므로 토큰이 바뀌었다 — 다시 읽어서(동시 편집 보호) 값을 넣는다.
-    again = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    again = get_overseas_state(db=db)
     again.V["cur"].d[pk][key][j] = kept
     save_overseas_state(state=again, db=db)
-    assert get_overseas_state(basis_year=BASIS_YEAR, db=db).V["cur"].d[pk][key][j] == kept
+    assert get_overseas_state(db=db).V["cur"].d[pk][key][j] == kept
 
 
 # ---------- 값 수정이 실제로 저장되는지 ----------
@@ -305,7 +312,7 @@ def test_edited_month_is_saved(db, state):
 
     state.V["cur"].d[pk][key][j] = new_value
     save_overseas_state(state=state, db=db)
-    after = dump(get_overseas_state(basis_year=BASIS_YEAR, db=db))
+    after = dump(get_overseas_state(db=db))
 
     assert after["V"]["cur"]["d"][pk][key][j] == pytest.approx(new_value)
     # 고친 칸 하나 말고는 그대로여야 한다.
@@ -314,16 +321,6 @@ def test_edited_month_is_saved(db, state):
     # (test_quarter_year_resync 머리 주석). 월 합과 어긋나게 되면
     # 업로드 미리보기가 색으로 알리고, 값은 사람이 다시 올려서 고친다.
     assert after["V"]["cur"] == before["V"]["cur"]
-
-
-def test_save_does_not_move_step(db, state):
-    """[저장](PUT /overseas/state)은 진행 단계를 건드리지 않는다 — 단계는 [다음] · [이전]이
-    PUT /overseas/step으로 옮긴다(tests/overseas/test_step_current_month.py). 지난 달을 보다가 저장해도 계정의
-    현재 진행 상황이 바뀌면 안 된다."""
-    before = get_overseas_state(basis_year=BASIS_YEAR, db=db).step
-    state.step = before + 1
-    save_overseas_state(state=state, db=db)
-    assert get_overseas_state(basis_year=BASIS_YEAR, db=db).step == before
 
 
 # ---------- 거부해야 하는 입력 ----------
@@ -345,7 +342,7 @@ def test_put_rejects_unknown_lab_code_in_reason(db, state):
     연구소 코드(lab_code)라 V의 pk와 검증 대상이 다르다."""
     from app.accounts.overseas.schemas import ReasonRow
 
-    state.reason.append(ReasonRow(lab_code="NOPE", version="forecast", category_key="sal", block="y"))
+    state.reason.append(ReasonRow(lab_code="NOPE", version_type="forecast", category_key="sal", block="y"))
 
     with pytest.raises(HTTPException) as e:
         save_overseas_state(state=state, db=db)
@@ -373,7 +370,7 @@ def test_rejected_put_saves_nothing(db, state):
     with pytest.raises(HTTPException):
         save_overseas_state(state=state, db=db)
 
-    after = dump(get_overseas_state(basis_year=BASIS_YEAR, db=db))
+    after = dump(get_overseas_state(db=db))
     assert after == before, "거부된 저장이 일부 반영됐다"
 
 
@@ -383,7 +380,7 @@ def test_rejected_put_saves_nothing(db, state):
 def test_state_token_is_issued_and_stable(db, state):
     """GET이 토큰을 내려주고, 아무것도 바뀌지 않았으면 같은 토큰이 나온다."""
     assert state.state_token, "GET이 state_token을 안 내려준다"
-    again = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    again = get_overseas_state(db=db)
     assert again.state_token == state.state_token
 
 
@@ -394,7 +391,7 @@ def test_state_token_changes_after_a_save(db, state):
     res = save_overseas_state(state=state, db=db)
 
     assert res["state_token"] and res["state_token"] != before, "PUT이 새 토큰을 안 준다"
-    assert get_overseas_state(basis_year=BASIS_YEAR, db=db).state_token == res["state_token"]
+    assert get_overseas_state(db=db).state_token == res["state_token"]
 
 
 def test_stale_token_is_rejected_with_409(db, state):
@@ -403,7 +400,7 @@ def test_stale_token_is_rejected_with_409(db, state):
     stale = state.state_token
 
     # 다른 세션이 먼저 저장했다고 가정
-    other = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    other = get_overseas_state(db=db)
     save_overseas_state(state=other, db=db)
 
     state.state_token = stale
@@ -418,9 +415,9 @@ def test_stale_token_is_rejected_with_409(db, state):
 def test_conflict_saves_nothing(db, state):
     """409로 막힌 저장은 아무것도 남기지 않는다 — 검증이 쓰기보다 앞에 있어야 한다."""
     stale = state.state_token
-    other = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    other = get_overseas_state(db=db)
     save_overseas_state(state=other, db=db)
-    after_other = dump(get_overseas_state(basis_year=BASIS_YEAR, db=db))
+    after_other = dump(get_overseas_state(db=db))
 
     # 값을 고쳐서 옛 토큰으로 보낸다
     pk, cat = next(((p, c) for p, cats in state.V["cur"].d.items() for c in cats), (None, None))
@@ -432,12 +429,12 @@ def test_conflict_saves_nothing(db, state):
     with pytest.raises(HTTPException):
         save_overseas_state(state=state, db=db)
 
-    assert dump(get_overseas_state(basis_year=BASIS_YEAR, db=db)) == after_other, "충돌인데 일부가 저장됐다"
+    assert dump(get_overseas_state(db=db)) == after_other, "충돌인데 일부가 저장됐다"
 
 
 def test_empty_token_skips_the_check(db, state):
     """토큰을 안 보내면 검사하지 않는다."""
-    other = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    other = get_overseas_state(db=db)
     save_overseas_state(state=other, db=db)  # 토큰이 낡게 만든다
 
     state.state_token = ""
@@ -445,19 +442,19 @@ def test_empty_token_skips_the_check(db, state):
 
 
 # ---------- 경영계획 차수 ----------
-# 읽기는 적용 차수(★ → 확정 최신 → 최신), 쓰기는 "확정되지 않은 차수"만 대상으로 한다.
+# 읽기는 적용 차수(★ → 확정 최신 → 최신), 쓰기는 "최종(★)으로 확정된 차수"만 빼고 대상으로 한다(core/plan_lock).
 def test_state_tells_which_plan_revision_it_is(db, state):
     """GET이 V["plan"]의 차수를 같이 준다 — 화면이 "P02 기준"이라고 밝힐 수 있어야 한다.
     차수가 없으면 빈 문자열이고, 그건 "경영계획 0원"이 아니라 "데이터 없음"이다."""
-    from app.accounts.overseas.services.entries import applied_plan_no
+    from app.accounts.overseas.services.entries import applied_plan_version_code
 
-    assert state.plan_no == applied_plan_no(db, BASIS_YEAR)
-    if not state.plan_no:
+    assert state.plan_version_code == applied_plan_version_code(db, BASIS_YEAR)
+    if not state.plan_version_code:
         assert not state.V["plan"].d
 
 
 def test_save_does_not_overwrite_a_confirmed_plan_revision(db, state):
-    """확정된 차수는 화면 저장이 덮지 않는다 — 덮으면 "확정"이 뜻을 잃고, 이미 보고한 경영계획
+    """최종(★)으로 확정된 차수는 화면 저장이 덮지 않는다 — 덮으면 이미 보고한 경영계획
     대비 숫자가 소급해서 바뀐다. 막지 않고 건너뛰되 응답(plan_skipped)에 밝혀야 한다 —
     조용히 버리면 경영계획이 안 들어간 걸 아무도 모른다."""
     from app.accounts.overseas.services.entries import plan_version_rows
@@ -466,9 +463,13 @@ def test_save_does_not_overwrite_a_confirmed_plan_revision(db, state):
     rows = plan_version_rows(db, BASIS_YEAR)
     if not rows:
         pytest.skip("그 해 경영계획 차수가 없어 확정 상태를 만들 수 없다")
+    star = next((r for r in rows if r.is_final), rows[0])
     for r in rows:
-        r.is_confirmed = True
+        r.is_final = r is star
     db.flush()
+    star.is_confirmed = True
+    db.flush()
+    state.plan_version_code = star.version_code
 
     # 경영계획 값을 하나 넣어 보낸다(화면이 들고 있는 비교용 값과 같은 모양).
     pk = next(iter(state.V["cur"].d), None)
@@ -485,20 +486,20 @@ def test_save_does_not_overwrite_a_confirmed_plan_revision(db, state):
 
 
 def test_save_opens_the_first_revision_when_the_year_has_none(db, state):
-    """그 해 차수가 아예 없으면 첫 차수(P00)를 만들어 저장한다 — 종전 동작 그대로다.
-    차수가 하나라도 있으면 그때부터 "확정되지 않은 차수"만 대상이다(위 테스트)."""
+    """그 해 차수가 아예 없으면 첫 차수(P00)를 만들어 저장한다.
+    차수가 하나라도 있으면 그때부터 "최종(★)으로 확정되지 않은 차수"만 대상이다(위 테스트)."""
     from app.shared.models.plan import ManagementPlanVersion
-    from app.accounts.overseas.services.entries import FIRST_PLAN_NO
+    from app.accounts.overseas.services.entries import FIRST_PLAN_VERSION_CODE
 
     year = 2097  # 실제 데이터와 안 겹치는 미래 연도
     assert not db.scalars(select(ManagementPlanVersion).where(ManagementPlanVersion.year == year)).all()
     pk = next(iter(state.V["cur"].d), None)
     if pk is None:
         pytest.skip("저장할 연구소 값이 없다")
-    state.basis_year = year
+    state.yyyymm = year * 100 + state.yyyymm % 100
     # 그 해(2097) 경영계획 차수는 아직 없다 — 지금 상태가 들고 있는 차수(올해 ★ 차수)를 그대로
     # 두면 "다른 해의 차수에 저장"이 되어 이 테스트가 보려는 분기(첫 차수 열기)를 안 지난다.
-    state.plan_no = ""
+    state.plan_version_code = ""
     state.V["plan"].d = {pk: {"hc": [3.0] * 12}}
 
     out = save_overseas_state(state, db=db)
@@ -506,7 +507,7 @@ def test_save_opens_the_first_revision_when_the_year_has_none(db, state):
     assert "plan_skipped" not in out
     opened = db.scalar(
         select(ManagementPlanVersion).where(
-            ManagementPlanVersion.year == year, ManagementPlanVersion.plan_no == FIRST_PLAN_NO
+            ManagementPlanVersion.year == year, ManagementPlanVersion.version_code == FIRST_PLAN_VERSION_CODE
         )
     )
     assert opened is not None and opened.is_confirmed is False
@@ -520,22 +521,22 @@ def test_month_with_no_rows_comes_back_empty_not_substituted(db):
 
     화면이 속보 2026년 11월을 열었는데 `select * from cost_entries where yyyymm='202611'`이
     0행이면, 업로드 현황은 전 연구소 "미"가 맞다. build_state가 기준월을
-    current_basis_month(DB의 최신 속보월)로 **짐작**하면 직전 달 데이터를 cur로 내려주고,
+    DB의 최신 속보 연월로 **짐작**하면 직전 달 데이터를 cur로 내려주고,
     화면은 그걸 11월 버킷에 써넣어 ✓가 켜진다. 짐작하지 않는 것을 고정한다."""
     empty_month = 11
     rows = db.scalars(
         select(CostEntry).where(
             CostEntry.account_key == "overseas",
-            CostEntry.version == "forecast",
+            CostEntry.version_type == "forecast",
             CostEntry.yyyymm == yyyymm(BASIS_YEAR, empty_month),
         )
     ).all()
     if rows:
         pytest.skip(f"{BASIS_YEAR}-{empty_month:02d} 속보 행이 이미 있어 '빈 달'로 쓸 수 없다")
 
-    s = get_overseas_state(basis_year=BASIS_YEAR, basis_month=empty_month, db=db)
+    s = get_overseas_state(yyyymm=BASIS_YEAR * 100 + empty_month, db=db)
 
-    assert s.basis_month == empty_month, "보낸 달을 그대로 돌려줘야 화면이 그 달 버킷에 써넣는다"
+    assert s.yyyymm % 100 == empty_month, "보낸 달을 그대로 돌려줘야 화면이 그 달 버킷에 써넣는다"
     assert s.V["cur"].d == {}, "그 달에 행이 없는데 다른 달 데이터가 cur로 들어왔다"
 
 
@@ -550,16 +551,16 @@ def test_month_with_rows_still_comes_back_filled(db):
     if not latest:
         pytest.skip("속보 행이 없다")
 
-    s = get_overseas_state(basis_year=latest // 100, basis_month=latest % 100, db=db)
+    s = get_overseas_state(yyyymm=latest, db=db)
 
-    assert s.basis_month == latest % 100
+    assert s.yyyymm % 100 == latest % 100
     assert s.V["cur"].d, "행이 있는 달인데 cur가 비어서 왔다"
 
 
 def test_omitting_the_month_falls_back_to_the_latest(db):
-    """달을 안 보내는 호출은 DB의 최신 속보월로 짐작한다."""
-    from app.accounts.overseas.services.entries import current_basis_month
+    """연월을 안 보내는 호출은 DB의 최신 속보 연월로 짐작한다."""
+    from app.accounts.overseas.services.entries import current_basis_yyyymm
 
-    s = get_overseas_state(basis_year=BASIS_YEAR, db=db)
+    s = get_overseas_state(db=db)
 
-    assert s.basis_month == current_basis_month(db)
+    assert s.yyyymm == current_basis_yyyymm(db)

@@ -59,11 +59,9 @@ class CommonCode(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="최초 등록 시각"
     )
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="등록한 사용자 (users.id)")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="마지막으로 수정한 사용자 (users.id)")
 
 
 class ErrorLog(Base):
@@ -86,7 +84,7 @@ class ErrorLog(Base):
     # --- 추적 정보: SSO 전까지 user_id·session_id는 비어 있다(컬럼만 미리 맞춰 둔다) ---
     trace_id: Mapped[str | None] = mapped_column(String(50), comment="요청 1건을 잇는 추적 id (요청마다 생성)")
     user_id: Mapped[str | None] = mapped_column(
-        String(50), comment="요청한 사용자 식별자(사번). SSO 연동 전까지는 NULL — 표준이 문자열 사번이라 users.id FK가 아니다"
+        String(50), comment="요청한 사용자 식별자(사번). SSO 연동 전까지는 NULL — 표준이 문자열 사번이라 사용자 테이블 FK가 아니다"
     )
     session_id: Mapped[str | None] = mapped_column(String(100), comment="세션 id. SSO 연동 전까지는 NULL")
 

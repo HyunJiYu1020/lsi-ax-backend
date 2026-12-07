@@ -32,7 +32,7 @@ pytestmark = [
 # step(화면 탭)·usd_unit(표시 단위)이 빠지면 여기서 통과한 시나리오가 실제 화면에서 다르게 돈다.
 BASE_CONTEXT = {
     "key": "overseas", "name": "해외연구소", "step": "취합",
-    "lab_pk": "SARC:CPU", "version": "cur", "version_api": "forecast",
+    "lab_pk": "SARC:CPU", "version": "cur", "version_type": "forecast",
     "yyyymm_api": 209801, "year": 2098, "usd_unit": "kdollar",
 }
 

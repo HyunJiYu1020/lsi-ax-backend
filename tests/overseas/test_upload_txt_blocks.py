@@ -82,7 +82,7 @@ def names(r):
 # ---------- 일반 연구소: 세 블록 ----------
 
 def test_three_markers_split_one_file_into_the_three_form_sheets():
-    r = run_js(None, file="해외연구소_SIRC_M2611A.txt", lab="SIRC",
+    r = run_js(None, file="해외연구소_SIRC_202611.txt", lab="SIRC",
                text=txt(block("비용", COST), block("증감분석", RSN), block("외주용역", OUTS)))
     assert names(r) == ["Format", "Analysis", "LIST of Outsourcing Expenses"], names(r)
     # 자리는 엑셀과 같이 갈린다: 비용은 연구소 자리에, 증감사유·외주용역은 연구소 단위 카드에.
@@ -93,7 +93,7 @@ def test_three_markers_split_one_file_into_the_three_form_sheets():
 
 def test_english_sheet_names_work_as_markers_too():
     """연구소가 구분자를 양식 시트명(영문)으로 적어 보내도 같다 — 외워야 하는 이름을 하나로 못 정한다."""
-    r = run_js(None, file="해외연구소_SIRC_M2611A.txt", lab="SIRC",
+    r = run_js(None, file="해외연구소_SIRC_202611.txt", lab="SIRC",
                text=txt(block("Format", COST), block("Analysis", RSN),
                         block("LIST of Outsourcing Expenses", OUTS)))
     assert names(r) == ["Format", "Analysis", "LIST of Outsourcing Expenses"], names(r)
@@ -101,7 +101,7 @@ def test_english_sheet_names_work_as_markers_too():
 
 def test_title_rows_alone_also_split_the_file():
     """구분자를 안 적고 시트를 그냥 이어 붙인 파일도 읽힌다 — 양식 제목 행이 경계가 된다."""
-    r = run_js(None, file="해외연구소_SIRC_M2611A.txt", lab="SIRC",
+    r = run_js(None, file="해외연구소_SIRC_202611.txt", lab="SIRC",
                text=txt(block("", COST), block("", RSN), block("", OUTS)))
     assert names(r) == ["Format", "Analysis", "LIST of Outsourcing Expenses"], names(r)
 
@@ -114,10 +114,11 @@ def test_five_markers_land_in_their_own_places_for_a_part_split_lab():
     'SARC+ACL Total (CPU+GPU)'처럼 총계 제목에 파트 글자가 들어 있어서, 보는 순서를 틀리면
     총계 블록이 CPU 자리로 간다 — 그래서 총계를 **먼저** 본다(ovTxtMark).
     """
-    r = run_js(None, file="해외연구소_SARC_M2611A.txt", lab="SARC",
+    r = run_js(None, file="해외연구소_SARC_202611.txt", lab="SARC",
                text=txt(block("CPU", COST), block("GPU", COST), block("총계", COST),
                         block("증감사유", RSN), block("외주용역", OUTS)))
-    assert names(r) == ["CPU", "GPU", "Format", "Analysis", "LIST of Outsourcing Expenses"], names(r)
+    # 파트 시트명은 파트명이다(GPU 파트의 이름은 'GPU (ACL)'). 구분자는 파트코드(GPU)로 적어 와도 그 파트로 간다.
+    assert names(r) == ["CPU", "GPU (ACL)", "TOTAL", "Analysis", "LIST of Outsourcing Expenses"], names(r)
     assert [p["pk"] for p in r["pends"]] == ["SARC:CPU", "SARC:GPU", "SARC:TOTAL", "SARC"], \
         [p["pk"] for p in r["pends"]]
     assert not [x for p in r["pends"] for x in p["errs"]], [p["errs"] for p in r["pends"]]
@@ -131,7 +132,7 @@ def test_a_total_row_inside_a_block_is_not_read_as_a_marker():
     이걸 구분자로 읽으면 블록이 하나 더 생기고, 그 아래 외주 금액이 비용 총계 자리로 들어간다.
     금액이 아니라 **자리**가 틀리는 형태라 숫자만 봐서는 못 알아챈다.
     """
-    r = run_js(None, file="해외연구소_SIRC_M2611A.txt", lab="SIRC",
+    r = run_js(None, file="해외연구소_SIRC_202611.txt", lab="SIRC",
                text=txt(block("비용", COST), block("외주용역", OUTS)))
     assert names(r) == ["Format", "LIST of Outsourcing Expenses"], names(r)
     assert lab_card(r)["has_outs"], "외주용역 블록이 읽히지 않았다"
@@ -143,7 +144,7 @@ def test_the_outsourcing_block_may_come_first():
     그 블록의 첫 줄(제목)은 값이 한 칸뿐이라 탭이 없다. 구분자를 줄마다 다시 재면 이 파일이
     콤마 구분으로 판정돼 본문이 통째로 한 칸으로 뭉친다 — 그래서 파일 전체로 한 번 정한다.
     """
-    r = run_js(None, file="해외연구소_SIRC_M2611A.txt", lab="SIRC",
+    r = run_js(None, file="해외연구소_SIRC_202611.txt", lab="SIRC",
                text=txt(block("외주용역", OUTS), block("비용", COST)))
     assert names(r) == ["LIST of Outsourcing Expenses", "Format"], names(r)
     assert cost_card(r)["cost_rows"] == 3, r["pends"]
@@ -151,8 +152,8 @@ def test_the_outsourcing_block_may_come_first():
 
 
 def test_a_file_without_markers_is_still_one_sheet():
-    """구분자가 없으면 종전처럼 파일 한 개 = 시트 한 장이다(자리는 파일명으로 가린다)."""
-    r = run_js(None, file="해외연구소_SIRC_M2611A.txt", lab="SIRC",
+    """구분자가 없으면 파일 한 개 = 시트 한 장이다(자리는 파일명으로 가린다)."""
+    r = run_js(None, file="해외연구소_SIRC_202611.txt", lab="SIRC",
                text=block("", [HDR] + COST[2:]))   # 제목 행도 없는 민짜 표
     assert r["split"] is None, r["split"]
     assert cost_card(r)["cost_rows"] == 3, r["pends"]
@@ -164,7 +165,7 @@ def test_content_before_the_first_marker_is_not_dropped():
     버리면 비용이 통째로 안 들어간 채 "읽었습니다"로 보인다. 이름 없는 한 장으로 넘겨서
     파일명으로 자리를 찾게 하고, 자리가 겹치면 화면이 그 사실을 적는다.
     """
-    r = run_js(None, file="해외연구소_SIRC_M2611A.txt", lab="SIRC",
+    r = run_js(None, file="해외연구소_SIRC_202611.txt", lab="SIRC",
                text=txt(block("첨부1", COST), block("증감분석", RSN)))
     assert names(r) == ["", "Analysis"], names(r)
     assert cost_card(r)["cost_rows"] == 3, "구분자를 못 알아본 블록이 사라졌다"
@@ -179,11 +180,11 @@ def test_content_before_the_first_marker_is_not_dropped():
     "lab,want",
     [
         ("SIRC", ["Format", "Analysis", "LIST of Outsourcing Expenses"]),
-        ("SARC", ["CPU", "GPU", "Format", "Analysis", "LIST of Outsourcing Expenses"]),
+        ("SARC", ["CPU", "GPU (ACL)", "TOTAL", "Analysis", "LIST of Outsourcing Expenses"]),
     ],
 )
 def test_the_text_form_we_hand_out_reads_back_as_its_own_sheets(lab, want):
-    r = run_js(None, file="해외연구소_업로드양식_%s_M2611A.txt" % lab, lab=lab, form="txt")
+    r = run_js(None, file="해외연구소_업로드양식_%s_202611.txt" % lab, lab=lab, form="txt")
     assert r["form"], "텍스트 양식을 만들지 못했다"
     assert r["form"]["name"].endswith(".txt"), r["form"]["name"]
     assert names(r) == want, names(r)
@@ -192,29 +193,28 @@ def test_the_text_form_we_hand_out_reads_back_as_its_own_sheets(lab, want):
 
 def test_the_text_form_puts_a_marker_line_and_a_blank_line_between_blocks():
     """사람이 열어서 알아볼 수 있는 모양이어야 한다 — 구분자 줄, 내용, 빈 줄."""
-    r = run_js(None, file="해외연구소_업로드양식_SIRC_M2611A.txt", lab="SIRC", form="txt")
+    r = run_js(None, file="해외연구소_업로드양식_SIRC_202611.txt", lab="SIRC", form="txt")
     lines = r["form"]["text"].lstrip("﻿").split("\n")
-    assert lines[0] == "비용", lines[:3]
-    # 블록 이름은 공통코드(OVERSEAS_SHEET_TYPE)의 시트명이다 — 화면 탭과 같은 글자를 쓰고,
-    # 이름을 바꾸려면 공통코드를 바꾼다(화면에 하드코딩하지 않는다).
-    # 읽는 쪽(ovSheetKind)은 증감분석 · 증감사유 둘 다 받으므로 옛 양식으로 보낸 파일도 읽힌다.
-    assert "증감분석" in lines and "외주용역업체" in lines, [x for x in lines if x and "\t" not in x]
+    assert lines[0] == "Format", lines[:3]
+    # 블록 이름은 양식 시트명이다 — [업로드 양식 관리] 창의 탭 이름과 같은 글자다.
+    # 읽는 쪽(ovTxtMark)은 사람이 읽는 이름(비용 · 증감분석 · 외주용역)도 받는다.
+    assert "Analysis" in lines and "LIST of Outsourcing Expenses" in lines, [x for x in lines if x and "\t" not in x]
     # 구분자 앞에는 빈 줄이 있다(그게 구분자로 인정받는 조건이다).
     for i, line in enumerate(lines):
-        if line in ("증감사유", "외주용역"):
+        if line in ("Analysis", "LIST of Outsourcing Expenses"):
             assert lines[i - 1] == "", f"‘{line}’ 앞에 빈 줄이 없다"
 
 
 def test_the_part_split_form_names_its_cost_blocks_by_part():
     """파트가 나뉜 연구소는 비용 블록이 셋이라, 구분자가 파트를 밝혀야 자리를 가릴 수 있다."""
-    r = run_js(None, file="해외연구소_업로드양식_SARC_M2611A.txt", lab="SARC", form="txt")
+    r = run_js(None, file="해외연구소_업로드양식_SARC_202611.txt", lab="SARC", form="txt")
     # 구분자는 "앞이 빈 줄인 한 칸짜리 줄"이다 — 블록 안의 제목 행도 한 칸짜리라(외주용역 시트의
     # 'LIST of Outsourcing Expenses (Unit : K$)'), 한 칸짜리 줄을 전부 세면 그것까지 섞인다.
     # 읽는 쪽이 보는 조건과 같은 조건으로 센다.
     lines = r["form"]["text"].lstrip("﻿").split("\n")
     marks = [x for i, x in enumerate(lines)
              if x and "\t" not in x and (i == 0 or lines[i - 1] == "")]
-    assert marks == ["CPU", "GPU (ACL)", "총계", "증감분석", "외주용역업체"], marks
+    assert marks == ["CPU", "GPU (ACL)", "TOTAL", "Analysis", "LIST of Outsourcing Expenses"], marks
     assert [p["pk"] for p in r["pends"]] == ["SARC:CPU", "SARC:GPU", "SARC:TOTAL", "SARC"], \
         [p["pk"] for p in r["pends"]]
 
@@ -228,12 +228,12 @@ def test_the_part_split_form_names_its_cost_blocks_by_part():
 
 def test_the_form_does_not_carry_a_lab_name_in_its_title_rows():
     """양식 안에 연구소 이름이 없어야 한다 — 있으면 그 파일은 그 연구소 전용이 된다."""
-    r = run_js(None, file="해외연구소_업로드양식_M2611A.txt", lab="SIRC", form="txt")
+    r = run_js(None, file="해외연구소_업로드양식_202611.txt", lab="SIRC", form="txt")
     text = r["form"]["text"]
     assert "SARC" not in text and "SIRC" not in text and "ACL" not in text, \
         [x for x in text.split("\n") if "SARC" in x or "SIRC" in x or "ACL" in x]
     # 제목 행은 남는다(사람이 열어서 무슨 표인지 알아야 한다) — 연구소 이름만 빠진다.
-    lines = [x.split("\t")[1] for x in text.split("\n") if x.startswith("\t")]
+    lines = [x.split("\t")[0] for x in text.split("\n")]
     assert "Expense Report (Unit : K$)" in lines, lines
     assert "Analysis (Unit : K$)" in lines, lines
 
@@ -244,20 +244,20 @@ def test_the_common_form_has_no_lab_code_in_its_file_name():
     코드를 안 붙인 파일이 공용이라는 약속은 업로드 쪽 자동 선택(ovDetect)과도 맞는다: 코드가
     없으면 화면에서 보고 있는 연구소로 들어가고, 그건 공용 양식을 쓰는 연구소에서 맞는 동작이다.
     """
-    r = run_js(None, file="해외연구소_업로드양식_M2611A.txt", lab="SIRC", form="txt")
+    r = run_js(None, file="해외연구소_업로드양식_202611.txt", lab="SIRC", form="txt")
     files = r["form"]["files"]
     # 공용이 맨 앞이고, 그 파일명에는 어떤 연구소 코드도 없다.
-    assert files[0] == "해외연구소_업로드양식_M2611A.txt", files
+    assert files[0] == "해외연구소_업로드양식_202611.txt", files
     # 파트가 나뉜 연구소 몫이 뒤에 붙는다(지금 기준정보로는 SARC 하나).
-    assert files[1:] == ["해외연구소_업로드양식_SARC_M2611A.txt"], files
+    assert files[1:] == ["해외연구소_업로드양식_SARC_202611.txt"], files
 
 
 def test_the_common_form_is_the_three_sheet_one_and_the_part_form_adds_the_parts():
     """한 번 누르면 두 모양이 같이 나온다 — 공용(비용 · 증감사유 · 외주용역)과 파트별."""
-    common = run_js(None, file="해외연구소_업로드양식_M2611A.txt", lab="SIRC", form="txt")
+    common = run_js(None, file="해외연구소_업로드양식_202611.txt", lab="SIRC", form="txt")
     assert names(common) == ["Format", "Analysis", "LIST of Outsourcing Expenses"], names(common)
-    part = run_js(None, file="해외연구소_업로드양식_SARC_M2611A.txt", lab="SARC", form="txt")
-    assert names(part) == ["CPU", "GPU", "Format", "Analysis", "LIST of Outsourcing Expenses"], \
+    part = run_js(None, file="해외연구소_업로드양식_SARC_202611.txt", lab="SARC", form="txt")
+    assert names(part) == ["CPU", "GPU (ACL)", "TOTAL", "Analysis", "LIST of Outsourcing Expenses"], \
         names(part)
 
 
@@ -267,10 +267,17 @@ def test_a_part_form_pasted_together_without_markers_still_splits_by_its_title_r
     그래서 cap에서 연구소 이름만 빼고 파트(CPU · GPU · Total)는 남겼다 — 비용표 세 장의 제목이
     모두 "Expense Report"로 같아지면 CPU 금액이 GPU 자리로 가거나 블록이 통째로 합쳐진다.
     """
-    src = run_js(None, file="해외연구소_업로드양식_SARC_M2611A.txt", lab="SARC", form="txt")
+    src = run_js(None, file="해외연구소_업로드양식_SARC_202611.txt", lab="SARC", form="txt")
     lines = src["form"]["text"].lstrip("﻿").split("\n")
     marks = {"CPU", "GPU (ACL)", "총계", "증감사유", "외주용역"}
     stripped = "\n".join(x for x in lines if x not in marks)
-    r = run_js(None, file="해외연구소_업로드양식_SARC_M2611A.txt", lab="SARC", text=stripped)
+    r = run_js(None, file="해외연구소_업로드양식_SARC_202611.txt", lab="SARC", text=stripped)
     assert [p["pk"] for p in r["pends"]] == ["SARC:CPU", "SARC:GPU", "SARC:TOTAL", "SARC"], \
         [p["pk"] for p in r["pends"]]
+
+
+def test_old_sarc_text_with_format_marker_goes_to_total():
+    """총계 시트 이름이 TOTAL이 되기 전 양식(구분자 Format)으로 받은 파일도 총계 자리로 간다."""
+    r = run_js(None, file="해외연구소_SARC_202611.txt", lab="SARC",
+               text=txt(block("CPU", COST), block("GPU", COST), block("Format", COST)))
+    assert [p["pk"] for p in r["pends"]][:3] == ["SARC:CPU", "SARC:GPU", "SARC:TOTAL"], r["pends"]

@@ -28,26 +28,26 @@ def lab_pk(db):
     pk = db.scalar(select(OverseasLab.pk).where(OverseasLab.part_code.is_(None)).order_by(OverseasLab.id).limit(1))
     if pk is None:
         pytest.skip("연구소 기준정보가 없습니다")
-    for ym, kind in ((FC, "forecast"), (AC, "actual")):
-        bulk_upsert_cost_entries(db, [(pk, kind, "sal", ym, [1000.0] * 12), (pk, kind, "hc", ym, [10.0] * 12)])
-        db.add(Version(year=ym // 100, month=ym % 100, kind=kind))
+    for ym, version_type in ((FC, "forecast"), (AC, "actual")):
+        bulk_upsert_cost_entries(db, [(pk, version_type, "sal", ym, [1000.0] * 12), (pk, version_type, "hc", ym, [10.0] * 12)])
+        db.add(Version(yyyymm=ym, version_type=version_type))
     db.flush()
     return pk
 
 
-def _later(db, ym, kind, code, minutes=5):
+def _later(db, ym, version_type, code, minutes=5):
     """그 시나리오를 '나중에 만든 것'으로 — 한 트랜잭션 안이라 created_at이 모두 같아서 직접 민다."""
     db.execute(
         update(CostScenario)
-        .where(CostScenario.yyyymm == ym, CostScenario.version == kind, CostScenario.scenario_code == code)
+        .where(CostScenario.yyyymm == ym, CostScenario.version_type == version_type, CostScenario.scenario_code == code)
         .values(created_at=datetime.now(timezone.utc) + timedelta(minutes=minutes))
     )
     db.flush()
 
 
-def _adjust(db, pk, code, ym=FC, kind="forecast"):
+def _adjust(db, pk, code, ym=FC, version_type="forecast"):
     return cost_adjust.save_adjust(
-        db, CostAdjustSaveIn(yyyymm=ym, version=kind, scenario_code=code, pk=pk, cells={"k:sal": [None] * 11 + [-10.0]})
+        db, CostAdjustSaveIn(yyyymm=ym, version_type=version_type, scenario_code=code, pk=pk, cells={"k:sal": [None] * 11 + [-10.0]})
     )
 
 
@@ -59,7 +59,7 @@ def test_prev_version_rule():
 
 def test_confirm_locks_scenarios_made_before_it(db, lab_pk):
     old = scenarios.create_scenario(db, FC, "forecast", "확정 전")
-    v = db.scalar(select(Version).where(Version.year == 2031, Version.month == 3, Version.kind == "forecast"))
+    v = db.scalar(select(Version).where(Version.yyyymm == 203103, Version.version_type == "forecast"))
     db.add(VersionAccountStatus(version_id=v.id, account_key="overseas", status="done", confirmed_at=datetime.now(timezone.utc), note=""))
     db.flush()
     new = scenarios.create_scenario(db, FC, "forecast", "확정 후")  # 확정 뒤에도 만들 수 있다
@@ -108,7 +108,7 @@ def test_upload_locks_prev_version_for_good(db, lab_pk):
 
 
 def test_actual_upload_locks_same_month_forecast(db, lab_pk):
-    db.add(Version(year=2031, month=2, kind="forecast"))
+    db.add(Version(yyyymm=203102, version_type="forecast"))
     db.flush()
     assert lock_prev_of(db, AC, "actual", "overseas")  # 2031-02 실적 업로드 → 2031-02 속보 잠금
     with pytest.raises(HTTPException) as e:

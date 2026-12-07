@@ -38,8 +38,7 @@ def _vouchers_user_fixed(db, limit: int = 200) -> list[tuple[CloseVoucher, Close
     for m in maps:
         vou = db.scalar(
             select(CloseVoucher).where(
-                CloseVoucher.basis_year == m.basis_year,
-                CloseVoucher.basis_month == m.basis_month,
+                CloseVoucher.yyyymm == m.yyyymm,
                 CloseVoucher.voucher_no == m.voucher_no,
                 CloseVoucher.line_no == m.line_no,
             )
@@ -64,8 +63,8 @@ def test_voucher_match_does_not_fail_silently(db):
     for vou, final in pairs:
         # 연구소 목록·단서표는 그 전표가 속한 달 기준으로 만든다 — 기준정보는 버전부터 적용되고,
         # 단서는 그 달 **이전** 매핑에서만 뽑아야 자기 답을 보고 맞히는 꼴이 안 된다.
-        labs = _lab_list(db, vou.basis_year, vou.basis_month)
-        hints = _hints(db, vou.basis_year, vou.basis_month, "overseas")
+        labs = _lab_list(db, vou.yyyymm)
+        hints = _hints(db, vou.yyyymm, "overseas")
         got = suggest_lab(
             {
                 "vendor": vou.vendor, "text": vou.text,

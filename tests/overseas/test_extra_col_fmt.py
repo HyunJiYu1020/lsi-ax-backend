@@ -33,13 +33,15 @@ def lab(db):
 
 
 def _col(db, lab, label="사용률", fmt="raw"):
+    # 원시 열은 칸 값을 넣으며 만든다(업로드와 같은 길) — 그 열의 형식을 고른다.
+    upsert_cost_extra(ExtraValueIn(lab_pk=lab, version_type="forecast", row_key="hc", yyyymm=YM, label=label, value=0.825), db=db)
     return upsert_extra_col(
-        ExtraColIn(lab_pk=lab, version="forecast", yyyymm=YM, label=label, is_derived=False, fmt=fmt), db=db
+        ExtraColIn(lab_pk=lab, version_type="forecast", yyyymm=YM, label=label, is_derived=False, fmt=fmt), db=db
     )
 
 
 def _get(db, lab, label="사용률"):
-    hit = [c for c in list_extra_cols(yyyymm=YM, version="forecast", lab_pk=lab, db=db) if c.label == label]
+    hit = [c for c in list_extra_cols(yyyymm=YM, version_type="forecast", lab_pk=lab, db=db) if c.label == label]
     return hit[0] if hit else None
 
 
@@ -53,18 +55,26 @@ def test_고른_형식이_그대로_돌아온다(db, lab):
     assert _get(db, lab).fmt == "pct_ratio"
     # 같은 열을 다시 저장하면 형식만 바뀐다(열이 새로 생기지 않는다).
     _col(db, lab, fmt="pct_plain")
-    cols = [c for c in list_extra_cols(yyyymm=YM, version="forecast", lab_pk=lab, db=db) if c.label == "사용률"]
+    cols = [c for c in list_extra_cols(yyyymm=YM, version_type="forecast", lab_pk=lab, db=db) if c.label == "사용률"]
     assert len(cols) == 1 and cols[0].fmt == "pct_plain"
 
 
 def test_형식을_바꿔도_칸_값은_원문_그대로다(db, lab):
     # 0.825를 82.5%로 **그리기만** 한다 — 서버가 값을 ×100 해서 덮어쓰면 원문이 사라진다.
     upsert_cost_extra(
-        ExtraValueIn(lab_pk=lab, version="forecast", row_key="hc", yyyymm=YM, label="사용률", value=0.825), db=db
+        ExtraValueIn(lab_pk=lab, version_type="forecast", row_key="hc", yyyymm=YM, label="사용률", value=0.825), db=db
     )
     _col(db, lab, fmt="pct_ratio")
-    cells = [r.value for r in list_cost_extras(yyyymm=YM, version="forecast", lab_pk=lab, db=db) if r.label == "사용률"]
+    cells = [r.value for r in list_cost_extras(yyyymm=YM, version_type="forecast", lab_pk=lab, db=db) if r.label == "사용률"]
     assert cells == [0.825]
+
+
+def test_원본에_새_원시_열을_만들_수_있다(db, lab):
+    # 취합 [수정]의 '+ 행 · 열 추가' › 열 추가와 챗봇이 같은 길로 새 열을 만든다.
+    upsert_extra_col(ExtraColIn(lab_pk=lab, version_type="forecast", yyyymm=YM, label="새 열", is_derived=False), db=db)
+    upsert_cost_extra(ExtraValueIn(lab_pk=lab, version_type="forecast", row_key="hc", yyyymm=YM, label="새 열2", value=1), db=db)
+    labels = {c.label for c in list_extra_cols(yyyymm=YM, version_type="forecast", lab_pk=lab, db=db)}
+    assert {"새 열", "새 열2"} <= labels
 
 
 def test_모르는_형식은_거절한다(db, lab):

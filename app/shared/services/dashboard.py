@@ -10,24 +10,25 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.shared.models.account import Account, AccountProgress, AccountStep
+from app.shared.models.account import Account
 
 
-def _overseas(db: Session, year: int, month: int, kind: str, plan_no: str | None) -> dict:
+def _overseas(db: Session, ym: int, version_type: str, plan_version_code: str | None) -> dict:
     from app.accounts.overseas.services.aggregate import cp_quarter_amounts, lab_monthly_krw
     from app.accounts.overseas.services.versions import table_inputs
 
+    year, month = ym // 100, ym % 100
     why: dict[str, str] = {}
 
     def months(version: str) -> list[float | None] | None:
         try:
-            inp = table_inputs(db, year, version, True, month, kind, plan_no)
+            inp = table_inputs(db, ym, version, True, version_type, plan_version_code)
         except HTTPException as e:
             why[version] = str(e.detail)
             return None
         if not inp.d:
             return None
-        cp = cp_quarter_amounts(db, year, f"{year:04d}-{inp.basis_month:02d}")
+        cp = cp_quarter_amounts(db, year, year * 100 + inp.yyyymm % 100)
         _, total = lab_monthly_krw(inp.labs, inp.pks, inp.d, inp.extras, inp.rate, cp if any(cp) else None)
         return total
 
@@ -37,7 +38,7 @@ def _overseas(db: Session, year: int, month: int, kind: str, plan_no: str | None
         got = [x for x in m[:upto] if x is not None]
         return sum(got) if got else None
 
-    n_act = 0 if kind == "plan" else month if kind == "actual" else month - 1
+    n_act = 0 if version_type == "plan" else month if version_type == "actual" else month - 1
     cur = months("cur")
     return {
         "cur": total(cur), "prev": total(months("prev")), "plan": total(months("plan")),
@@ -47,23 +48,15 @@ def _overseas(db: Session, year: int, month: int, kind: str, plan_no: str | None
     }
 
 
-def dashboard(db: Session, year: int, month: int, kind: str, plan_no: str | None) -> dict:
-    steps: dict[int, list[AccountStep]] = {}
-    for s in db.scalars(select(AccountStep).order_by(AccountStep.step_order)):
-        steps.setdefault(s.account_id, []).append(s)
-    progress = {p.account_id: p.current_step_order for p in db.scalars(select(AccountProgress))}
+def dashboard(db: Session, ym: int, version_type: str, plan_version_code: str | None) -> dict:
     rows = []
     for a in db.scalars(select(Account).order_by(Account.id)):
-        st = steps.get(a.id, [])
-        cur_step = progress.get(a.id)
         row = {
             "key": a.key, "name": a.name, "linked": False,
-            "step": cur_step, "steps": len(st),
-            "step_name": next((s.tag for s in st if s.step_order == cur_step), ""),
             "cur": None, "prev": None, "plan": None, "act": None, "prior": None, "why": {},
         }
         if a.key == "overseas":
-            row |= _overseas(db, year, month, kind, plan_no)
+            row |= _overseas(db, ym, version_type, plan_version_code)
             row["linked"] = True
         rows.append(row)
-    return {"year": year, "month": month, "kind": kind, "plan_no": plan_no or "", "unit": "원", "accounts": rows}
+    return {"yyyymm": ym, "version_type": version_type, "plan_version_code": plan_version_code or "", "unit": "원", "accounts": rows}

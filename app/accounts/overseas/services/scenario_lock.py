@@ -14,8 +14,8 @@ from app.shared.core.version_lock import _status, scenario_cutoff, version_label
 from app.shared.models.common import SCENARIO_ORIGIN, CostScenario
 
 
-def _why(db: Session, yyyymm: int, version: str) -> str:
-    row = _status(db, yyyymm, version, ACCOUNT_KEY)
+def _why(db: Session, yyyymm: int, version_type: str) -> str:
+    row = _status(db, yyyymm, version_type, ACCOUNT_KEY)
     if row is not None and row.locked_at is not None and (
         row.status != "done" or row.confirmed_at is None or row.locked_at >= row.confirmed_at
     ):
@@ -23,34 +23,39 @@ def _why(db: Session, yyyymm: int, version: str) -> str:
     return "계정 확정"
 
 
-def scenario_locked(db: Session, yyyymm: int, version: str, code: str, cutoff=...) -> bool:
+def scenario_locked(db: Session, yyyymm: int, version_type: str, code: str, cutoff=...) -> bool:
     """그 시나리오가 잠겼나. cutoff를 넘기면 다시 읽지 않는다(목록에서 여러 개를 볼 때)."""
     if cutoff is ...:
-        cutoff = scenario_cutoff(db, yyyymm, version, ACCOUNT_KEY)
+        cutoff = scenario_cutoff(db, yyyymm, version_type, ACCOUNT_KEY)
     if cutoff is None:
         return False
     if code == SCENARIO_ORIGIN:
         return True
-    sc = db.get(CostScenario, (ACCOUNT_KEY, yyyymm, version, code))
+    sc = db.get(CostScenario, (ACCOUNT_KEY, yyyymm, version_type, code))
     return sc is not None and sc.created_at <= cutoff
 
 
-def check_scenario_writable(db: Session, yyyymm: int, version: str, code: str) -> None:
-    if scenario_locked(db, yyyymm, version, code):
-        sc = db.get(CostScenario, (ACCOUNT_KEY, yyyymm, version, code))
+def check_scenario_writable(db: Session, yyyymm: int, version_type: str, code: str) -> None:
+    if scenario_locked(db, yyyymm, version_type, code):
+        if code == SCENARIO_ORIGIN:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{version_label(yyyymm, version_type)} 원본은 {_why(db, yyyymm, version_type)}로 잠겨 있습니다(수정 불가). 새 시나리오를 만들어 고치세요.",
+            )
+        sc = db.get(CostScenario, (ACCOUNT_KEY, yyyymm, version_type, code))
         name = sc.scenario_name if sc else code
         raise HTTPException(
             status_code=409,
             detail=(
-                f"{version_label(yyyymm, version)} 시나리오 '{name}'은(는) {_why(db, yyyymm, version)} 전에 만든 시나리오라 "
+                f"{version_label(yyyymm, version_type)} 시나리오 '{name}'은(는) {_why(db, yyyymm, version_type)} 전에 만든 시나리오라 "
                 "잠겨 있습니다(수정 · 삭제 불가). 새 시나리오를 만들어 고치세요."
             ),
         )
 
 
-def check_final_changeable(db: Session, yyyymm: int, version: str) -> None:
-    if scenario_cutoff(db, yyyymm, version, ACCOUNT_KEY) is not None:
+def check_final_changeable(db: Session, yyyymm: int, version_type: str) -> None:
+    if scenario_cutoff(db, yyyymm, version_type, ACCOUNT_KEY) is not None:
         raise HTTPException(
             status_code=409,
-            detail=f"{version_label(yyyymm, version)}은(는) {_why(db, yyyymm, version)}로 굳어 ★ 최종 시나리오를 바꿀 수 없습니다.",
+            detail=f"{version_label(yyyymm, version_type)}은(는) {_why(db, yyyymm, version_type)}로 굳어 ★ 최종 시나리오를 바꿀 수 없습니다.",
         )

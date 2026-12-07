@@ -62,6 +62,9 @@ SAFE_NON_PREFIXED_TOOLS = {
     # scan_anomalies도 저장하지 않는다 — 기준에 걸어 본 결과만 돌려준다(기준을 바꾸는 건
     # set_anomaly_rule이고 그건 승인 대상이다). 결과를 보려는 것뿐인데 승인을 받으면 흐름이 끊긴다.
     "scan_anomalies",
+    # stage_scenario_edit도 저장하지 않는다 — 시나리오 표 [수정] 모드 입력칸에 값을 채워 둘 뿐이고, 저장은 사용자가
+    # 창의 [저장]으로 한다. 그 [저장]이 승인이라 여기서 또 승인을 받으면 두 번 묻는 셈이다.
+    "stage_scenario_edit",
 }
 # 데이터를 지우는 도구 — 쓰기 승인(한 번) 위에 "정말 지울까요?"를 한 번 더 받게 하려고 따로 표시한다.
 # 값을 덮어쓰는 upsert_*는 잘못돼도 다시 덮어쓰면 되지만, delete_*는 되돌릴 방법이 없어서 구분한다.
@@ -143,9 +146,9 @@ async def _mcp_tools() -> list[Any]:
 
 # 프론트 화면 상태는 cur/prev/prior/plan이지만 MCP의 세분화 도구(list_cost_entries 등)는
 # forecast/actual만 받는다. 고정 매핑이라 모델에게 맡기지 않고 프론트(agChatCtx)가 미리 계산해
-# context의 version_api로 넣어준다. plan(경영계획)은 MCP 도구가 다루지 못해 매핑하지 않는다.
+# context의 version_type으로 넣어준다. plan(경영계획)은 MCP 도구가 다루지 못해 매핑하지 않는다.
 #
-# 시스템 프롬프트(공통 규칙 + 계정 전용 규칙)는 app/core/chat_prompts.py가 갖고 있다 —
+# 시스템 프롬프트(공통 규칙 + 계정 전용 규칙)는 app/shared/core/chat_prompts.py가 갖고 있다 —
 # 계정이 늘어날 때 이 파일을 건드리지 않고 그쪽 ACCOUNT_RULES에 키만 추가하면 된다.
 
 
@@ -197,11 +200,9 @@ _STEP_SCOPED_DELETE_TOOLS = {"delete_extra_row", "delete_extra_col"}
 
 def _derived_row_block_hint(name: str, args: dict[str, Any], context: dict[str, Any]) -> str | None:
     """파생 행/열(is_derived=True, 다른 계정·월을 계산해 만든 값)은 사용자가 지금 '집계'
-    탭(화면 상단 진행 단계 표시의 짧은 이름 — 취합·집계·증감분석)을 보고 있을 때만 허용한다. 서버의
-    전역 진행 단계(account_progress)는 이 화면의 탭 전환과 동기화되지 않는 별개 개념이라(core.js의
-    S.ov.step 주석 참고) 그걸로는 판단할 수 없고, 프런트가 매 요청마다 보내주는 context['step']
-    (화면에 지금 보이는 탭 이름)으로만 판단할 수 있다 — 그래서 이 판정은 MCP 서버(REST API)가 아니라
-    context를 받는 여기(chat.py)에서 한다."""
+    탭(화면 상단 진행 단계 표시의 짧은 이름 — 취합·집계·증감분석)을 보고 있을 때만 허용한다. 지금 보이는
+    탭은 프런트가 매 요청마다 보내주는 context['step']에만 있다 — 그래서 이 판정은 MCP 서버(REST API)가
+    아니라 context를 받는 여기(chat.py)에서 한다."""
     what = _DERIVED_ADD_TOOLS.get(name)
     if what is None or not args.get("is_derived"):
         return None
@@ -307,6 +308,66 @@ def _group_category_hint(name: str, args: dict[str, Any]) -> str | None:
     )
 
 
+def _screen_write_hint(name: str, context: dict[str, Any]) -> str | None:
+    """금액을 바꾸는 도구는 사용자가 보고 있는 화면을 따른다.
+
+    - 기준정보 › CP 계약 탭: CP 계약 금액(update_cp_contract_amount)만 고친다.
+    - 취합: 지금 고른 시나리오의 칸을 고친다(stage_scenario_edit — 저장은 사용자가 [저장]). 원본은 연구소가 올린
+      값 그대로라 고치지 않는다 — 화면에서도 원본 표의 [수정]은 막혀 있다.
+    그래서 원본 값을 바로 쓰는 upsert_cost_entry는 어느 화면에서도 쓰지 않는다."""
+    if name == "update_cp_contract_amount" and context.get("ref_tab") != "CP 계약":
+        return (
+            "도구 실행 실패: CP 계약 금액은 기준정보 › CP 계약 화면을 보고 있을 때만 고친다. 지금 화면은 "
+            f"'{context.get('ref_tab') or context.get('step') or '알 수 없음'}'이다. 재시도하지 마라. 취합 화면에서 CP 연구소 "
+            "비용 칸을 바꾸려는 것이면 stage_scenario_edit를 써라. 계약 자체를 바꾸려는 것이면 기준정보 › CP 계약 "
+            "화면으로 가서 다시 요청해 달라고 안내해라."
+        )
+    if name == "upsert_cost_entry":
+        return (
+            "도구 실행 실패: 원본(연구소가 올린 값)은 고치지 않는다. 취합 화면에서 금액을 바꾸는 요청은 "
+            "stage_scenario_edit로 지금 고른 시나리오 표의 [수정] 모드 입력칸에 채워라 — 시나리오를 고르지 않았으면 "
+            "시나리오를 고르라고 안내해라."
+        )
+    return None
+
+
+def _stage_block_hint(context: dict[str, Any]) -> str | None:
+    """stage_scenario_edit는 취합 · 집계 화면에서 시나리오를 고른 상태에서만 쓴다.
+
+    집계에서는 어느 탭을 보든 고치는 대상은 연구소별 계정 값(④ 전체 계정의 원천)이다 — ① · ② · ③은
+    그 값에서 다시 계산되는 표라 따로 고칠 데이터가 없다."""
+    step = context.get("step")
+    if context.get("key") != "overseas" or context.get("ref_tab") or step not in ("취합", "집계"):
+        where = context.get("ref_tab") or step or context.get("menu") or "알 수 없음"
+        return (
+            f"도구 실행 실패: 지금 화면은 '{where}'이다. 비용 칸은 해외연구소 취합 · 집계 화면에서만 "
+            "고친다. 재시도하지 말고 그 화면으로 가서 다시 요청해 달라고 안내해라."
+        )
+    if not context.get("scenario_code"):
+        return (
+            "도구 실행 실패: 지금 원본을 보고 있다 — 원본은 고치지 않는다. 재시도하지 말고, 위 시나리오 칩에서 "
+            "시나리오를 고르거나(없으면 [＋ 새 시나리오]로 만든 뒤) 다시 요청해 달라고 안내해라."
+        )
+    return None
+
+
+def _inject_scenario(name: str, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """stage_scenario_edit의 기준월 · 속보/실적 · 시나리오는 화면이 보낸 값으로 채운다 — 모델이 고르면
+    다른 달이나 다른 시나리오의 창을 열 수 있다. 연구소는 모델이 말한 게 없을 때만 지금 보는 연구소로."""
+    if name != "stage_scenario_edit":
+        return args
+    out = {
+        **args,
+        "yyyymm": context.get("yyyymm_api"),
+        "version_type": context.get("version_type"),
+        "scenario_code": context.get("scenario_code") or None,
+    }
+    # 집계 표는 전체 연구소 합이라 "지금 연구소"가 없다 — 그때는 모델이 연구소를 받아 와야 한다.
+    if not out.get("lab_pk") and context.get("step") == "취합":
+        out["lab_pk"] = context.get("lab_pk")
+    return out
+
+
 def _write_block_hint(
     name: str, args: dict[str, Any], context: dict[str, Any], db: Session
 ) -> str | None:
@@ -315,7 +376,8 @@ def _write_block_hint(
     공급자별 턴 루프가 각자 이 검사를 호출하므로 입구를 하나로 모은다 — 검사를 하나 더 만들 때
     루프마다 끼워 넣게 두면, 한 공급자만 고치고 다른 쪽을 빼먹는다."""
     return (
-        _derived_row_block_hint(name, args, context)
+        _screen_write_hint(name, context)
+        or _derived_row_block_hint(name, args, context)
         or _anchor_missing_hint(name, args)
         or _group_category_hint(name, args)
         or _guideline_dup_hint(name, args, db)
@@ -392,6 +454,11 @@ def _to_stored_dollar(name: str, args: dict[str, Any], context: dict[str, Any]) 
 
 
 async def _tool_result_text(name: str, args: dict[str, Any], context: dict[str, Any]) -> tuple[str, bool]:
+    if name == "stage_scenario_edit":
+        hint = _stage_block_hint(context)
+        if hint:
+            return hint, True
+    args = _inject_scenario(name, args, context)
     args = _force_all_scope(name, _to_stored_dollar(name, _inject_step(name, args, context), context))
     try:
         result = await mcp.call_tool(name, args)
@@ -417,7 +484,7 @@ async def _tool_result_text(name: str, args: dict[str, Any], context: dict[str, 
     return text, bool(result.is_error)
 
 
-# list_uploads 등 화면 코드(cur/prev/prior/plan)와 list_cost_entries 등 API 코드(forecast/actual)를
+# 화면 코드(cur/prev/prior/plan)와 list_cost_entries 등 API 코드(forecast/actual)를
 # 섞어 쓰는 쓰기 도구들이 있어, 사람이 보는 설명 문장에서는 둘 다 알아듣게 라벨을 붙인다.
 _VERSION_LABELS = {"forecast": "속보", "actual": "실적", "cur": "당월 속보", "prev": "전실행", "prior": "전년 실적", "plan": "경영계획"}
 _MATCH_FIELDS = {
@@ -432,7 +499,8 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
     그때도 사용자가 내용 없이 승인 버튼만 보는 일이 없도록 도구 이름·인자에서 기계적으로 만들어
     채운다. 모델이 이미 문장을 냈으면 이 함수는 호출되지 않는다(아래 호출부에서 note 없을 때만 씀)."""
     g = args.get
-    v = _VERSION_LABELS.get(g("version"), g("version"))
+    # 값 도구는 version_type(forecast|actual), 시트 행 도구는 version(cur|prev|prior|plan 자리)을 받는다.
+    v = _VERSION_LABELS.get(g("version_type") or g("version"), g("version_type") or g("version"))
     if name == "upsert_cost_entry":
         category = CATEGORY_LABELS.get(g("category_key"), g("category_key"))
         return f"{g('lab_pk')} 연구소의 {v} 기준({g('yyyymm')}) {category} 항목 {g('month')}월 금액을 {g('amount')}로 변경합니다."
@@ -467,27 +535,40 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
         return f"{g('lab_pk')} 연구소의 {v} 기준({g('yyyymm')})에 '{g('label')}' 열을 추가/수정합니다."
     if name == "delete_extra_col":
         return f"{g('lab_pk')} 연구소의 {v} 기준({g('yyyymm')}) '{g('label')}' 열을 삭제합니다."
-    if name == "upsert_note":
+    if name == "upsert_variance_reason":
         category = CATEGORY_LABELS.get(g("category_key"), g("category_key"))
-        return f"{g('lab_scope')}의 {category} 증감분석 비고를 저장합니다: \"{g('note_text')}\""
+        # 경영계획 사유는 차수마다 따로 저장된다 — 어느 차수에 쓰는지 밝혀야 다른 차수 사유로 오해하지 않는다.
+        where = f"{int(g('yyyymm') or 0) // 100}년 경영계획 {g('version_code')} " if g("version_type") == "plan" else ""
+        return f"{where}{g('lab_scope')}의 {category} 증감사유를 저장합니다: \"{g('reason_text')}\""
     if name == "upsert_sheet_row":
         return f"{g('lab_pk')} 연구소의 {v} 기준 시트 행을 추가/수정합니다."
     if name == "delete_sheet_row":
         return f"{g('lab_pk')} 연구소의 {v} 기준 시트 행을 삭제합니다."
-    if name == "update_step":
-        return f"편성 진행 단계를 {g('step')}단계로 변경합니다."
+    if name == "save_overseas_category":
+        label = lambda k: "최상위(참고 행)" if not k else CATEGORY_LABELS.get(k, k)
+        who = g("name") or CATEGORY_LABELS.get(g("code"), g("code"))
+        if g("is_new"):
+            return f"해외연구소 비용 계정 '{who}'({g('code')})를 {label(g('parent_code'))} 밑에 새로 만듭니다 — 지금 편성 중인 달부터 모든 연구소 양식에 들어갑니다."
+        parts = []
+        if g("to_top") or g("parent_code"):
+            parts.append(f"상위 계정을 {label(None if g('to_top') else g('parent_code'))}(으)로 바꿉니다 — 지금 편성 중인 달부터 모든 연구소에 적용, 지난달 계층 · 소계는 그대로")
+        if g("name"):
+            parts.append(f"이름을 '{g('name')}'(으)로")
+        if g("description"):
+            parts.append(f"영문명을 '{g('description')}'(으)로")
+        if g("is_active") is not None:
+            parts.append("사용" if g("is_active") else "사용 중지(저장된 금액은 남음)")
+        return f"해외연구소 비용 계정 '{who}': " + " · ".join(parts or ["변경 없음"])
     if name == "upsert_common_code":
         return f"공통코드 '{g('group_code')}/{g('code')}'를 추가/수정합니다: {g('name')}"
     if name == "delete_common_code":
         return f"공통코드 '{g('group_code')}/{g('code')}'를 삭제합니다."
-    if name == "record_upload":
-        return f"{g('lab_pk')} 연구소에 업로드 이력 '{g('filename')}'을 기록합니다."
     if name == "open_version":
-        return f"{g('year')}년 {g('month')}월 {_VERSION_LABELS.get(g('kind'), g('kind'))} 버전을 새로 엽니다(작성중)."
+        return f"{int(g('yyyymm') or 0) // 100}년 {int(g('yyyymm') or 0) % 100}월 {_VERSION_LABELS.get(g('version_type'), g('version_type'))} 버전을 새로 엽니다(작성중)."
     if name == "update_version_status":
-        kind = _VERSION_LABELS.get(g("kind"), g("kind"))
+        type_label = _VERSION_LABELS.get(g("version_type"), g("version_type"))
         what = "완료(확정)로" if g("status") == "done" else "작성중으로(완료 취소)"
-        return f"{g('year')}년 {g('month')}월 {kind} 버전을 {what} 바꿉니다."
+        return f"{int(g('yyyymm') or 0) // 100}년 {int(g('yyyymm') or 0) % 100}월 {type_label} 버전을 {what} 바꿉니다."
     if name == "upsert_guideline":
         # 지침은 범위가 보이지 않으면 뭘 승인하는지 모른다 — "금액은 억원"이 해외연구소에만 걸리는지
         # 전 계정에 걸리는지, 대화 답변만인지 사유 초안까지인지가 승인 전에 보여야 한다.
@@ -520,8 +601,8 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
         how = ops.get(g("match_op") or "", "포함" if g("match_field") == "text" else "같음")
         where = "제외(해외연구소 실적 아님)" if g("excluded") else g("scope_key")
         when = (
-            f" {g('apply_basis_year')}년 {g('apply_basis_month')}월 AI 추천에 바로 적용하고,"
-            if g("apply_basis_year")
+            f" {int(g('apply_yyyymm')) // 100}년 {int(g('apply_yyyymm')) % 100}월 AI 추천에 바로 적용하고,"
+            if g("apply_yyyymm")
             else " 다음 매칭부터 적용하고,"
         )
         return (

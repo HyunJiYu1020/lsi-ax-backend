@@ -163,7 +163,7 @@ def _basis(db: Session) -> tuple[int, int]:
     forecast_yms = sorted(
         db.scalars(
             select(CostEntry.yyyymm)
-            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == "forecast")
+            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == "forecast")
             .distinct()
         )
     )
@@ -174,7 +174,7 @@ def _basis(db: Session) -> tuple[int, int]:
         ym
         for ym in db.scalars(
             select(CostEntry.yyyymm)
-            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == "actual")
+            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == "actual")
             .distinct()
         )
         if ym < cur_ym
@@ -192,14 +192,14 @@ def _lab_parts(db: Session) -> dict[str, list[str]]:
     올라오므로 파트를 합쳐야 한다. "SARC:TOTAL"은 연구소가 따로 보내준 총계 행이라 더하면 두 번
     세는 셈이 되어 제외한다."""
     parts: dict[str, list[str]] = {}
-    for lab in db.scalars(select(OverseasLab).order_by(OverseasLab.sort_order, OverseasLab.pk)):
+    for lab in db.scalars(select(OverseasLab).order_by(OverseasLab.pk)):
         if lab.part_code == "TOTAL":
             continue
         parts.setdefault(lab.lab_code, []).append(lab.pk)
     return parts
 
 
-def _lab_months(db: Session, yyyymm: int, version: str, lab_parts: dict[str, list[str]]) -> dict[str, dict[str, list[float]]]:
+def _lab_months(db: Session, yyyymm: int, version_type: str, lab_parts: dict[str, list[str]]) -> dict[str, dict[str, list[float]]]:
     """연구소코드 -> 비용항목 -> 12개월 금액. 리프 항목을 먼저 모아 파트 합산한 뒤 집계 행을 전개한다."""
     if not yyyymm:
         return {lab: {} for lab in lab_parts}
@@ -208,7 +208,7 @@ def _lab_months(db: Session, yyyymm: int, version: str, lab_parts: dict[str, lis
         e
         for e in db.scalars(
             select(CostEntry).where(
-                CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == version, CostEntry.yyyymm == yyyymm
+                CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == version_type, CostEntry.yyyymm == yyyymm
             )
         )
         if e.scope_code in pk_to_lab
@@ -323,7 +323,7 @@ def _reason_rows(lab: str, cur_ym: int, prev_ym: int, el: dict[str, dict[str, li
     source_file = f"OV_{lab}_{_yy_mm(cur_ym)}.xlsx"
     return [
         {
-            "lab_code": lab, "version": "cur", "category_key": key, "block": block,
+            "lab_code": lab, "version_type": "cur", "category_key": key, "block": block,
             "mon_label": MONTH_NAMES[month - 1] if block == "m" else "",
             "plan_value": round(cell["plan"], 2), "prev_value": round(cell["prev"], 2), "cur_value": round(cell["cur"], 2),
             "diff_plan": round(cell["d_plan"], 2), "diff_prev": round(cell["d_prev"], 2),
@@ -369,7 +369,7 @@ def _vendor_rows(lab: str, cur_ym: int, outs: list[float]) -> list[dict]:
     source_file = f"OV_{lab}_{_yy_mm(cur_ym)}.xlsx"
     return [
         {
-            "lab_code": lab, "version": "cur", "row_no": i + 1,
+            "lab_code": lab, "version_type": "cur", "row_no": i + 1,
             "category": x["cat"], "project": x["proj"], "company": x["comp"], "description": x["desc"],
             "source_file": source_file, "m": x["m"],
         }
@@ -406,7 +406,7 @@ def seed_overseas_sheets(db: Session) -> tuple[int, int]:
         stmt = pg_insert(OverseasReasonRow).values(reason_rows)
         db.execute(
             stmt.on_conflict_do_update(
-                index_elements=["lab_code", "version", "category_key", "block"],
+                index_elements=["lab_code", "version_type", "category_key", "block"],
                 set_={k: getattr(stmt.excluded, k) for k in set_cols},
             )
         )
@@ -415,7 +415,7 @@ def seed_overseas_sheets(db: Session) -> tuple[int, int]:
     if vendor_rows:
         db.execute(
             delete(OverseasVendorRow).where(
-                OverseasVendorRow.version == "cur",
+                OverseasVendorRow.version_type == "cur",
                 OverseasVendorRow.lab_code.in_({r["lab_code"] for r in vendor_rows}),
             )
         )

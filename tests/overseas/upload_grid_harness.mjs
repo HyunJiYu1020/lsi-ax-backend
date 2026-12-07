@@ -208,6 +208,13 @@ try {
   // 창 안의 버튼 — 연구소별 [반영]은 없고, 우하단 [원본 저장] 하나가 올린 연구소 전부를 저장한다.
   out.modalActs = await page.evaluate(() => [...document.querySelectorAll('.modal [data-vact]')]
     .map((b) => ({ act: b.dataset.vact, txt: b.textContent.trim(), disabled: b.disabled })));
+  // 소계 · 분기 · 연간이 계산값과 다르면 [계산값으로 반영]을 눌러야 반영된다 — 누른 뒤의 표도 모은다.
+  out.calcBtn = await page.evaluate(() => !!document.querySelector('.modal [data-vact="calcOk"]'));
+  if (out.calcBtn) {
+    await page.click('.modal [data-vact="calcOk"]');
+    await page.waitForTimeout(400);
+    out.modalCalc = await page.evaluate(SCRAPE, '.modal table.ovt');
+  }
   await page.click('.modal [data-vact="modClose"]');
   await page.waitForTimeout(400);
 

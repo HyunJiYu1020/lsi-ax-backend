@@ -96,6 +96,9 @@ class DraftInputs:
     #: 월별 적용 환율(원/$) 12개. 환차가 왜 생겼는지 한 조각으로 적는 데만 쓴다.
     rate_base: tuple[float, ...]
     rate_cur: tuple[float, ...]
+    #: (계정 이름, 비교 달 상위 이름, 보는 달 상위 이름) — 두 달 사이에 상위 계정이 바뀌었고 이 연구소에 금액이
+    #: 있는 계정. 비교 값을 보는 달 계층으로 묶었으니 소계 증감 일부가 이동 때문이라는 걸 적어 둔다.
+    moves: tuple[tuple[str, str, str], ...] = ()
 
 
 def build(inp: DraftInputs) -> str:
@@ -118,14 +121,15 @@ def draft_lines(inp: DraftInputs) -> list[str]:
         return ["선택 버전에 이 연구소 데이터가 없습니다"]
     if not inp.base_total:
         return ["비교 버전에 이 연구소 데이터가 없습니다"]
+    move_lines = [f"계정 이동 — {name}: {old} → {new}" for name, old, new in inp.moves]
     if abs(inp.diff) < MIN_AMOUNT and abs(inp.fx) < MIN_AMOUNT:
-        return ["변동 없음"]
+        return ["변동 없음", *move_lines]
 
     lines = [f"전체 {eok(inp.diff)} = 환차 {eok(inp.fx)} + 환차外 {eok(inp.fx_outside)}"]
     for line in (_labor_line(inp), _non_labor_line(inp), _fx_line(inp)):
         if line:
             lines.append(line)
-    return lines
+    return lines + move_lines
 
 
 def _labor_line(inp: DraftInputs) -> str:

@@ -48,7 +48,7 @@ HDR = ["계정코드", "구분", "Cost Element"] + MONTHS + ["1Q", "2Q", "3Q", "
 # 엑셀에 적어 넣는 값(K$). 달마다 다른 숫자를 쓴다 — 전부 같은 값이면 열이 한 칸 밀려 들어와도
 # 티가 안 난다. 개발 DB에 이미 들어 있을 법한 숫자(0 · 10 · 100)도 피한다.
 SAL = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
-# 1Q는 파일에 적혀 온 값(99)을 그대로 보여주고, 비워 온 2Q~4Q만 월 합으로 채운다.
+# 1Q는 미리보기에서 파일 값(99)을 보여주고 [계산값으로 반영] 뒤 월 합(36)이 된다. 비워 온 2Q~4Q는 월 합이다.
 SAL_Q = ["99", "45", "54", "63"]
 SAL_Y = "198"
 BONUS = [5, 5, "", 5, 5, 5, 5, 5, 5, 5, 5, 5]   # 3월은 빈칸(미제출) — 0으로 보고한 것과 다르다
@@ -236,18 +236,26 @@ def test_preview_modal_shows_the_file_as_written(result):
     assert [c["txt"] for c in welf["cells"][:12]] == ["0"] * 12, "0으로 보고한 달이 빈칸으로 보인다"
 
 
-def test_preview_modal_computes_a_subtotal_rows_quarter(result):
-    """소계 행의 분기·연간은 **하위 합**으로 보여준다 — 파일에 적혀 온 칸이 있어도 그렇다.
-
-    파일 값을 그대로 쓰면 하위에 행을 추가하고 값을 넣어도 1Q·연간이 옛 값에 묶여서, 같은 줄
-    안에서 월 합과 분기가 어긋나 보인다. 소계는 월·분기·연간이 한 규칙(하위 합)이어야 읽힌다 — 연구소가 적어 보낸
-    값과 다르다는 사실은 "합계 불일치" 지적과 취합 표의 빨간 칸이 따로 알린다.
+def test_preview_modal_shows_file_values_until_calc_button(result):
+    """미리보기는 먼저 파일에 적혀 온 값(소계 월 · 분기 · 연간)을 그대로 보여주고, 계산값과 다르면
+    [계산값으로 반영]이 뜬다. 누르면 어긋난 칸만 계산값(하위 합 · 월 합)으로 바뀌고 파일 값은 툴팁에 남는다.
     """
     labor = _row(result["modal"], "Labor Cost")
     assert [c["txt"] for c in labor["cells"][:12]] == [str(v) for v in LABOR]
-    assert labor["cells"][12]["txt"] == str(sum(LABOR[:3])), "소계 1Q가 파일 값에 묶여 있다"
-    assert labor["cells"][13]["txt"] == str(sum(LABOR[3:6]))
+    assert labor["cells"][12]["txt"] == str(FILE_Q1_LABOR), "누르기 전인데 파일의 소계 1Q가 안 보인다"
+    tot = _row(result["modal"], "Development Expense Total (A+B)")
+    assert [c["txt"] for c in tot["cells"][:12]] == [str(v) for v in FILE_TOT], "누르기 전인데 파일의 총계가 안 보인다"
+    assert result["calcBtn"], "계산값과 다른 칸이 있는데 [계산값으로 반영]이 없다"
+
+    labor = _row(result["modalCalc"], "Labor Cost")
+    q1 = labor["cells"][12]
+    assert q1["txt"] == str(sum(LABOR[:3])), "누른 뒤에도 소계 1Q가 파일 값이다"
+    assert str(FILE_Q1_LABOR) in q1["title"], f"바꾼 칸에 파일 값이 안 남았다: {q1['title']!r}"
     assert labor["cells"][16]["txt"] == str(sum(LABOR))
+    tot = _row(result["modalCalc"], "Development Expense Total (A+B)")
+    assert [c["txt"] for c in tot["cells"][:12]] == [str(v) for v in LABOR], "누른 뒤에도 총계가 파일 값이다"
+    sal = _row(result["modalCalc"], "Salaries & Wages")
+    assert sal["cells"][12]["txt"] == str(sum(SAL[:3])), "리프 행의 어긋난 1Q도 월 합으로 바뀌어야 한다"
 
 
 def test_validation_marks_the_cells_in_the_preview_modal(result):
@@ -268,14 +276,13 @@ def test_validation_marks_the_cells_in_the_preview_modal(result):
 def test_grid_shows_exactly_what_excel_had(result):
     """[반영] 뒤 그리드가 엑셀에 적힌 값을 그대로 보여준다 — 월 12칸도, 연구소가 적어 보낸 분기도.
 
-    연구소가 분기 칸에 적어 보낸 숫자(1Q=99)는 월 합(36)과 다르더라도 고치지 않는다. 그 표는
-    연구소가 보고한 그대로여야 하고, 월 합과 다르다는 사실은 업로드 미리보기의 "기간 합 불일치"가
-    따로 알린다. 비워 온 분기(2Q~4Q)·연간만 월 합으로 채운다."""
+    월 합과 어긋난 분기 칸(1Q=99)은 미리보기의 [계산값으로 반영]으로 월 합(36)이 되어 들어간다.
+    월 합과 맞는 분기 칸 · 비워 온 칸은 그대로다."""
     assert result["pendLeft"] == 0, "반영했는데 대기 카드가 남아 있다"
 
     sal = _row(result["grid"], "Salaries & Wages")
     assert [c["txt"] for c in sal["cells"][:12]] == [str(v) for v in SAL]
-    assert [c["txt"] for c in sal["cells"][12:16]] == SAL_Q, "엑셀에 적힌 분기 값이 그대로 안 나온다"
+    assert [c["txt"] for c in sal["cells"][12:16]] == [str(sum(SAL[:3]))] + SAL_Q[1:], "분기 값이 다르다"
     assert sal["cells"][16]["txt"] == SAL_Y
 
     bonus = _row(result["grid"], "Bonus (MBO etc)")
@@ -284,19 +291,15 @@ def test_grid_shows_exactly_what_excel_had(result):
     assert bonus["cells"][12]["txt"] == "10", "빈칸이 있는 분기는 있는 달만 더한다"
 
 
-def test_grid_computes_a_subtotal_rows_quarter_and_flags_the_gap(result):
-    """[반영] 뒤 취합 표도 소계 분기를 하위 합으로 그리고, 파일 값과 다르면 그 칸을 빨갛게 칠한다.
-
-    파일의 1Q(777)와 월 합(46)이 다른 칸이다. 숫자는 집계한 값으로 바꿔 넣되 올라온 값을 숨기지
-    않는다 — 칸에 ovf-err를 칠하고, 마우스를 올리면 두 값을 같이 보여준다. 미리보기에서 지적을
-    보고도 안 고치고 반영한 경우가 바로 이 자리다.
+def test_grid_computes_a_subtotal_rows_quarter(result):
+    """[반영] 뒤 취합 표도 소계 분기를 하위 합으로 그린다. 파일의 1Q(777)는 미리보기에서
+    [계산값으로 반영]으로 받아들였으므로 이상값으로 칠하지 않는다.
     """
     labor = _row(result["grid"], "Labor Cost")
     assert [c["txt"] for c in labor["cells"][:12]] == [str(v) for v in LABOR], "소계 월 칸이 하위 합이 아니다"
     q1 = labor["cells"][12]
     assert q1["txt"] == str(sum(LABOR[:3])), "소계 1Q가 파일 값에 묶여 있다"
-    assert "ovf-err" in q1["flag"], f"올라온 값과 다른 칸인데 표시가 없다(flag={q1['flag']!r})"
-    assert str(FILE_Q1_LABOR) in q1["title"] and str(sum(LABOR[:3])) in q1["title"], q1["title"]
+    assert "ovf-err" not in q1["flag"], f"계산값으로 받아들인 칸인데 이상값으로 칠했다(flag={q1['flag']!r})"
     assert labor["cells"][16]["txt"] == str(sum(LABOR))
     # 파일 값과 같은 칸은 칠하지 않는다 — 전부 빨가면 어디가 문제인지 못 고른다.
     assert not labor["cells"][0]["flag"], "월 칸은 파일과 같은데 칠했다"
@@ -336,37 +339,34 @@ def test_every_finding_the_server_sent_is_shown_in_the_modal(result):
 
 
 def test_only_whole_new_rows_are_marked_row_wide(result):
-    """행 전체 표시는 "행이 통째로 새것"일 때만 — 칸을 짚을 수 있는 지적까지 행으로 칠하면
-    어디를 고쳐야 하는지가 가려진다(anomaly.py 모듈 docstring의 약속).
+    """칸을 짚을 수 있는 지적은 행으로 칠하지 않는다 — 행으로 칠하면 어디를 고쳐야 하는지가
+    가려진다(anomaly.py 모듈 docstring의 약속). 전실행에 없던 항목의 급변도 달 칸을 짚는다.
 
     서버 쪽 같은 약속은 test_anomaly.py::test_only_new_rows_are_marked_row_wide가 본다. 여기서는
     화면까지 온 findings로 다시 확인한다 — 화면이 칸을 못 찾으면 행 테두리로 떨어지기 때문이다.
     """
     row_wide = [f for c in result["scan"] for f in c["findings"]
                 if f["month"] is None and not f["months"] and not f["block"] and not f["row"]]
-    bad = [f["tip"] for f in row_wide if f["rule"] not in ("new_category", "jump")]
+    bad = [f["tip"] for f in row_wide if f["rule"] != "new_category"]
     assert not bad, "칸을 짚을 수 있는데 행 전체로 표시된 지적: " + json.dumps(bad, ensure_ascii=False)
 
 
 def test_a_total_that_disagrees_with_its_rows_shows_the_computed_value(result):
     """A 100 · B 100인데 총계가 400으로 온 경우 — 표에는 **집계한 값**이 들어간다.
 
-    이 파일의 개발비(매출)은 하위 합보다 7 크게 적혀 있다(FILE_TOT). 담당자가 미리보기 지적을
-    보고도 안 고치고 반영하면, 표가 올라온 400을 그대로 들고 있어서는 안 된다 — 그 숫자는 아래
-    줄들과 더해지지 않는 값이라, 표 안에서 합이 안 맞는 채로 남는다.
+    이 파일의 개발비(매출)은 하위 합보다 7 크게 적혀 있다(FILE_TOT). 그 숫자는 아래 줄들과 더해지지
+    않는 값이라, 반영 뒤 표는 하위 합을 그린다.
     """
     tot = _row(result["grid"], "Development Expense Total (A+B)")
     assert [c["txt"] for c in tot["cells"][:12]] == [str(v) for v in LABOR], "올라온 총계가 그대로 들어갔다"
 
 
-def test_that_mismatching_total_is_painted_and_explains_itself_on_hover(result):
-    """그 칸은 빨갛고, 마우스를 올리면 올라온 값과 집계한 값을 같이 알려 준다."""
+def test_total_accepted_as_computed_is_not_painted(result):
+    """[계산값으로 반영]으로 받아들인 총계는 반영 뒤 표에서 이상값으로 칠하지 않는다."""
     tot = _row(result["grid"], "Development Expense Total (A+B)")
     for j in range(12):
         c = tot["cells"][j]
-        assert "ovf-err" in c["flag"], f"{j+1}월 칸에 이상값 표시가 없다(flag={c['flag']!r})"
-        assert str(FILE_TOT[j]) in c["title"], f"{j+1}월 안내에 올라온 값이 없다: {c['title']!r}"
-        assert str(LABOR[j]) in c["title"], f"{j+1}월 안내에 집계한 값이 없다: {c['title']!r}"
+        assert "ovf-err" not in c["flag"], f"{j+1}월 칸을 이상값으로 칠했다(flag={c['flag']!r})"
 
 
 def test_preview_modal_saves_all_labs_with_one_origin_button(result):

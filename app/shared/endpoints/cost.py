@@ -3,6 +3,8 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.accounts.overseas.services.labs import ACCOUNT_KEY as OVERSEAS_KEY
+from app.accounts.overseas.services.total_sheet import check_not_total
 from app.db.session import get_db
 from app.shared.models.common import CostEntry, CostEntryDetail
 from app.shared.schemas.cost import CostEntryOut, CostEntryValueIn
@@ -54,7 +56,7 @@ def _out_rows(db: Session, entries: list[CostEntry]) -> list[CostEntryOut]:
             scope_code=e.scope_code,
             category_code=e.category_code,
             yyyymm=e.yyyymm,
-            version=e.version,
+            version_type=e.version_type,
             label=e.label,
             label_en=e.label_en,
             anchor_key=e.anchor_key,
@@ -79,7 +81,7 @@ def list_cost_entries(
     account_key: str,
     scope_code: str | None = None,
     category_code: str | None = None,
-    version: str | None = None,
+    version_type: str | None = None,
     yyyymm: int | None = None,
     db: Session = Depends(get_db),
 ) -> list[CostEntryOut]:
@@ -88,8 +90,8 @@ def list_cost_entries(
         stmt = stmt.where(CostEntry.scope_code == scope_code)
     if category_code is not None:
         stmt = stmt.where(CostEntry.category_code == category_code)
-    if version is not None:
-        stmt = stmt.where(CostEntry.version == version)
+    if version_type is not None:
+        stmt = stmt.where(CostEntry.version_type == version_type)
     if yyyymm is not None:
         stmt = stmt.where(CostEntry.yyyymm == yyyymm)
     entries = list(db.scalars(stmt.order_by(CostEntry.scope_code, CostEntry.category_code, CostEntry.yyyymm)))
@@ -101,8 +103,14 @@ def _upsert_value(db: Session, body: CostEntryValueIn) -> tuple[int, int | None]
     upsert한다. commit은 호출한 쪽이 한다. 표준 월 값을 썼으면 (cost_entry_id, year)를, 아니면
     (cost_entry_id, None)을 돌려준다 — 호출부가 month 값을 쓴 헤더만 모아서 분기·연간 재계산을
     한 번에 돌리게 하기 위함(배치에서 매 칸마다 재계산하면 낭비라 마지막에 한 번만)."""
-    if body.version not in ("forecast", "actual"):
-        raise HTTPException(status_code=400, detail="version은 forecast 또는 actual이어야 합니다.")
+    if body.version_type not in ("forecast", "actual"):
+        raise HTTPException(status_code=400, detail="version_type은 forecast 또는 actual이어야 합니다.")
+    if body.account_key == OVERSEAS_KEY:
+        # 해외연구소 총계 시트(SARC:TOTAL)는 파트 합으로만 만든다 — 직접 쓰기를 막는다.
+        check_not_total(db, body.scope_code)
+        # MARK UP %(pct)는 저장하는 계정이 아니라 개발비(B) ÷ 개발비(매출)로 계산하는 줄이다.
+        if body.category_code == "pct":
+            raise HTTPException(status_code=400, detail="MARK UP %(pct)는 계산하는 줄이라 저장하지 않습니다.")
     is_month = bool(body.year and body.month and not body.col_name)
     is_summary = bool(body.col_name in QUARTER_PERIOD or body.col_name == "annual") and body.year and not body.month
     is_col = bool(body.col_name and not is_summary and not body.year and not body.month)
@@ -121,13 +129,13 @@ def _upsert_value(db: Session, body: CostEntryValueIn) -> tuple[int, int | None]
         scope_code=body.scope_code,
         category_code=body.category_code,
         yyyymm=body.yyyymm,
-        version=body.version,
+        version_type=body.version_type,
         label=body.label,
         label_en=body.label_en,
         anchor_key=body.anchor_key,
     )
     header_stmt = header_stmt.on_conflict_do_update(
-        index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version", "scenario_code"],
+        index_elements=["account_key", "scope_code", "category_code", "yyyymm", "version_type", "scenario_code"],
         set_={
             "label": header_stmt.excluded.label,
             "label_en": header_stmt.excluded.label_en,
@@ -191,7 +199,7 @@ def upsert_cost_entries_batch(body: list[CostEntryValueIn], db: Session = Depend
 
 @router.delete("/cost-entries")
 def delete_cost_entry(
-    account_key: str, scope_code: str, category_code: str, yyyymm: int, version: str, db: Session = Depends(get_db)
+    account_key: str, scope_code: str, category_code: str, yyyymm: int, version_type: str, db: Session = Depends(get_db)
 ) -> dict[str, str]:
     """헤더(cost_entries)를 지운다 — 디테일(cost_entry_details)은 FK CASCADE로 같이 지워진다."""
     entry = db.scalar(
@@ -200,7 +208,7 @@ def delete_cost_entry(
             CostEntry.scope_code == scope_code,
             CostEntry.category_code == category_code,
             CostEntry.yyyymm == yyyymm,
-            CostEntry.version == version,
+            CostEntry.version_type == version_type,
         )
     )
     if not entry:

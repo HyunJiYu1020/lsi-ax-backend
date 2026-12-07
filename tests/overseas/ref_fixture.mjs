@@ -1,10 +1,8 @@
 // 서버 없이 core.js를 돌리는 VM 하네스가 쓰는 **기준정보 픽스처**.
 //
-// 왜 생겼나 (2026-11-25): core.js에서 연구소 목록 · 비용계정 정의 · 시트 구성 하드코딩을
-// 걷어냈다 — 전부 서버가 주는 값이고, 화면에 보이는 건 이미 서버 값이었다(코드에 적힌 사본은
-// 덮이기만 하는 죽은 글자였고 실제로 어긋나 있었다). 그 결과 **네트워크가 없는 하네스**에서는
-// 연구소 탭도 계정 행도 비어서, 업로드 파싱 · 수식 대조가 전부 빈 결과를 냈다.
-// 그래서 하네스가 "서버가 줬을 값"을 직접 꽂는다 — 모양은 실제 응답과 같다:
+// core.js는 연구소 목록 · 비용계정 정의 · 시트 구성을 코드에 들고 있지 않고 서버에서 받는다.
+// **네트워크가 없는 하네스**에서는 그대로 두면 연구소 탭도 계정 행도 비어서 업로드 파싱 · 수식
+// 대조가 전부 빈 결과를 낸다. 그래서 하네스가 "서버가 줬을 값"을 직접 꽂는다 — 모양은 실제 응답과 같다:
 //   LABS:      GET /api/v1/overseas/labs                                  (LabOut)
 //   CATS:      GET /api/v1/common-codes?group_code=OVERSEAS_CATEGORY
 //   SHEETS:    GET /api/v1/common-codes?group_code=OVERSEAS_SHEET_TYPE
@@ -19,7 +17,8 @@ export const LABS = [
   "lab_code": "SARC",
   "part_code": "CPU",
   "name": "SARC+ACL · CPU",
-  "country": "미국",
+  "lab_name": "SARC+ACL",
+  "part_name": "CPU",
   "sort_order": 10,
   "currency": "USD",
   "is_active": true
@@ -29,7 +28,8 @@ export const LABS = [
   "lab_code": "SARC",
   "part_code": "GPU",
   "name": "SARC+ACL · GPU (ACL)",
-  "country": "미국",
+  "lab_name": "SARC+ACL",
+  "part_name": "GPU (ACL)",
   "sort_order": 10,
   "currency": "USD",
   "is_active": true
@@ -39,7 +39,8 @@ export const LABS = [
   "lab_code": "SARC",
   "part_code": "TOTAL",
   "name": "SARC+ACL · 총계",
-  "country": "미국",
+  "lab_name": "SARC+ACL",
+  "part_name": "총계",
   "sort_order": 10,
   "currency": "USD",
   "is_active": true
@@ -49,7 +50,8 @@ export const LABS = [
   "lab_code": "DSRA",
   "part_code": null,
   "name": "DSRA",
-  "country": "미국",
+  "lab_name": "DSRA",
+  "part_name": null,
   "sort_order": 20,
   "currency": "USD",
   "is_active": true
@@ -59,7 +61,8 @@ export const LABS = [
   "lab_code": "SIRC",
   "part_code": null,
   "name": "SIRC",
-  "country": "이스라엘",
+  "lab_name": "SIRC",
+  "part_name": null,
   "sort_order": 30,
   "currency": "ILS",
   "is_active": true
@@ -69,7 +72,8 @@ export const LABS = [
   "lab_code": "SSIR",
   "part_code": null,
   "name": "SSIR",
-  "country": "인도",
+  "lab_name": "SSIR",
+  "part_name": null,
   "sort_order": 40,
   "currency": "INR",
   "is_active": true
@@ -79,7 +83,8 @@ export const LABS = [
   "lab_code": "SCSC",
   "part_code": null,
   "name": "SCSC",
-  "country": "영국",
+  "lab_name": "SCSC",
+  "part_name": null,
   "sort_order": 50,
   "currency": "GBP",
   "is_active": true
@@ -89,7 +94,8 @@ export const LABS = [
   "lab_code": "SSCR",
   "part_code": null,
   "name": "SSCR",
-  "country": "중국",
+  "lab_name": "SSCR",
+  "part_name": null,
   "sort_order": 60,
   "currency": "CNY",
   "is_active": true
@@ -99,7 +105,8 @@ export const LABS = [
   "lab_code": "TDC",
   "part_code": null,
   "name": "TDC",
-  "country": "대만",
+  "lab_name": "TDC",
+  "part_name": null,
   "sort_order": 70,
   "currency": "USD",
   "is_active": true
@@ -109,7 +116,8 @@ export const LABS = [
   "lab_code": "DSRJ",
   "part_code": null,
   "name": "DSRJ",
-  "country": "일본",
+  "lab_name": "DSRJ",
+  "part_name": null,
   "sort_order": 80,
   "currency": "JPY",
   "is_active": true
@@ -119,7 +127,8 @@ export const LABS = [
   "lab_code": "SRPOL",
   "part_code": null,
   "name": "SRPOL",
-  "country": "폴란드",
+  "lab_name": "SRPOL",
+  "part_name": null,
   "sort_order": 90,
   "currency": "PLN",
   "is_active": true
@@ -129,7 +138,8 @@ export const LABS = [
   "lab_code": "SRR",
   "part_code": null,
   "name": "SRR",
-  "country": "러시아",
+  "lab_name": "SRR",
+  "part_name": null,
   "sort_order": 100,
   "currency": "RUB",
   "is_active": true
@@ -139,7 +149,8 @@ export const LABS = [
   "lab_code": "CP",
   "part_code": null,
   "name": "CP",
-  "country": "이스라엘",
+  "lab_name": "CP",
+  "part_name": null,
   "sort_order": 110,
   "currency": "ILS",
   "is_active": true
@@ -149,7 +160,8 @@ export const LABS = [
   "lab_code": "SRCX",
   "part_code": null,
   "name": "SRCX",
-  "country": "중국",
+  "lab_name": "SRCX",
+  "part_name": null,
   "sort_order": 120,
   "currency": "CNY",
   "is_active": true
@@ -528,11 +540,20 @@ export const CATS = [
  },
  {
   "group_code": "OVERSEAS_CATEGORY",
-  "code": "outs",
+  "code": "outx",
   "name": "외주용역비",
   "description": "Outsourcing Expense(Only for R&D)",
   "parent_code": null,
   "sort_order": 420,
+  "is_active": true
+ },
+ {
+  "group_code": "OVERSEAS_CATEGORY",
+  "code": "outs",
+  "name": "외주용역(업체 목록)",
+  "description": "Outsourcing Expense - Vendor List",
+  "parent_code": "outx",
+  "sort_order": 425,
   "is_active": true
  }
 ];
@@ -559,7 +580,7 @@ export const SHEETS = [
  {
   "group_code": "OVERSEAS_SHEET_TYPE",
   "code": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "description": null,
   "parent_code": null,
   "sort_order": 30,
@@ -583,7 +604,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SARC",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -601,7 +622,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "DSRA",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -619,7 +640,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SIRC",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -637,7 +658,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SSIR",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -655,7 +676,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SCSC",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -673,7 +694,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SSCR",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -691,7 +712,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "TDC",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -709,7 +730,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "DSRJ",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -727,7 +748,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SRPOL",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -745,7 +766,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SRR",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -763,7 +784,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "CP",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  },
  {
@@ -781,7 +802,7 @@ export const LAB_SHEETS = [
  {
   "lab_code": "SRCX",
   "sheet_key": "vendor",
-  "name": "외주용역업체",
+  "name": "외주용역비 내역",
   "sheet_order": 30
  }
 ];

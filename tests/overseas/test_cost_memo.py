@@ -32,14 +32,14 @@ def _memo(db, lab, key="sal"):
     return db.scalar(
         select(CostEntry.memo).where(
             CostEntry.account_key == ACCOUNT_KEY, CostEntry.scope_code == lab,
-            CostEntry.category_code == key, CostEntry.yyyymm == YM, CostEntry.version == "forecast",
+            CostEntry.category_code == key, CostEntry.yyyymm == YM, CostEntry.version_type == "forecast",
         )
     )
 
 
 def _put(db, lab, key, memo):
     return put_cost_memo(
-        CostMemoIn(items=[CostMemoItem(lab_pk=lab, version="forecast", yyyymm=YM, category_key=key, memo=memo)]),
+        CostMemoIn(items=[CostMemoItem(lab_pk=lab, version_type="forecast", yyyymm=YM, category_key=key, memo=memo)]),
         db=db,
     )
 

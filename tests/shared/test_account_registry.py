@@ -46,13 +46,13 @@ def test_unknown_status_is_rejected(db):
 def test_summary_round_trip(db):
     months = [float(i + 1) * 1_000_000 for i in range(12)]
     out = ep.put_account_summary(
-        KEY, AccountSummaryIn(yyyymm=YM, version="forecast", monthly=months, prior_amount=50_000_000), db=db
+        KEY, AccountSummaryIn(yyyymm=YM, version_type="forecast", monthly=months, prior_amount=50_000_000), db=db
     )
     assert out.monthly == months
     assert out.total == sum(months)
     assert out.prior_amount == 50_000_000
 
-    rows = {s.key: s for s in ep.list_account_summaries(yyyymm=YM, version="forecast", db=db)}
+    rows = {s.key: s for s in ep.list_account_summaries(yyyymm=YM, version_type="forecast", db=db)}
     assert len(rows) == 19, "현황판은 19개 계정을 한 번에 받는다"
     assert rows[KEY].total == sum(months)
     # 아직 아무도 저장하지 않은 계정은 0으로 내려간다(빈칸과 0을 화면에서 가를 필요가 없다).
@@ -69,8 +69,8 @@ def test_summary_replaces_previous_values(db):
 
 def test_summary_is_per_version(db):
     """버전마다 따로다 — 속보에 저장한 숫자가 실적 현황판에 나타나면 안 된다."""
-    ep.put_account_summary(KEY, AccountSummaryIn(yyyymm=YM, version="forecast", monthly=[5.0] * 12), db=db)
-    actual = {s.key: s for s in ep.list_account_summaries(yyyymm=YM, version="actual", db=db)}
+    ep.put_account_summary(KEY, AccountSummaryIn(yyyymm=YM, version_type="forecast", monthly=[5.0] * 12), db=db)
+    actual = {s.key: s for s in ep.list_account_summaries(yyyymm=YM, version_type="actual", db=db)}
     assert actual[KEY].total == 0
 
 
@@ -82,7 +82,7 @@ def test_bad_inputs(db):
         ep.put_account_summary(KEY, AccountSummaryIn(yyyymm=202613), db=db)
     assert e.value.status_code == 400
     with pytest.raises(HTTPException) as e:
-        ep.put_account_summary(KEY, AccountSummaryIn(yyyymm=YM, version="plan"), db=db)
+        ep.put_account_summary(KEY, AccountSummaryIn(yyyymm=YM, version_type="plan"), db=db)
     assert e.value.status_code == 400
     with pytest.raises(HTTPException) as e:
         ep.put_account_summary("없는계정", AccountSummaryIn(yyyymm=YM), db=db)

@@ -20,7 +20,23 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
-from app.shared.models.common import SCENARIO_CODE_CHECK, SCENARIO_ORIGIN, YYYYMM_CHECK, scenario_fk
+from app.shared.models.common import (
+    PLAN_VERSION_CODE_CHECK,
+    PLAN_YYYYMM_CHECK,
+    SCENARIO_CODE_CHECK,
+    SCENARIO_ORIGIN,
+    VERSION_CODE_COMMENT,
+    YYYYMM_CHECK,
+    scenario_fk,
+)
+
+# 인력 · 임금인상률 차수 — 시나리오(SV01 … SV99)와 같은 두 자리 모양.
+HR_VERSION_CODE_CHECK = "version_code ~ '^V(0[1-9]|[1-9][0-9])$'"
+
+# 증감사유 회신 · 외주용역 행의 버전 종류. 경영계획 행은 시나리오가 없어 늘 원본(ORG)이다 — 그 행이 FK로 가리키는
+# cost_scenarios 줄도 연도마다 원본 한 줄뿐이다(CostScenario 설명 참고).
+UPLOAD_VERSION_TYPE_CHECK = "version_type IN ('forecast', 'actual', 'plan')"
+PLAN_ORIGIN_CHECK = "version_type <> 'plan' OR scenario_code = 'ORG'"
 
 # 해외연구소 기준정보(연구소 · CP 계약)의 월별 이력 키. 값은 "이 값이 적용되기 시작한 편성 기준연월"이고,
 # 어떤 달을 조회하면 yyyymm이 그 달 이하인 가장 최근 값을 쓴다. 0은 "처음부터"(이력이 생기기 전 값).
@@ -30,14 +46,16 @@ REF_YYYYMM_COMMENT = "이 값이 적용되기 시작하는 편성 기준연월 Y
 
 
 class OverseasLab(Base):
-    """연구소·파트 기준정보(SARC는 CPU·GPU로 분리). 프론트는 이 테이블을 그대로 읽어 탭을 그린다.
+    """연구소·파트의 식별 정보만 둔다(SARC는 CPU·GPU·TOTAL로 분리). 이름 · 통화 · 사용 여부 · 순서 ·
+    메모 · 삭제 여부는 달마다 달라질 수 있어 overseas_lab_revisions에만 있다 — 값을 한 곳에만 두어야
+    "지금 값"과 "그 달 값"이 어긋나지 않는다.
     cost_entries 등 공용 테이블의 scope_key("SARC:CPU" 등)가 이 테이블의 pk를 가리키지만, scope_key는
     계정마다 의미가 달라 DB가 FK로 강제하지 못해 애플리케이션이 이 테이블로 검증한다."""
 
     __tablename__ = "overseas_labs"
     __table_args__ = {
-        "comment": "해외연구소·파트 기준정보(SARC는 CPU·GPU로 분리). 프론트 탭은 이 테이블을 "
-        "lab_code로 묶어서 그린다."
+        "comment": "해외연구소·파트 식별 정보(SARC는 CPU·GPU·TOTAL로 분리). 이름 · 통화 등 속성은 "
+        "overseas_lab_revisions에 달마다 있다."
     }
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -47,72 +65,108 @@ class OverseasLab(Base):
     lab_code: Mapped[str] = mapped_column(
         String(10), comment="연구소 코드 (\"SARC\"). 워크북 1개 = lab_code 1개 — 프론트 탭은 이 값으로 묶는다"
     )
-    part_code: Mapped[str | None] = mapped_column(String(10), comment="파트 코드 (\"CPU\" | \"GPU\"), 없으면 NULL")
-    name: Mapped[str] = mapped_column(String(50), comment="연구소명")
-    country: Mapped[str] = mapped_column(String(20), comment="소재 국가")
-    sort_order: Mapped[int] = mapped_column(
-        SmallInteger, default=0, comment="탭·집계표 표시 순서(lab_code 단위, 같은 lab_code의 파트들은 같은 값)"
-    )
-    currency: Mapped[str] = mapped_column(
-        String(3), default="USD", comment="현지통화 (연구소 기준정보 편집 화면에서 변경 가능, 기본은 국가별 통화)"
-    )
-    is_active: Mapped[bool] = mapped_column(
-        Boolean, default=True, comment="사용 여부. false면 취합·집계표·증감분석 화면에서 숨기지만 기존 데이터는 보존"
-    )
-    # 사람이 적어 두는 메모. 파트가 여러 개인 연구소(SARC)는 파트 전부에 같은 값이 들어간다.
-    memo: Mapped[str] = mapped_column(
-        Text, default="", server_default="", comment="메모 (연구소 목록 화면에서 입력, 계산에 쓰이지 않음)"
-    )
-    is_deleted: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=false(),
-        comment="삭제됨. 행은 지우지 않는다 — 지난 달 기준정보를 조회하면 삭제 전 값이 나와야 한다",
-    )
+    part_code: Mapped[str | None] = mapped_column(String(10), comment="파트 코드 (\"CPU\" | \"GPU\" | \"TOTAL\"), 없으면 NULL")
 
 
 class OverseasLabRevision(Base):
-    """연구소 기준정보(이름·국가·통화·사용여부·순서·메모·삭제)가 "언제부터" 그 값이었는지의 월별 이력.
+    """연구소·파트 속성(이름·통화·사용여부·순서·메모·삭제)의 월별 값. 속성은 이 테이블에만 있다.
 
-    왜 필요한가: overseas_labs는 "지금 값" 한 줄뿐이라, 통화를 USD→ILS로 바꾸면 지난달에 보고한
-    전실행·전년실적 증감분석까지 현지통화 연구소로 다시 계산돼서 이미 마감한 숫자가 바뀐다. 그리고
-    기준정보 화면의 년/월 필터로 "그 달에 저장돼 있던 값"을 볼 수 있어야 한다. 그래서 yyyymm이 그 달
-    이하인 가장 최근 행의 값으로 읽는다.
+    어떤 달을 볼 때 yyyymm이 그 달 이하인 가장 최근 행의 값을 쓴다. 그 달 이하에 행이 없으면 그 달에는
+    없던 연구소다. 연구소를 새로 만들면 만든 달(편성 기준월)에 첫 행이 생기고, 값을 바꾸면 바꾼 달에
+    행이 생긴다(같은 달에 또 바꾸면 그 행을 덮는다 — 월 단위 최종값). 그래서 통화를 USD→ILS로 바꿔도
+    지난 달 증감분석은 그 달 통화로 계산되고, 기준정보 화면의 년/월 필터로 그 달 값을 볼 수 있다.
+    0은 "처음부터" — 이력을 쌓기 전부터 있던 연구소의 첫 값이다.
 
-    바꿀 때 두 줄이 들어간다: 바뀌기 전 값을 0(처음부터)으로 한 줄 박아 과거를 고정하고, 새 값을 그 달
-    (yyyymm)로 한 줄 넣는다. 같은 달에 또 바꾸면 그 달 줄을 덮는다(월 단위 최종값). 한 번도 안 바뀐
-    연구소는 이 테이블에 행이 없고, 그때는 overseas_labs를 그대로 쓴다."""
+    연구소명(lab_name)과 파트명(name)은 따로 둔다. 파트가 나뉜 연구소(SARC)는 파트마다 행이 있고, 파트명만
+    파트마다 다르고 연구소명 · 나머지 속성은 파트 전부에 같은 값을 넣는다. 파트가 없는 연구소는 name = lab_name이다.
+    화면 · 보고서의 "SARC+ACL · CPU"는 둘을 이어 붙여 만든다(services/labs.LabView.name)."""
 
     __tablename__ = "overseas_lab_revisions"
     __table_args__ = (
-        UniqueConstraint("lab_code", "yyyymm", name="uq_overseas_lab_revisions_key"),
+        UniqueConstraint("lab_pk", "yyyymm", name="uq_overseas_lab_revisions_key"),
         CheckConstraint(REF_YYYYMM_CHECK, name="ck_overseas_lab_revisions_yyyymm"),
         {
-            "comment": "연구소 기준정보(이름·국가·통화·사용여부·순서·메모·삭제)의 월별 이력. 어떤 달을 볼 때 "
-            "yyyymm이 그 달 이하인 가장 최근 행의 값을 쓴다 — 기준정보를 바꿔도 지난 달 값이 그대로 남는다."
+            "comment": "연구소·파트 속성(이름·통화·사용여부·순서·메모·삭제)의 월별 값 — 속성은 이 테이블에만 있다. "
+            "어떤 달을 볼 때 yyyymm이 그 달 이하인 가장 최근 행의 값을 쓰고, 그런 행이 없으면 그 달에는 없던 연구소다."
         },
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    lab_code: Mapped[str] = mapped_column(String(10), comment="연구소 코드(overseas_labs.lab_code). 파트가 여러 개면 파트 전부에 같이 적용된다")
+    lab_pk: Mapped[str] = mapped_column(
+        String(20), ForeignKey("overseas_labs.pk", ondelete="CASCADE"),
+        comment="연구소·파트 식별 키(overseas_labs.pk — 파트까지, 예 \"SARC:CPU\")",
+    )
     yyyymm: Mapped[int] = mapped_column(Integer, comment=REF_YYYYMM_COMMENT)
-    name: Mapped[str] = mapped_column(String(50), comment="그 시점의 연구소명")
-    country: Mapped[str] = mapped_column(String(20), default="", server_default="", comment="그 시점의 소재 국가")
+    lab_name: Mapped[str] = mapped_column(String(50), comment="그 시점의 연구소명(예 \"SARC+ACL\"). 파트가 나뉜 연구소는 파트 전부에 같은 값")
+    name: Mapped[str] = mapped_column(String(50), comment="그 시점의 파트명(예 \"CPU\" · \"GPU (ACL)\"). 파트가 없는 연구소는 연구소명과 같다")
     currency: Mapped[str] = mapped_column(String(3), comment="그 시점의 현지통화")
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, comment="그 시점의 사용 여부")
-    sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="그 시점의 표시 순서")
-    memo: Mapped[str] = mapped_column(Text, default="", server_default="", comment="그 시점의 메모")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, comment="그 시점의 사용 여부. false면 취합·집계표·증감분석에서 숨기지만 데이터는 보존")
+    sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="그 시점의 표시 순서(lab_code 단위, 같은 lab_code의 파트들은 같은 값)")
+    memo: Mapped[str] = mapped_column(Text, default="", server_default="", comment="그 시점의 메모(계산에 쓰이지 않음)")
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), comment="그 시점에 삭제된 연구소인가")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="이 이력이 기록된 시각")
 
 
+class OverseasCategoryRevision(Base):
+    """비용 계정(공통코드 OVERSEAS_CATEGORY)의 상위 계정 · 순서의 월별 값. 계층은 이 테이블에만 있다.
+
+    어떤 달을 볼 때 yyyymm이 그 달 이하인 가장 최근 행을 쓴다(연구소 기준정보 overseas_lab_revisions와 같은 규칙).
+    그 달 이하에 행이 없는 계정은 그 달에는 없던 계정이다. 상위 계정을 바꾸면 지금 편성 중인 달에 행이 생겨서,
+    지난 달 화면 · 소계는 그 달 계층 그대로 남는다(같은 달에 또 바꾸면 그 행을 덮는다). 0은 "처음부터".
+    이름 · 영문명 · 사용 여부는 공통코드에 그대로 있다 — 소계 숫자를 바꾸지 않으므로 달마다 갈라 둘 필요가 없다."""
+
+    __tablename__ = "overseas_category_revisions"
+    __table_args__ = (
+        UniqueConstraint("code", "yyyymm", name="uq_overseas_category_revisions_key"),
+        CheckConstraint(REF_YYYYMM_CHECK, name="ck_overseas_category_revisions_yyyymm"),
+        {
+            "comment": "비용 계정의 상위 계정 · 순서의 월별 값 — 계층은 이 테이블에만 있다. 어떤 달을 볼 때 yyyymm이 "
+            "그 달 이하인 가장 최근 행을 쓰고, 그런 행이 없으면 그 달에는 없던 계정이다."
+        },
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(
+        String(40), comment="비용 계정 코드(common_codes.code, group_code='OVERSEAS_CATEGORY')"
+    )
+    yyyymm: Mapped[int] = mapped_column(Integer, comment=REF_YYYYMM_COMMENT)
+    parent_code: Mapped[str | None] = mapped_column(
+        String(40), comment="그 시점의 상위 계정 코드. NULL이면 최상위(개발비 합계 밖 참고 행 포함)"
+    )
+    sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="그 시점의 표시 순서(같은 상위 안에서의 순서)")
+    is_removed: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), comment="이 달부터 계정을 뺐다([업로드 양식 관리] 행 삭제). 지난달은 그대로다"
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="이 이력이 기록된 시각")
+
+
+class OverseasCategorySetting(Base):
+    """비용 계정별 1Q~4Q · 연간 집계 방식 — 월 합(sum)인가 월 평균(avg)인가. 모든 달 공통이고, 행이 없는 계정은 합이다.
+    표(비용 · 집계 · 시나리오)와 업로드 검사(기간 합 불일치 · [계산값으로 반영])가 같이 쓴다."""
+
+    __tablename__ = "overseas_category_settings"
+    __table_args__ = (
+        CheckConstraint("period_agg IN ('sum', 'avg')", name="ck_overseas_category_settings_period_agg"),
+        {"comment": "비용 계정별 분기 · 연간 집계 방식(모든 달 공통). 행이 없는 계정은 합이다."},
+    )
+
+    code: Mapped[str] = mapped_column(
+        String(40), primary_key=True, comment="비용 계정 코드(common_codes.code, group_code='OVERSEAS_CATEGORY')"
+    )
+    period_agg: Mapped[str] = mapped_column(
+        String(3), default="sum", server_default="sum", comment="1Q~4Q · 연간을 내는 방식: sum(월 합) | avg(값이 있는 달의 평균)"
+    )
+
+
 class OverseasLabSheet(Base):
     """연구소(lab_code)별 워크북 시트 구성. 시트 수·이름이 연구소마다 다를 수 있어서
-    (SARC+ACL만 비용 1개, 나머지는 비용·증감분석·외주용역업체 3개) account_steps처럼
+    (SARC+ACL만 비용 1개, 나머지는 비용·증감분석·외주용역비 내역 3개)
     고정 컬럼이 아니라 행으로 둔다 — 시트가 늘어나도 이 테이블에 행만 추가하면 된다."""
 
     __tablename__ = "overseas_lab_sheets"
     __table_args__ = (
         UniqueConstraint("lab_code", "sheet_key"),
-        {"comment": "연구소(lab_code)별 워크북 시트 구성(비용|증감분석|외주용역업체 등). 시트가 늘어도 행만 추가하면 된다."},
+        {"comment": "연구소(lab_code)별 워크북 시트 구성(비용|증감분석|외주용역비 내역 등). 시트가 늘어도 행만 추가하면 된다."},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -126,27 +180,42 @@ class OverseasLabSheet(Base):
 class OverseasReasonRow(Base):
     """증감사유 업로드 — 연구소×버전×비용항목×구간(연간 y | 월별 m) 하나당 1행. PLAN·전기·당기 값과
     그 차이(vs PLAN · vs 전기), 사유 텍스트를 담는다(덮어쓰기 upsert). lab_code는 파트 없는 연구소
-    코드다 — 증감사유·외주용역은 SARC도 CPU+GPU를 합쳐 연구소 단위로만 올라온다."""
+    코드다 — 증감사유·외주용역은 SARC도 CPU+GPU를 합쳐 연구소 단위로만 올라온다.
+
+    경영계획 버전에 올린 회신도 여기 담는다: version_type='plan', yyyymm = 계획 연도*100+1, version_code = 차수.
+    같은 연도의 P00 · P02 회신과 그해 1월 속보 회신(version_code '')이 키(version_code)로 갈린다."""
 
     __tablename__ = "overseas_reason_rows"
     __table_args__ = (
-        UniqueConstraint("lab_code", "yyyymm", "category_key", "block", "scenario_code", name="uq_overseas_reason_rows_key"),
+        UniqueConstraint(
+            "lab_code", "yyyymm", "version_code", "category_key", "block", "scenario_code", name="uq_overseas_reason_rows_key"
+        ),
         CheckConstraint(YYYYMM_CHECK, name="ck_overseas_reason_rows_yyyymm_format"),
         CheckConstraint(SCENARIO_CODE_CHECK, name="ck_overseas_reason_rows_scenario_code"),
+        CheckConstraint(UPLOAD_VERSION_TYPE_CHECK, name="ck_overseas_reason_rows_version_type"),
+        CheckConstraint(PLAN_VERSION_CODE_CHECK, name="ck_overseas_reason_rows_version_code"),
+        CheckConstraint(PLAN_YYYYMM_CHECK, name="ck_overseas_reason_rows_plan_yyyymm"),
+        CheckConstraint(PLAN_ORIGIN_CHECK, name="ck_overseas_reason_rows_plan_origin"),
         scenario_fk("overseas_reason_rows"),
-        {"comment": "해외연구소 증감사유 업로드(연구소×버전×기준월×비용항목×구간). PLAN·전기·당기 비교값과 사유 텍스트."},
+        {"comment": "해외연구소 증감사유 업로드(연구소×버전×기준월×비용항목×구간). PLAN·전기·당기 비교값과 사유 텍스트. "
+                    "경영계획 회신은 version_type=plan, yyyymm=계획 연도*100+1, version_code=차수."},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     lab_code: Mapped[str] = mapped_column(String(10), comment="연구소 코드(overseas_labs.lab_code, 파트 없이 — SARC는 CPU+GPU 합계)")
-    version: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
-    # 어느 달 회신인지. version(역할값)만으로는 월을 알 수 없어 읽는 쪽이 "DB의 가장 최근 속보월
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
+    version_code: Mapped[str] = mapped_column(
+        String(4), default="", server_default=text("''"), comment=VERSION_CODE_COMMENT
+    )
+    # 어느 달 회신인지. version_type(역할값)만으로는 월을 알 수 없어 읽는 쪽이 "DB의 가장 최근 속보월
     # 것"이라고 짐작하게 되고, 그러면 9월에 올린 증감사유가 10월 자료로 잡혀 9월 업로드 현황이
     # '미'로 남는다. 비용(cost_entries.yyyymm)과 같은 기준을 쓴다.
     # 기본값을 두지 않는다 — CHECK가 월 1~12를 요구해서 "비어 있는 값"이 애초에 저장될 수 없고,
     # 호출부(services/reason_rows.py)가 값이 없으면 400으로 멈춘다.
     yyyymm: Mapped[int] = mapped_column(
-        Integer, comment="이 회신이 속한 편성 기준연월 YYYYMM 6자리 정수(cost_entries.yyyymm과 같은 기준)"
+        Integer,
+        comment="이 회신이 속한 편성 기준연월 YYYYMM 6자리 정수(cost_entries.yyyymm과 같은 기준). "
+        "경영계획은 계획 연도*100+1",
     )
     category_key: Mapped[str] = mapped_column(String(40), comment="비용항목 키")
     block: Mapped[str] = mapped_column(String(1), comment="y(연간 블록) | m(월별 블록)")
@@ -161,7 +230,7 @@ class OverseasReasonRow(Base):
     prev_label: Mapped[str] = mapped_column(String(20), default="", comment="전기 열 머리글 원문(예: 'M2608A')")
     cur_label: Mapped[str] = mapped_column(String(20), default="", comment="당기 열 머리글 원문(예: 'M2609A')")
     source_file: Mapped[str] = mapped_column(String(255), default="", comment="업로드한 원본 파일명")
-    # 어느 시나리오의 행인가 — cost_scenarios 한 줄을 (account_key, yyyymm, version, scenario_code)로 가리킨다(FK).
+    # 어느 시나리오의 행인가 — cost_scenarios 한 줄을 (account_key, yyyymm, version_type, scenario_code)로 가리킨다(FK).
     # 읽을 때 기본은 원본만이다(app/db/session.py). 시나리오는 services/scenarios.py만 다룬다.
     account_key: Mapped[str] = mapped_column(
         String(32), default="overseas", server_default=text("'overseas'"),
@@ -191,42 +260,23 @@ class OverseasCpRow(Base):
 
     연구소와 다른 점은 "한 줄"이 아니라 "행 집합"이라는 것이다. CP는 연 1회 전체를 올리는 파일이라
     변경분만 남기는 것보다 그 시점의 세트를 통째로 한 벌 더 넣는 **스냅샷** 방식이 자연스럽다 —
-    읽을 때는 yyyymm이 그 버전 시점 이하인 가장 최근 세트 하나를 통째로 쓴다.
-
-    version(차수)은 그 세트에 붙은 **사람이 읽는 이름**이다. yyyymm과 1:1이라 계산에는
-    쓰이지 않는다 — 집계는 지금도 "yyyymm이 보고 있는 버전 이하인 최신 세트"를 읽고,
-    차수는 그 세트를 "2차"라고 부를 수 있게 해 주는 것뿐이다(CP 계약 화면의 차수 select).
-
-    왜 계산해 내지 않고 저장하나: 차수를 "yyyymm 순번"으로 매번 계산하면, 뒤늦게 과거 달
-    세트를 끼워 넣는 순간 이미 "2차"로 보고한 세트가 "3차"로 바뀐다. 번호가 소급해서 흔들리면
-    사람이 부르던 이름과 화면이 보여주는 이름이 갈린다 — 저장해 두면 올라온 순서가 그대로 남는다."""
+    읽을 때는 yyyymm이 그 버전 시점 이하인 가장 최근 세트 하나를 통째로 쓴다. 같은 달에 다시 올리면
+    그 달 세트를 덮는다."""
 
     __tablename__ = "overseas_cp_rows"
     __table_args__ = (
         UniqueConstraint("year", "yyyymm", "poc_type", "poc_proj", "title", name="uq_overseas_cp_rows_key"),
-        # 차수 ↔ 적용 시점이 1:1이라는 보장. 한 차수가 두 적용 시점으로 들어가면 이 제약에 걸린다 —
-        # 차수는 사람이 "6월부터 2차"라고 부르는 이름이라, 그 이름이 두 시점을 가리키면 말이 깨진다.
-        UniqueConstraint(
-            "year", "version", "poc_type", "poc_proj", "title", name="uq_overseas_cp_rows_version_key"
-        ),
         CheckConstraint(REF_YYYYMM_CHECK, name="ck_overseas_cp_rows_yyyymm"),
         {
             "comment": "CP 계약 업로드(연간) 시점별 스냅샷. POC(프로젝트)×직급 하나당 1행, POC 헤더값은 "
             "각 행에 반복 저장. 어떤 버전을 볼 때 yyyymm이 그 버전 시점 이하인 가장 최근 "
-            "세트를 통째로 쓴다 — 계약액을 고쳐도 지난 버전의 분기 정산액이 소급해서 바뀌지 않게 한다. "
-            "version은 그 세트의 차수(1차 · 2차…)로 yyyymm과 1:1인 표시용 이름이다."
+            "세트를 통째로 쓴다 — 계약액을 고쳐도 지난 버전의 분기 정산액이 소급해서 바뀌지 않게 한다."
         },
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     year: Mapped[str] = mapped_column(String(4), comment="CP 계약 연도")
     yyyymm: Mapped[int] = mapped_column(Integer, default=REF_EPOCH, comment=REF_YYYYMM_COMMENT)
-    version: Mapped[int] = mapped_column(
-        SmallInteger,
-        default=1,
-        comment="차수(1 = 1차). 그 해에 몇 번째로 올라온 계약인가. yyyymm과 1:1 — 같은 달에 "
-        "다시 올리면 새 차수가 생기지 않고 그 달 차수를 덮는다. 계산에는 쓰이지 않는 표시용 번호다",
-    )
     poc_type: Mapped[str] = mapped_column(String(40), default="", comment="POC 구분(Type)")
     poc_proj: Mapped[str] = mapped_column(String(100), default="", comment="프로젝트명(Projects)")
     poc_desc: Mapped[str] = mapped_column(String(500), default="", comment="POC Description")
@@ -267,7 +317,6 @@ class OverseasCpRate(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     year: Mapped[str] = mapped_column(String(4), comment="CP 계약 연도")
     yyyymm: Mapped[int] = mapped_column(Integer, comment=REF_YYYYMM_COMMENT)
-    version: Mapped[int] = mapped_column(SmallInteger, default=1, comment="차수(overseas_cp_rows.version과 같다)")
     row_no: Mapped[int] = mapped_column(SmallInteger, comment="계약서 표 안의 행 순서(1부터)")
     cl: Mapped[str] = mapped_column(String(40), comment="직급(CLs) — ③의 Job Title과 맞춰 Labor Cost를 찾는다")
     labor_cost: Mapped[float] = mapped_column(Numeric(14, 2), default=0, comment="Labor Cost($, 1 P/M 단가)")
@@ -283,24 +332,37 @@ class OverseasVendorRow(Base):
 
     lab_code는 증감사유와 같이 파트 없는 연구소 코드다 — 외주용역 시트도 SARC는 CPU+GPU를 합쳐
     연구소 단위로만 올라온다. row_no는 업로드한 시트 안에서의 행 순서로, 같은 연구소·버전을 다시
-    올리면 행 수 자체가 달라지므로 "연구소×버전 단위 전체 교체"로 저장한다."""
+    올리면 행 수 자체가 달라지므로 "연구소×버전 단위 전체 교체"로 저장한다.
+
+    경영계획 버전에 올린 외주용역도 여기 담는다: version_type='plan', yyyymm = 계획 연도*100+1,
+    version_code = 차수. 교체 단위는 (연구소, 기준월, 차수)라 P00을 다시 올려도 P02 행은 그대로다."""
 
     __tablename__ = "overseas_vendor_rows"
     __table_args__ = (
-        UniqueConstraint("lab_code", "yyyymm", "row_no", "scenario_code", name="uq_overseas_vendor_rows_key"),
+        UniqueConstraint("lab_code", "yyyymm", "version_code", "row_no", "scenario_code", name="uq_overseas_vendor_rows_key"),
         CheckConstraint(YYYYMM_CHECK, name="ck_overseas_vendor_rows_yyyymm_format"),
         CheckConstraint(SCENARIO_CODE_CHECK, name="ck_overseas_vendor_rows_scenario_code"),
+        CheckConstraint(UPLOAD_VERSION_TYPE_CHECK, name="ck_overseas_vendor_rows_version_type"),
+        CheckConstraint(PLAN_VERSION_CODE_CHECK, name="ck_overseas_vendor_rows_version_code"),
+        CheckConstraint(PLAN_YYYYMM_CHECK, name="ck_overseas_vendor_rows_plan_yyyymm"),
+        CheckConstraint(PLAN_ORIGIN_CHECK, name="ck_overseas_vendor_rows_plan_origin"),
         scenario_fk("overseas_vendor_rows"),
-        {"comment": "해외연구소 외주용역 업로드(연구소×버전×기준월×행). 월별 금액은 overseas_vendor_row_details 참조."},
+        {"comment": "해외연구소 외주용역 업로드(연구소×버전×기준월×행). 월별 금액은 overseas_vendor_row_details 참조. "
+                    "경영계획 행은 version_type=plan, yyyymm=계획 연도*100+1, version_code=차수."},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     lab_code: Mapped[str] = mapped_column(String(10), comment="연구소 코드(overseas_labs.lab_code, 파트 없이 — SARC는 CPU+GPU 합계)")
-    version: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
+    version_code: Mapped[str] = mapped_column(
+        String(4), default="", server_default=text("''"), comment=VERSION_CODE_COMMENT
+    )
     # 증감사유와 같은 이유로 둔 컬럼이다(OverseasReasonRow.yyyymm 주석 참고 — 기본값을 두지 않는
     # 이유도 같다).
     yyyymm: Mapped[int] = mapped_column(
-        Integer, comment="이 회신이 속한 편성 기준연월 YYYYMM 6자리 정수(cost_entries.yyyymm과 같은 기준)"
+        Integer,
+        comment="이 회신이 속한 편성 기준연월 YYYYMM 6자리 정수(cost_entries.yyyymm과 같은 기준). "
+        "경영계획은 계획 연도*100+1",
     )
     row_no: Mapped[int] = mapped_column(SmallInteger, comment="업로드한 시트 안에서의 행 순서(1부터)")
     category: Mapped[str] = mapped_column(String(50), default="", comment="Category(외주용역 구분)")
@@ -308,7 +370,7 @@ class OverseasVendorRow(Base):
     company: Mapped[str] = mapped_column(String(100), default="", comment="Company / Institution(업체·기관명)")
     description: Mapped[str] = mapped_column(String(500), default="", comment="Description / Purpose(내용·목적)")
     source_file: Mapped[str] = mapped_column(String(255), default="", comment="업로드한 원본 파일명")
-    # 어느 시나리오의 행인가 — cost_scenarios 한 줄을 (account_key, yyyymm, version, scenario_code)로 가리킨다(FK).
+    # 어느 시나리오의 행인가 — cost_scenarios 한 줄을 (account_key, yyyymm, version_type, scenario_code)로 가리킨다(FK).
     # 읽을 때 기본은 원본만이다(app/db/session.py). 시나리오는 services/scenarios.py만 다룬다.
     account_key: Mapped[str] = mapped_column(
         String(32), default="overseas", server_default=text("'overseas'"),
@@ -359,7 +421,8 @@ class OverseasActualFirstRow(Base):
 
     __tablename__ = "overseas_actual_first_rows"
     __table_args__ = (
-        UniqueConstraint("basis_year", "basis_month", "lab_code", name="uq_overseas_actual_first_rows_key"),
+        UniqueConstraint("yyyymm", "lab_code", name="uq_overseas_actual_first_rows_key"),
+        CheckConstraint(YYYYMM_CHECK, name="ck_overseas_actual_first_rows_yyyymm_format"),
         {
             "comment": "실적 1차 분석(ERP 약식)의 연구소별 그 달 총액 + 1차 사유. 2차(PL, cost_entries)와 "
             "별도로 저장해 이미 보고한 1차 값이 2차 업로드에 덮이지 않게 한다."
@@ -367,8 +430,7 @@ class OverseasActualFirstRow(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="실적 대상 연도")
-    basis_month: Mapped[int] = mapped_column(SmallInteger, comment="실적 대상 월(1~12)")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="실적 대상 연월 YYYYMM 6자리 정수 (예: 202609)")
     lab_code: Mapped[str] = mapped_column(
         String(10), comment="연구소 코드(overseas_labs.lab_code, 파트 없이 — 1차는 연구소 총액만 올라온다)"
     )
@@ -379,7 +441,7 @@ class OverseasActualFirstRow(Base):
         Numeric(18, 2), comment="ERP가 $ 환산액을 같이 준 경우의 값(K$). NULL이면 환율로 계산한다"
     )
     reason_text: Mapped[str] = mapped_column(
-        Text, default="", comment="1차 사유. 2차 사유(overseas_variance_reasons)와 별도로 보관한다"
+        Text, default="", comment="1차 사유. 2차 사유(variance_reasons)와 별도로 보관한다"
     )
     source_file: Mapped[str] = mapped_column(String(255), default="", comment="업로드한 ERP 약식 파일명")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="처음 저장한 시각")
@@ -411,8 +473,8 @@ class OverseasCostHeader(Base):
 
     __tablename__ = "overseas_cost_headers"
     __table_args__ = (
-        UniqueConstraint("lab_pk", "version", "yyyymm", "col_key", name="uq_overseas_cost_headers_key"),
-        CheckConstraint("version IN ('forecast', 'actual')", name="ck_overseas_cost_headers_version"),
+        UniqueConstraint("lab_pk", "version_type", "yyyymm", "col_key", name="uq_overseas_cost_headers_key"),
+        CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_overseas_cost_headers_version_type"),
         CheckConstraint(YYYYMM_CHECK, name="ck_overseas_cost_headers_yyyymm_format"),
         CheckConstraint(r"col_key ~ '^(m[1-9][0-9]?|q[1-4]|y)$'", name="ck_overseas_cost_headers_col_key"),
         {
@@ -425,7 +487,7 @@ class OverseasCostHeader(Base):
     lab_pk: Mapped[str] = mapped_column(
         String(20), comment="연구소 식별 키(overseas_labs.pk — 파트까지, 예 \"SARC:CPU\")"
     )
-    version: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
     yyyymm: Mapped[int] = mapped_column(
         Integer, comment="이 파일이 속한 편성 기준연월 YYYYMM 6자리 정수(cost_entries.yyyymm과 같은 기준)"
     )
@@ -446,14 +508,14 @@ class OverseasLabHrMetric(Base):
 
     버전 정보(년 · 월 · 버전코드 · 버전명)는 행마다 같이 싣는다(별도 헤더 테이블 없음). 버전 하나 =
     (category, year, version_code)가 같은 행 묶음이고, 버전명을 고치면 그 묶음 전체를 같이 고친다.
-    버전코드는 차수("V1", "V2" …)다 — 구분 · 연도마다 따로 세고 해가 바뀌면 V1부터 다시 시작한다.
-    화면에는 버전명만 보이고, 차수는 사람이 "올해 3차"라고 부를 때 쓰는 이름이다.
-    등록자 · 수정자는 로그인이 붙기 전이라 지금은 비어 있다(users FK만 미리 걸어 둔다)."""
+    버전코드는 차수("V01", "V02" … "V99")다 — 구분 · 연도마다 따로 세고 해가 바뀌면 V01부터 다시 시작한다.
+    화면에는 버전명만 보이고, 차수는 사람이 "올해 3차"라고 부를 때 쓰는 이름이다."""
 
     __tablename__ = "overseas_lab_hr_metrics"
     __table_args__ = (
         UniqueConstraint("category", "year", "version_code", "lab_name", name="uq_overseas_lab_hr_metrics_key"),
         CheckConstraint(YYYYMM_CHECK, name="ck_overseas_lab_hr_metrics_yyyymm"),
+        CheckConstraint(HR_VERSION_CODE_CHECK, name="ck_overseas_lab_hr_metrics_version_code"),
         {
             "comment": "해외연구소 연구소별 임금인상률 · 인력 기준값(버전 × 연구소 1행). category로 "
             "임금인상률 | 인력을 가르고, 버전 정보(년 · 월 · 버전코드 · 버전명)는 행마다 같이 싣는다."
@@ -469,7 +531,7 @@ class OverseasLabHrMetric(Base):
         String(20), comment="구분. common_codes(group_code='OVERSEAS_LAB_HR_METRIC')의 code 값 (wage_rate | headcount)"
     )
     version_code: Mapped[str] = mapped_column(
-        String(10), comment='차수 "V1", "V2" … 서버가 매긴다. 구분 · 연도마다 따로 세고 해가 바뀌면 V1부터 다시. (구분, 연도, 버전코드)가 같은 행들이 버전 하나다'
+        String(10), comment='차수 "V01", "V02" … "V99" 서버가 매긴다. 구분 · 연도마다 따로 세고 해가 바뀌면 V01부터 다시. (구분, 연도, 버전코드)가 같은 행들이 버전 하나다'
     )
     version_name: Mapped[str] = mapped_column(String(100), comment="버전명 (사용자 입력)")
     # 연구소는 연구소 목록(overseas_labs)과 맞춰 보지 않는다 — 엑셀에 적힌 이름을 그대로 둔다. 이 표는
@@ -484,8 +546,87 @@ class OverseasLabHrMetric(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="등록일시"
     )
-    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="등록자 (users.id)")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정일시"
     )
-    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), comment="수정자 (users.id)")
+
+
+class OverseasExtraSheet(Base):
+    """[업로드 양식 관리]의 [+ 시트 추가]로 만든 자유 양식 시트. 비용 · 증감사유 · 외주용역처럼 정해진
+    칸이 없고, 머리글(columns)만 정해 양식에 시트로 붙인다. 올리면 연구소별로 시트를 원문 그대로 저장해
+    취합 화면의 추가 탭에서 본다 — 집계 · 증감분석 계산에는 쓰지 않는다.
+
+    시트는 만든 달(from_yyyymm)부터 그 뒤 달 양식에 붙는다. 삭제하면 지운 달(to_yyyymm)부터 빠지고
+    지난달 양식 · 올린 값은 그대로 남는다(계정 계층과 같은 '편성 중인 달부터' 규칙)."""
+
+    __tablename__ = "overseas_extra_sheets"
+    __table_args__ = (
+        CheckConstraint("from_yyyymm / 100 BETWEEN 2000 AND 2999 AND from_yyyymm % 100 BETWEEN 1 AND 12",
+                        name="ck_overseas_extra_sheets_from_yyyymm"),
+        CheckConstraint("to_yyyymm IS NULL OR to_yyyymm > from_yyyymm", name="ck_overseas_extra_sheets_to_yyyymm"),
+        {"comment": "해외연구소 업로드 양식의 추가 시트(자유 양식). 값은 overseas_extra_sheet_data."},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sheet_name: Mapped[str] = mapped_column(String(31), comment="엑셀 시트명(31자까지). 업로드 때 이 이름으로 시트를 찾는다")
+    columns: Mapped[list] = mapped_column(JSONB, default=list, comment="양식 머리글(문자열 배열)")
+    sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="양식 · 탭 순서")
+    from_yyyymm: Mapped[int] = mapped_column(Integer, comment="이 시트가 붙기 시작하는 편성 기준연월 YYYYMM(만든 달)")
+    to_yyyymm: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="이 달부터 빠진다(삭제한 달). NULL이면 계속 쓴다"
+    )
+
+
+class OverseasFormCol(Base):
+    """[업로드 양식 관리] › [+ 열 추가]로 비용 시트 양식에 붙인 열 — 비고 오른쪽에 머리글로 나간다. 연구소가 채워
+    올리면 업로드 추가 열(extra_cols)로 들어온다. 만든 달(from_yyyymm)부터 양식에 붙고, 지우면 지운 달(to_yyyymm)부터
+    빠진다. 이미 올린 칸 값은 지우지 않는다."""
+
+    __tablename__ = "overseas_form_cols"
+    __table_args__ = (
+        CheckConstraint("from_yyyymm / 100 BETWEEN 2000 AND 2999 AND from_yyyymm % 100 BETWEEN 1 AND 12",
+                        name="ck_overseas_form_cols_from_yyyymm"),
+        CheckConstraint("to_yyyymm IS NULL OR to_yyyymm > from_yyyymm", name="ck_overseas_form_cols_to_yyyymm"),
+        {"comment": "해외연구소 비용 시트 양식에 붙인 열(비고 오른쪽). 값은 업로드 추가 열로 들어온다."},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column(String(60), comment="열 머리글. 업로드 때 이 글자로 열을 찾는다")
+    sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="양식 열 순서")
+    from_yyyymm: Mapped[int] = mapped_column(Integer, comment="이 열이 붙기 시작하는 편성 기준연월 YYYYMM(만든 달)")
+    to_yyyymm: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="이 달부터 빠진다(삭제한 달). NULL이면 계속 쓴다"
+    )
+
+
+class OverseasExtraSheetData(Base):
+    """추가 시트에 연구소가 올린 값 — 시트 한 장을 원문 그대로(행 × 칸 문자열/숫자) 담는다.
+    (시트, 연구소, 버전) 하나당 1건이고, 다시 올리면 통째로 바꾼다. 경영계획 자리는 외주용역과 같다
+    (version_type=plan, yyyymm=계획 연도*100+1, version_code=차수)."""
+
+    __tablename__ = "overseas_extra_sheet_data"
+    __table_args__ = (
+        UniqueConstraint("sheet_id", "lab_code", "version_type", "yyyymm", "version_code",
+                         name="uq_overseas_extra_sheet_data_key"),
+        CheckConstraint(YYYYMM_CHECK, name="ck_overseas_extra_sheet_data_yyyymm_format"),
+        CheckConstraint(UPLOAD_VERSION_TYPE_CHECK, name="ck_overseas_extra_sheet_data_version_type"),
+        CheckConstraint(PLAN_VERSION_CODE_CHECK, name="ck_overseas_extra_sheet_data_version_code"),
+        CheckConstraint(PLAN_YYYYMM_CHECK, name="ck_overseas_extra_sheet_data_plan_yyyymm"),
+        {"comment": "해외연구소 추가 시트 업로드 값(시트×연구소×버전, 원문 그대로)."},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sheet_id: Mapped[int] = mapped_column(
+        ForeignKey("overseas_extra_sheets.id", ondelete="CASCADE"), comment="overseas_extra_sheets.id"
+    )
+    lab_code: Mapped[str] = mapped_column(String(10), comment="연구소 코드(overseas_labs.lab_code, 파트 없이)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="편성 기준연월 YYYYMM. 경영계획은 계획 연도*100+1")
+    version_code: Mapped[str] = mapped_column(
+        String(4), default="", server_default=text("''"), comment=VERSION_CODE_COMMENT
+    )
+    grid: Mapped[list] = mapped_column(JSONB, default=list, comment="시트 원문(행 배열, 각 행은 칸 배열). 첫 줄이 머리글")
+    source_file: Mapped[str] = mapped_column(String(255), default="", comment="업로드한 원본 파일명")
+    uploaded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 올린 시각"
+    )

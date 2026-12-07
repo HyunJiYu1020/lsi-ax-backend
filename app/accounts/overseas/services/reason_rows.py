@@ -15,21 +15,44 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.shared.core.plan_lock import plan_year_closed
 from app.db.session import SessionLocal
 from app.accounts.overseas.models import OverseasReasonRow
 from app.accounts.overseas.schemas import ReasonRow
 from app.accounts.overseas.services.labs import ACCOUNT_KEY
 from app.accounts.overseas.services.variance import cache_translation
+from app.accounts.overseas.services.versions import row_version_key
 from app.shared.core.guidelines import guide_fingerprint, guidelines_text
 from app.shared.core.reason_translate import engine_label, normalize, resolve_provider, translate_batch
 from app.shared.core.values import source_hash
 from app.shared.models.generic import TextTranslation
 
-# 업로드가 덮어쓰는 칸. 키(lab_code·version·category_key·block)는 당연히 제외한다.
+# 업로드가 덮어쓰는 칸. 키(lab_code·yyyymm·version_code·category_key·block)는 당연히 제외한다.
 _SET_COLS = (
     "mon_label", "plan_value", "prev_value", "cur_value", "diff_plan", "diff_prev",
     "remark_plan", "remark_prev", "prev_label", "cur_label", "source_file",
 )
+
+
+def resolve_row_keys(db: Session, rows: list, default_yyyymm: int, label: str) -> dict[int, tuple[int, str]]:
+    """행마다 저장 자리 (yyyymm, version_code). 속보·실적은 (그 달, ''), 경영계획은 (계획 연도*100+1, 차수)다
+    (versions.row_version_key). 행에 기준월이 없으면 default_yyyymm을 쓰고, 둘 다 없으면 400.
+    외주용역(services/vendor.py)도 같은 함수를 쓴다 — 두 시트의 자리 규칙이 갈리면 같은 업로드의 회신과
+    외주용역이 서로 다른 버전에 붙는다."""
+    out: dict[int, tuple[int, str]] = {}
+    seen: dict[tuple[str, str, int], tuple[int, str]] = {}
+    for r in rows:
+        ym = r.yyyymm or default_yyyymm
+        if not ym:
+            raise HTTPException(status_code=400, detail=f"{label} 행에 기준월(yyyymm)이 없다.")
+        # 업로드 행은 차수를 반드시 밝혀야 한다 — 비웠다고 ★ 차수로 넣으면 다른 차수 회신이 ★ 자리를 덮는다.
+        if r.version_type == "plan" and not r.version_code:
+            raise HTTPException(status_code=400, detail=f"경영계획 {label} 행에 차수(version_code)가 없다.")
+        k = (r.version_type, r.version_code, ym)
+        if k not in seen:
+            seen[k] = row_version_key(db, r.version_type, r.version_code, ym)
+        out[id(r)] = seen[k]
+    return out
 
 
 def upsert_reason_rows(
@@ -47,15 +70,16 @@ def upsert_reason_rows(
     if unknown:
         raise HTTPException(status_code=400, detail=f"알 수 없는 연구소 코드(증감사유): {sorted(unknown)}")
 
-    ym_of = {id(r): (r.yyyymm or default_yyyymm) for r in rows}
-    if rows and not all(ym_of.values()):
-        raise HTTPException(status_code=400, detail="증감사유 행에 기준월(yyyymm)이 없다.")
+    key_of = resolve_row_keys(db, rows, default_yyyymm, "증감사유")
+    # 마감된 연도(core/plan_lock)의 경영계획 자리는 건너뛴다 — 화면이 받아 둔 모든 자리를 같이 다시 보내므로 막지 않는다.
+    rows = [r for r in rows if not (r.version_type == "plan" and plan_year_closed(key_of[id(r)][0] // 100))]
 
     # 같은 키가 두 번 들어오면 마지막 값이 이긴다 — 한 문장 안에 같은 키가 두 번 있으면
     # Postgres가 "ON CONFLICT DO UPDATE command cannot affect row a second time"로 거부한다.
-    # 키에 version을 넣지 않는다 — 같은 달 자료가 자리(cur·prev)마다 한 벌씩 늘어난다(모델 주석 참고).
-    dedup: dict[tuple[str, str, str, str], ReasonRow] = {
-        (r.lab_code, ym_of[id(r)], r.category_key, r.block): r for r in rows
+    # 키에 version_type을 넣지 않는다 — 같은 달 자료가 자리(cur·prev)마다 한 벌씩 늘어난다(모델 주석 참고).
+    # version_code는 넣는다 — 경영계획 차수(P00 · P02)와 같은 yyyymm의 속보('')가 갈린다.
+    dedup: dict[tuple, ReasonRow] = {
+        (r.lab_code, *key_of[id(r)], r.category_key, r.block): r for r in rows
     }
     if not dedup:
         return 0
@@ -63,7 +87,8 @@ def upsert_reason_rows(
     stmt = pg_insert(OverseasReasonRow).values(
         [
             {
-                "lab_code": r.lab_code, "version": r.version, "yyyymm": ym_of[id(r)],
+                "lab_code": r.lab_code, "version_type": r.version_type,
+                "yyyymm": key_of[id(r)][0], "version_code": key_of[id(r)][1],
                 "category_key": r.category_key, "block": r.block,
                 "mon_label": r.mon_label, "plan_value": r.plan_value, "prev_value": r.prev_value,
                 "cur_value": r.cur_value, "diff_plan": r.diff_plan, "diff_prev": r.diff_prev,
@@ -75,7 +100,7 @@ def upsert_reason_rows(
     )
     db.execute(
         stmt.on_conflict_do_update(
-            index_elements=["lab_code", "yyyymm", "category_key", "block", "scenario_code"],
+            index_elements=["lab_code", "yyyymm", "version_code", "category_key", "block", "scenario_code"],
             # uploaded_at도 같이 갱신한다. 두 가지 이유로 그게 맞다:
             # ① 의미 — 새 파일이 이 행의 내용을 덮어썼으면 "올라온 시각"은 그 새 업로드 시각이다.
             #    안 바꾸면 내용은 이번 달 것인데 시각만 처음 업로드 때로 남는다.

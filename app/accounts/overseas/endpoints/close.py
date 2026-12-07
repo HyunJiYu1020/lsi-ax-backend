@@ -27,11 +27,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.services.versions import has_cost_data
-from app.shared.core.periods import yyyymm
+from app.shared.core.periods import ym_month, ym_year
 from app.accounts.overseas.services.close_mapping import (
     account_done,
     auto_map,
-    check_month,
+    check_yyyymm,
     classify_by_criteria,
     criteria_rows,
     CRITERIA_FIELDS,
@@ -94,10 +94,10 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
     고친 결과가 그대로 살아나고, 이번에 새로 온 전표만 AI가 매칭한다(공통 RULE). replace=True면
     이번에 안 온 전표를 지우지만(전기 취소분) 그 매핑도 남겨 둔다 — 다음 재수신에 같은 전표가
     돌아오면 또 살아난다."""
-    check_month(body.basis_month)
+    check_yyyymm(body.yyyymm)
     crit = criteria_rows(db)
-    existing = {(v.voucher_no, v.line_no): v for v in vouchers(db, body.basis_year, body.basis_month)}
-    maps = map_rows(db, body.basis_year, body.basis_month)
+    existing = {(v.voucher_no, v.line_no): v for v in vouchers(db, body.yyyymm)}
+    maps = map_rows(db, body.yyyymm)
     seen: set[tuple[str, int]] = set()
     fx_caches: dict[int, FxRateCache] = {}
     krw_converted, krw_no_rate = 0, []
@@ -111,7 +111,7 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
         row = existing.get(key)
         if row is None:
             row = CloseVoucher(
-                basis_year=body.basis_year, basis_month=body.basis_month, voucher_no=no, line_no=line.line_no or 1
+                yyyymm=body.yyyymm, voucher_no=no, line_no=line.line_no or 1
             )
             db.add(row)
         row.posted_on = date.fromisoformat(line.posted_on) if line.posted_on else None
@@ -128,14 +128,14 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
         # 원화 금액이 비어 온 외화 전표는 서버가 환산한다 — 전기월(없으면 기준월) 실적 평균 환율(mst_fx_rates).
         # 그 달 환율이 없으면 0으로 두고 응답에 알린다(추정 환율로 채우지 않는다).
         if not row.krw_amount and row.fc_amount and row.currency != "KRW":
-            ym = f"{row.posted_on.year:04d}-{row.posted_on.month:02d}" if row.posted_on else f"{body.basis_year:04d}-{body.basis_month:02d}"
-            cache = fx_caches.setdefault(int(ym[:4]), FxRateCache(db, int(ym[:4])))
+            ym = row.posted_on.year * 100 + row.posted_on.month if row.posted_on else body.yyyymm
+            cache = fx_caches.setdefault(ym_year(ym), FxRateCache(db, ym_year(ym)))
             rate = avg_krw(cache, ym, row.currency)
             if rate:
                 row.krw_amount = round(float(row.fc_amount) * rate)
                 krw_converted += 1
             else:
-                krw_no_rate.append(f"{no}-{key[1]} ({row.currency} {ym})")
+                krw_no_rate.append(f"{no}-{key[1]} ({row.currency} {ym_year(ym)}.{ym_month(ym):02d})")
         row.ref_no = line.ref_no or ""
         row.assignment = (line.assignment or "").strip()
         row.samsung_doc_no = (line.samsung_doc_no or "").strip()
@@ -161,11 +161,11 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
     db.flush()
 
     # 새로 온 전표만 AI 매칭한다. 이미 매핑이 있으면(담당자 수정이든 지난번 AI 추천이든) 손대지 않는다.
-    labs = lab_list(db, body.basis_year, body.basis_month)
+    labs = lab_list(db, body.yyyymm)
     by_account_rules: dict[str, list[dict]] = {}
     by_account_hints: dict[str, dict] = {}
     new_maps = 0
-    for vou in vouchers(db, body.basis_year, body.basis_month):
+    for vou in vouchers(db, body.yyyymm):
         key = (vou.voucher_no, vou.line_no)
         old = maps.get(key)
         if old is not None:
@@ -177,16 +177,15 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
             continue  # 미분류 전표는 매핑할 양식이 없다 — 분류부터 고쳐야 한다
         if vou.account_key not in by_account_rules:
             by_account_rules[vou.account_key] = rules_for(db, vou.account_key)
-            by_account_hints[vou.account_key] = build_hints(db, body.basis_year, body.basis_month, vou.account_key)
+            by_account_hints[vou.account_key] = build_hints(db, body.yyyymm, vou.account_key)
         db.add(auto_map(vou, labs, by_account_rules[vou.account_key], by_account_hints[vou.account_key]))
         new_maps += 1
 
     db.commit()
-    rows = vouchers(db, body.basis_year, body.basis_month)
+    rows = vouchers(db, body.yyyymm)
     unclassified = sum(1 for v in rows if not v.account_key)
     return VoucherIngestResult(
-        basis_year=body.basis_year,
-        basis_month=body.basis_month,
+        yyyymm=body.yyyymm,
         received=len(seen),
         deleted=deleted,
         kept_maps=len(seen) - new_maps,
@@ -207,15 +206,14 @@ def ingest_vouchers(body: VoucherIngestIn, db: Session = Depends(get_db)) -> Vou
 
 @router.get("/close/vouchers", response_model=list[VoucherOut])
 def list_vouchers(
-    basis_year: int,
-    basis_month: int,
+    yyyymm: int,
     account_key: str | None = None,
     q: str | None = None,
     db: Session = Depends(get_db),
 ) -> list[VoucherOut]:
     """전표 목록. account_key=""(빈 문자열)을 주면 미분류만 — 1단계 알림에서 바로 넘어오는 경로다."""
-    check_month(basis_month)
-    rows = vouchers(db, basis_year, basis_month, account_key)
+    check_yyyymm(yyyymm)
+    rows = vouchers(db, yyyymm, account_key)
     if q:
         needle = q.upper()
         rows = [
@@ -227,10 +225,10 @@ def list_vouchers(
 
 
 @router.get("/close/summary", response_model=list[AccountSummaryRow])
-def get_close_summary(basis_year: int, basis_month: int, db: Session = Depends(get_db)) -> list[AccountSummaryRow]:
+def get_close_summary(yyyymm: int, db: Session = Depends(get_db)) -> list[AccountSummaryRow]:
     """1단계 계정별 요약(건수·금액·미분류). 화면이 전표를 다 받아 세지 않게 서버가 같은 식으로 센다."""
-    check_month(basis_month)
-    return summary_rows(db, vouchers(db, basis_year, basis_month))
+    check_yyyymm(yyyymm)
+    return summary_rows(db, vouchers(db, yyyymm))
 
 
 # ---------- 1단계 분류 조건 (close_account_criteria) ----------
@@ -311,14 +309,14 @@ def put_criteria(body: AccountCriteriaIn, db: Session = Depends(get_db)) -> Acco
 
 
 @router.post("/close/classify", response_model=VoucherIngestResult)
-def reclassify(basis_year: int, basis_month: int, db: Session = Depends(get_db)) -> VoucherIngestResult:
+def reclassify(yyyymm: int, db: Session = Depends(get_db)) -> VoucherIngestResult:
     """기준정보를 고친 뒤 그 달 전표를 다시 분류한다. 이미 있는 매핑은 유지하고, 분류가 새로 붙은
     전표만 AI 매칭한다 — 미분류였다가 분류된 전표가 매핑 없이 남으면 2단계에서 보이지 않는다."""
-    check_month(basis_month)
+    check_yyyymm(yyyymm)
     crit = criteria_rows(db)
-    rows = vouchers(db, basis_year, basis_month)
-    maps = map_rows(db, basis_year, basis_month)
-    labs = lab_list(db, basis_year, basis_month)
+    rows = vouchers(db, yyyymm)
+    maps = map_rows(db, yyyymm)
+    labs = lab_list(db, yyyymm)
     cache_rules: dict[str, list[dict]] = {}
     cache_hints: dict[str, dict] = {}
     new_maps = 0
@@ -333,15 +331,14 @@ def reclassify(basis_year: int, basis_month: int, db: Session = Depends(get_db))
             continue
         if vou.account_key not in cache_rules:
             cache_rules[vou.account_key] = rules_for(db, vou.account_key)
-            cache_hints[vou.account_key] = build_hints(db, basis_year, basis_month, vou.account_key)
+            cache_hints[vou.account_key] = build_hints(db, yyyymm, vou.account_key)
         db.add(auto_map(vou, labs, cache_rules[vou.account_key], cache_hints[vou.account_key]))
         new_maps += 1
     db.commit()
-    rows = vouchers(db, basis_year, basis_month)
+    rows = vouchers(db, yyyymm)
     unclassified = sum(1 for v in rows if not v.account_key)
     return VoucherIngestResult(
-        basis_year=basis_year,
-        basis_month=basis_month,
+        yyyymm=yyyymm,
         received=len(rows),
         kept_maps=len(rows) - new_maps,
         new_maps=new_maps,
@@ -353,7 +350,7 @@ def reclassify(basis_year: int, basis_month: int, db: Session = Depends(get_db))
 
 # ---------- 2단계 가공: 해외연구소 연구소 단위 매핑 ----------
 @router.get("/close/overseas/mapping", response_model=OverseasMappingResult)
-def get_overseas_mapping(basis_year: int, basis_month: int, db: Session = Depends(get_db)) -> OverseasMappingResult:
+def get_overseas_mapping(yyyymm: int, db: Session = Depends(get_db)) -> OverseasMappingResult:
     """2단계 가공 · 해외연구소 작업대 한 벌.
 
     다른 계정과 달리 매핑 단위가 **연구소**다 — 해외연구소 전표는 과제코드 단위로 떨어져서 전표의
@@ -362,18 +359,17 @@ def get_overseas_mapping(basis_year: int, basis_month: int, db: Session = Depend
 
     상단 표와 전표 목록을 한 응답으로 내려주는 이유: 두 번 호출해서 합치면 연구소 합계와 전표 합이
     서로 다른 시점 값이 되어, 합계는 맞는데 전표를 세면 안 맞는 표가 나온다."""
-    check_month(basis_month)
-    labs = active_labs(db, basis_year, basis_month)
-    prev_by_pk, prev_total = prev_lab_krw(db, basis_year, basis_month)
-    rows = vouchers(db, basis_year, basis_month, ACCOUNT_KEY)
-    maps = map_rows(db, basis_year, basis_month)
+    check_yyyymm(yyyymm)
+    labs = active_labs(db, yyyymm)
+    prev_by_pk, prev_total = prev_lab_krw(db, yyyymm)
+    rows = vouchers(db, yyyymm, ACCOUNT_KEY)
+    maps = map_rows(db, yyyymm)
     # 이관으로 들어온 전표: 원래 다른 계정이었지만 매핑이 해외연구소를 가리키는 것.
-    for mp in map_rows(db, basis_year, basis_month, ACCOUNT_KEY).values():
+    for mp in map_rows(db, yyyymm, ACCOUNT_KEY).values():
         if mp.transferred_from:
             vou = db.scalar(
                 select(CloseVoucher).where(
-                    CloseVoucher.basis_year == basis_year,
-                    CloseVoucher.basis_month == basis_month,
+                    CloseVoucher.yyyymm == yyyymm,
                     CloseVoucher.voucher_no == mp.voucher_no,
                     CloseVoucher.line_no == mp.line_no,
                 )
@@ -393,8 +389,7 @@ def get_overseas_mapping(basis_year: int, basis_month: int, db: Session = Depend
         if mp is None:
             # 매핑 행이 없는 전표(분류만 되고 매칭 전) — 미매핑으로 보여준다.
             mp = CloseVoucherMap(
-                basis_year=basis_year,
-                basis_month=basis_month,
+                yyyymm=yyyymm,
                 voucher_no=vou.voucher_no,
                 line_no=vou.line_no,
                 account_key=ACCOUNT_KEY,
@@ -450,18 +445,17 @@ def get_overseas_mapping(basis_year: int, basis_month: int, db: Session = Depend
         )
         for lab in sorted(labs.values(), key=lambda x: (x.sort_order, x.pk))
     ]
-    stage = stage_row(db, basis_year, basis_month, ACCOUNT_KEY)
+    stage = stage_row(db, yyyymm, ACCOUNT_KEY)
     done = bool(stage and stage.mapping_done)
     actual_total = sum(actual_by_pk.values())
     return OverseasMappingResult(
-        basis_year=basis_year,
-        basis_month=basis_month,
+        yyyymm=yyyymm,
         # 그 달 속보가 없으면 전실행은 0원이고(prev_lab_krw) 라벨로 그 사실을 밝힌다 — "2026년 11월
         # 속보"라고 적어 두면 속보를 0으로 냈다고 읽힌다. 다른 달 속보로 대신하지 않는다.
         prev_label=(
-            f"{basis_year}년 {basis_month}월 속보"
-            if has_cost_data(db, "forecast", yyyymm(basis_year, basis_month))
-            else f"{basis_month}월 속보 없음"
+            f"{ym_year(yyyymm)}년 {ym_month(yyyymm)}월 속보"
+            if has_cost_data(db, "forecast", yyyymm)
+            else f"{ym_month(yyyymm)}월 속보 없음"
         ),
         labs=lab_rows,
         vouchers=[voucher_out(v) for v in rows],
@@ -475,10 +469,10 @@ def get_overseas_mapping(basis_year: int, basis_month: int, db: Session = Depend
         excluded_total=excluded_total,
         transfer_in_total=transfer_in,
         transfer_out_total=transfer_out,
-        suggestions=suggestions(db, basis_year, basis_month, ACCOUNT_KEY, labs),
+        suggestions=suggestions(db, yyyymm, ACCOUNT_KEY, labs),
         mapping_done=done,
         first_done_at=stage.first_done_at.isoformat() if stage and stage.first_done_at else "",
-        account_done=account_done(db, basis_year, basis_month, ACCOUNT_KEY),
+        account_done=account_done(db, yyyymm, ACCOUNT_KEY),
         note=(
             f"전표 {len(rows)}건 · 확인 필요 {check_count}건 · 미매핑 {unmapped_count}건 · 제외 {excluded_count}건"
             + (" · 1차 완료" if done else "")
@@ -504,7 +498,7 @@ def put_maps(body: MapEditIn, db: Session = Depends(get_db)) -> MapEditResult:
 
 @router.get("/close/maps", response_model=list[VoucherMapOut])
 def list_maps(
-    basis_year: int, basis_month: int, account_key: str | None = None, db: Session = Depends(get_db)
+    yyyymm: int, account_key: str | None = None, db: Session = Depends(get_db)
 ) -> list[VoucherMapOut]:
     """그 연월의 매핑 판단 목록(계정으로 걸러 받을 수 있다).
 
@@ -514,12 +508,11 @@ def list_maps(
 
     `decided_by`를 그대로 내려준다 — 화면은 사람이 고친 것(user)·규칙(rule)만 자기 수정 목록으로
     들고, AI 추천(ai)은 화면이 매번 다시 계산한 추천을 쓴다."""
-    check_month(basis_month)
+    check_yyyymm(yyyymm)
     rows = db.scalars(
         select(CloseVoucherMap)
         .where(
-            CloseVoucherMap.basis_year == basis_year,
-            CloseVoucherMap.basis_month == basis_month,
+            CloseVoucherMap.yyyymm == yyyymm,
             *([CloseVoucherMap.account_key == account_key] if account_key is not None else []),
         )
         .order_by(CloseVoucherMap.voucher_no, CloseVoucherMap.line_no)
@@ -535,18 +528,18 @@ def list_maps(
 
 
 @router.post("/close/overseas/rematch", response_model=MapEditResult)
-def rematch_overseas(basis_year: int, basis_month: int, db: Session = Depends(get_db)) -> MapEditResult:
+def rematch_overseas(yyyymm: int, db: Session = Depends(get_db)) -> MapEditResult:
     """AI 다시 매칭 — AI가 정한 매핑만 새로 계산한다.
 
     담당자가 고친 것(user)과 승인된 규칙(rule)은 건드리지 않는다. 사람이 판단한 걸 기계가 되돌리면
     같은 수정을 매달 다시 해야 하고, 그러면 아무도 수정하지 않게 된다."""
-    check_month(basis_month)
-    labs = lab_list(db, basis_year, basis_month)
+    check_yyyymm(yyyymm)
+    labs = lab_list(db, yyyymm)
     rules = rules_for(db, ACCOUNT_KEY)
-    hint_table = build_hints(db, basis_year, basis_month, ACCOUNT_KEY)
-    maps = map_rows(db, basis_year, basis_month, ACCOUNT_KEY)
+    hint_table = build_hints(db, yyyymm, ACCOUNT_KEY)
+    maps = map_rows(db, yyyymm, ACCOUNT_KEY)
     changed = 0
-    for vou in vouchers(db, basis_year, basis_month, ACCOUNT_KEY):
+    for vou in vouchers(db, yyyymm, ACCOUNT_KEY):
         row = maps.get((vou.voucher_no, vou.line_no))
         if row is not None and row.decided_by != "ai":
             continue
@@ -593,7 +586,7 @@ def create_match_rule(body: MatchRuleIn, db: Session = Depends(get_db)) -> Match
     """규칙 등록 = 담당자가 "앞으로 이렇게"에 승인한 것. 서버가 스스로 규칙을 만들지 않는 이유는
     close_match_rules 주석에 적어 뒀다(한 달만 예외로 옮긴 전표도 반복처럼 보인다).
 
-    apply_basis_* 를 주면 그 달의 AI 매핑에 바로 적용한다 — 담당자 수정은 건드리지 않는다."""
+    apply_yyyymm을 주면 그 달의 AI 매핑에 바로 적용한다 — 담당자 수정은 건드리지 않는다."""
     if body.match_field not in ("vendor", "text", "cost_center", "project", "assignment"):
         raise HTTPException(
             400, "match_field는 vendor | text | cost_center | project | assignment만 쓸 수 있다."
@@ -629,13 +622,13 @@ def create_match_rule(body: MatchRuleIn, db: Session = Depends(get_db)) -> Match
     db.commit()
     db.refresh(row)
 
-    if body.apply_basis_year and body.apply_basis_month:
-        check_month(body.apply_basis_month)
+    if body.apply_yyyymm:
+        check_yyyymm(body.apply_yyyymm)
         rules = rules_for(db, body.account_key)
-        maps = map_rows(db, body.apply_basis_year, body.apply_basis_month, body.account_key)
-        labs = lab_list(db, body.apply_basis_year, body.apply_basis_month)
-        hint_table = build_hints(db, body.apply_basis_year, body.apply_basis_month, body.account_key)
-        for vou in vouchers(db, body.apply_basis_year, body.apply_basis_month, body.account_key):
+        maps = map_rows(db, body.apply_yyyymm, body.account_key)
+        labs = lab_list(db, body.apply_yyyymm)
+        hint_table = build_hints(db, body.apply_yyyymm, body.account_key)
+        for vou in vouchers(db, body.apply_yyyymm, body.account_key):
             mp = maps.get((vou.voucher_no, vou.line_no))
             if mp is not None and mp.decided_by == "user":
                 continue
@@ -680,20 +673,18 @@ def delete_match_rule(rule_id: int, db: Session = Depends(get_db)) -> dict:
 
 # ---------- 계정별 결산 상태 (3단계 확정) ----------
 @router.get("/close/stages", response_model=list[StageOut])
-def list_stages(basis_year: int, basis_month: int, db: Session = Depends(get_db)) -> list[StageOut]:
+def list_stages(yyyymm: int, db: Session = Depends(get_db)) -> list[StageOut]:
     """3단계 확정 화면의 계정별 status·숫자. 해외연구소 행만 '1차 완료 / 완료'를 가른다."""
-    check_month(basis_month)
-    keys = {v.account_key for v in vouchers(db, basis_year, basis_month) if v.account_key}
+    check_yyyymm(yyyymm)
+    keys = {v.account_key for v in vouchers(db, yyyymm) if v.account_key}
     keys |= {
         s.account_key
         for s in db.scalars(
-            select(CloseAccountStage).where(
-                CloseAccountStage.basis_year == basis_year, CloseAccountStage.basis_month == basis_month
-            )
+            select(CloseAccountStage).where(CloseAccountStage.yyyymm == yyyymm)
         )
     }
     keys.add(ACCOUNT_KEY)
-    return [stage_out(db, basis_year, basis_month, k) for k in sorted(keys)]
+    return [stage_out(db, yyyymm, k) for k in sorted(keys)]
 
 
 @router.put("/close/stages", response_model=StageOut)
@@ -705,13 +696,13 @@ def put_stage(body: StageIn, db: Session = Depends(get_db)) -> StageOut:
 
     다른 계정은 매핑 완료가 곧 계정 확정이지만, 그 토글은 아직 이 엔드포인트가 하지 않는다 —
     전표매핑 계정 화면이 붙을 때 같이 넣어야 중간 상태가 안 생긴다."""
-    check_month(body.basis_month)
+    check_yyyymm(body.yyyymm)
     if not db.scalar(select(Account).where(Account.key == body.account_key)):
         raise HTTPException(404, f"그런 계정이 없다: {body.account_key!r}")
-    row = stage_row(db, body.basis_year, body.basis_month, body.account_key)
+    row = stage_row(db, body.yyyymm, body.account_key)
     if row is None:
         row = CloseAccountStage(
-            basis_year=body.basis_year, basis_month=body.basis_month, account_key=body.account_key
+            yyyymm=body.yyyymm, account_key=body.account_key
         )
         db.add(row)
     # 1차를 고정해 둔 달은 되돌릴 수 없다 — 보고까지 끝낸 1차 값·사유가 조용히 열리면 안 된다.
@@ -719,17 +710,17 @@ def put_stage(body: StageIn, db: Session = Depends(get_db)) -> StageOut:
     if body.account_key == ACCOUNT_KEY and not body.mapping_done and row.first_locked:
         raise HTTPException(
             409,
-            f"{body.basis_year}년 {body.basis_month}월 1차가 고정돼 있어 1차 완료를 되돌릴 수 없다. "
+            f"{ym_year(body.yyyymm)}년 {ym_month(body.yyyymm)}월 1차가 고정돼 있어 1차 완료를 되돌릴 수 없다. "
             "증감분석 화면에서 [1차 고정]을 먼저 해제하라.",
         )
     row.mapping_done = body.mapping_done
     row.first_done_at = datetime.now(timezone.utc) if body.mapping_done else None
     row.note = body.note
     db.commit()
-    return stage_out(db, body.basis_year, body.basis_month, body.account_key)
+    return stage_out(db, body.yyyymm, body.account_key)
 
 
 @router.get("/close/stages/{account_key}", response_model=StageOut)
-def get_stage(account_key: str, basis_year: int, basis_month: int, db: Session = Depends(get_db)) -> StageOut:
-    check_month(basis_month)
-    return stage_out(db, basis_year, basis_month, account_key)
+def get_stage(account_key: str, yyyymm: int, db: Session = Depends(get_db)) -> StageOut:
+    check_yyyymm(yyyymm)
+    return stage_out(db, yyyymm, account_key)

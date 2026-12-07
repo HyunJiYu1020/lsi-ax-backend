@@ -13,22 +13,24 @@
 낼 수 없어 그 몫을 `unsplit`으로 따로 뺀다 — 인원·단가에 섞으면 단가가 왜곡된다.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.cost_groups import resolve_leaves
 from app.accounts.overseas.schemas import LaborSplitLab, LaborSplitResult
-from app.accounts.overseas.services.entries import current_basis_month
 from app.accounts.overseas.services.fxcalc import rate_arrays
 from app.accounts.overseas.services.versions import (
     active_labs,
-    check_kind,
+    basis_spec,
+    basis_yyyymm,
+    check_version_type_with_plan,
     load_basis,
     resolve_bases,
     ym_label,
 )
+from app.shared.core.periods import ym_month, ym_year
 from app.shared.core.values import n
 
 # 인건비 리프 — 공통코드(OVERSEAS_CATEGORY)에서 labor의 하위를 그때그때 펼친다.
@@ -44,8 +46,7 @@ BASE_LABELS = {"prev": "전실행", "prior": "전년 실적", "plan": "경영계
 class LaborSplitInputs:
     """기간과 무관한 준비물. 기간마다 다시 만들면 같은 DB 읽기를 17번 한다."""
 
-    basis_year: int
-    basis_month: int
+    yyyymm: int               # 보고 있는 버전의 편성 기준연월
     base_version: str
     scope: str
     labs: dict
@@ -55,45 +56,44 @@ class LaborSplitInputs:
     cur_spec: tuple[int, int, str]
     base_spec: tuple[int, int, str]
     local_curs: set[str]
+    # rate_arrays의 cache — 이 준비물로 17기간을 돌 때 같은 환율표를 기간마다 다시 읽지 않게 한다.
+    rate_cache: dict = field(default_factory=dict, compare=False)
 
 
 def prepare(
     db: Session,
-    basis_year: int,
+    ym: int | None,
     base_version: str,
     lab_scope: str,
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
 ) -> LaborSplitInputs:
-    """기간과 무관한 준비물. basis_month · kind가 "어느 버전을 보고 있는가"다.
+    """기간과 무관한 준비물. ym(편성 기준연월) · version_type이 "어느 버전을 보고 있는가"다.
 
     버전 해석은 집계·증감과 같은 층(services/versions.py)을 쓴다 — 안 주면 최신 속보로 떨어진다.
     여기서 따로 고르면 과거 버전을 띄웠을 때 분해만 최신 속보 기준이 된다.
     """
     if base_version not in BASE_LABELS:
         raise HTTPException(400, "base_version은 prev(전실행) | prior(전년 실적) | plan(경영계획)만 쓸 수 있다.")
-    check_kind(kind)
-    month = basis_month or current_basis_month(db) or 1
-    if not 1 <= month <= 12:
-        raise HTTPException(400, "basis_month는 1~12여야 한다.")
+    check_version_type_with_plan(version_type)
+    ym = basis_yyyymm(db, ym)
+    year, month = ym_year(ym), ym_month(ym)
 
-    resolved = resolve_bases(db, basis_year, month, kind, plan_no)
+    resolved = resolve_bases(db, ym, version_type, plan_version_code)
     basis = next(b for b in resolved.bases if b.key == base_version)
 
     # 합계 행(part_code="TOTAL")은 다른 행을 더해 만든 값이라 빼야 한다 — 넣으면
     # SARC가 CPU+GPU+TOTAL로 두 번 세어져 인원과 금액이 정확히 두 배가 된다.
     # 기준정보는 "보고 있는 버전 시점" 값으로 읽는다 — 통화를 지금 값으로 보면 지난달에 보고한
     # 환차 분해가 소급해서 달라진다(공통 RULE: 기준정보 변경은 변경한 버전부터).
-    labs = active_labs(db, basis_year, month)
-    basis_month = month
+    labs = active_labs(db, ym)
     cur_spec_full = (
-        (basis_year, month, "plan", resolved.cur_plan_no or resolved.default_plan_no)
-        if kind == "plan"
-        else (basis_year, month, kind, "")
+        (year, month, "plan", resolved.version_code or resolved.default_plan_version_code)
+        if version_type == "plan"
+        else (year, month, version_type, "")
     )
     cur_d = load_basis(db, cur_spec_full, set(labs))
-    base_d = load_basis(db, (basis.year, basis.month, basis.kind, basis.plan_no), set(labs))
+    base_d = load_basis(db, basis_spec(basis), set(labs))
     if not cur_d:
         raise HTTPException(404, f"{resolved.basis_label} 데이터가 없다.")
     if not base_d:
@@ -113,12 +113,12 @@ def prepare(
 
     # 환율 기준(연·월·속보실적). 경영계획은 속보/실적 환율 기준이 없어 환차·환차外를 나눌 수
     # 없다 — 한쪽에라도 끼면 막는다(화면도 같은 제약이고, 증감 표는 그 경우 분해를 싣지 않는다).
-    if kind == "plan" or basis.kind == "plan":
+    if version_type == "plan" or basis.version_type == "plan":
         raise HTTPException(
             400, "경영계획 대비는 환율 기준(속보/실적)이 없어 인원·단가로 나눌 수 없다. 화면 표를 보라."
         )
-    cur_spec = (basis_year, month, kind)
-    base_spec = (basis.year, basis.month, basis.kind)
+    cur_spec = (year, month, version_type)
+    base_spec = basis_spec(basis)[:3]
 
     # 현지통화 → $ 환차를 따로 나누는 통화. core.js의 ovLcOf와 똑같이 "통화가 USD가 아니면 현지통화"로
     # 본다 — CP도 통화가 ILS라 여기 포함된다.
@@ -127,15 +127,15 @@ def prepare(
         if pk in pks and lab.currency and lab.currency != "USD"
     }
     return LaborSplitInputs(
-        basis_year, basis_month, base_version, scope, labs, pks, cur_d, base_d,
+        ym, base_version, scope, labs, pks, cur_d, base_d,
         cur_spec, base_spec, local_curs,
     )
 
 
 def split_for(db: Session, inp: LaborSplitInputs, period: str, ix: tuple[int, ...]) -> LaborSplitResult:
     """한 기간의 분해. 환율은 기간에 드는 달만 보므로 기간마다 다시 읽는다."""
-    rate_cur = rate_arrays(db, *inp.cur_spec, inp.local_curs, ix)
-    rate_base = rate_arrays(db, *inp.base_spec, inp.local_curs, ix)
+    rate_cur = rate_arrays(db, *inp.cur_spec, inp.local_curs, ix, cache=inp.rate_cache)
+    rate_base = rate_arrays(db, *inp.base_spec, inp.local_curs, ix, cache=inp.rate_cache)
     leaves = labor_leaves()
 
     rows: list[LaborSplitLab] = []
@@ -186,7 +186,7 @@ def split_for(db: Session, inp: LaborSplitInputs, period: str, ix: tuple[int, ..
     hc_effect = (tot["hc_cur"] - tot["hc_base"]) * pB
     rate_effect = tot["hc_cur"] * (pC - pB)
     return LaborSplitResult(
-        basis_year=inp.basis_year, basis_month=inp.basis_month, kind=inp.cur_spec[2],
+        yyyymm=inp.yyyymm, version_type=inp.cur_spec[2],
         base_label=ym_label(*inp.base_spec), period=period, base_version=inp.base_version,
         lab_scope=inp.scope,
         hc_base=tot["hc_base"], hc_cur=tot["hc_cur"], per_head_base=pB, per_head_cur=pC,

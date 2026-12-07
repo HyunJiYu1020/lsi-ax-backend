@@ -4,7 +4,7 @@
 "엑셀을 받아 증감을 분석하는 계정"이면 똑같이 필요하다. 계정마다 테이블을 만들면
 dep_row_aliases · outsource_anomaly_rules처럼 계정당 7~8개씩 복제된다.
 
-이미 cost_entries · notes · uploads가 account_key 컬럼 패턴으로 전 계정을 받고 있으므로 같은
+이미 cost_entries가 account_key 컬럼 패턴으로 전 계정을 받고 있으므로 같은
 패턴에 맞췄다 — 테이블은 하나고 계정은 행으로 구분한다.
 
 account_key는 기본값이 없는 NOT NULL이다(accounts.key FK). 계정을 명시하지 않은 삽입을 DB가
@@ -24,16 +24,17 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
-    SmallInteger,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
+from app.shared.models.common import PLAN_VERSION_CODE_CHECK, PLAN_YYYYMM_CHECK, VERSION_CODE_COMMENT, YYYYMM_CHECK
 
 class TextTranslation(Base):
     """증감사유 영문 원문 → 한국어 번역 캐시(원문 1건당 1행).
@@ -47,7 +48,7 @@ class TextTranslation(Base):
     원문(source_text)을 번역문과 같은 행에 남기는 건 공통 RULE(원문 보관) 때문이다 — 번역이
     이상할 때 연구소가 실제로 뭐라고 썼는지 되짚을 수 있어야 한다. 식별은 정규화한 원문의
     해시로 한다(엑셀에서 긁은 원문은 줄바꿈·연속 공백이 제각각이라 원문 그대로는 같은 문장이
-    여러 행으로 갈라진다 — app/core/reason_translate.py의 normalize 참고)."""
+    여러 행으로 갈라진다 — app/shared/core/reason_translate.py의 normalize 참고)."""
 
     __tablename__ = "text_translations"
     __table_args__ = {
@@ -83,7 +84,7 @@ class RowAlias(Base):
 
     연구소마다 같은 비용을 다른 이름으로 적어 보낸다 — 고정 계정 출장비의 영문명은 'Travel Exp'인데
     'Travel Expense'로 적어 보내는 연구소가 있다. 업로드할 때 비슷한 이름을 찾아 "같은 행인가요?"를
-    묻고(app/core/row_match.py), 그 대답을 여기 남긴다. 안 남기면 다음 달에 12개 연구소에 같은
+    묻고(app/shared/core/row_match.py), 그 대답을 여기 남긴다. 안 남기면 다음 달에 12개 연구소에 같은
     질문을 처음부터 다시 하게 된다.
 
     "아니다(별개 행)"도 같이 저장한다(target_kind='distinct') — 그것도 사람이 판단한 결과라서,
@@ -163,11 +164,12 @@ class CarryDef(Base):
 class VarianceReason(Base):
     """증감분석 화면의 증감사유 한 칸 — "회신 원문 → 번역 + AI 초안 → 담당자 수정 → [저장]"의 상태 전부.
 
-    왜 notes 테이블로 안 되는가: notes는 (계정·비교기준·기간·행·항목)만 키로 잡고 텍스트 한 줄을
-    담는다. 증감사유는 그 한 줄에 이르는 과정 자체가 보고 자료다 — 연구소가 영문으로 써 보낸 원문,
+    텍스트 한 줄이 아니라 그 한 줄에 이르는 과정을 다 담는다 — 연구소가 영문으로 써 보낸 원문,
     그 번역, AI가 뽑은 보고용 초안, 담당자가 고쳐서 확정한 문장이 다 남아야 "이 숫자를 왜 이렇게
-    설명했나"를 되짚을 수 있다(공통 RULE: 원문 보관). 게다가 notes에는 기준연월이 없어서 9월 속보에
-    쓴 사유가 10월 속보에도 그대로 붙는다 — 금액이 바뀌었는데 사유가 따라오면 틀린 설명이 된다.
+    설명했나"를 되짚을 수 있다(공통 RULE: 원문 보관). 기준연월이 키에 들어가서 9월 속보에 쓴 사유가
+    10월 속보에 붙지 않는다 — 금액이 바뀌었는데 사유가 따라오면 틀린 설명이 된다.
+
+    해외연구소 증감분석의 연구소별 요약 표 사유는 lab_scope=연구소 코드, category_key='tot'(연구소 합계 줄), period='y'로 둔다.
 
     saved_diff가 핵심이다: [저장]을 누른 순간의 증감액을 같이 박아 둔다. 그 뒤 연구소가 파일을 다시
     올려서 금액이 바뀌면 사유를 지우지 않고(담당자가 쓴 글을 서버가 버리면 안 된다) needs_recheck만
@@ -175,21 +177,29 @@ class VarianceReason(Base):
 
     stage는 실적 버전의 1차/2차를 가른다. 1차(ERP 약식)는 연구소 총액만 보고 쓰는 사유이고 2차(PL)는
     계정까지 보고 쓰는 사유라서, 같은 연구소·같은 달이어도 서로 덮어쓰면 안 된다(1차는 보고까지 끝난
-    값이다). 속보 버전은 1차/2차 구분이 없어 빈 문자열을 쓴다."""
+    값이다). 속보 버전은 1차/2차 구분이 없어 빈 문자열을 쓴다.
+
+    경영계획 버전의 사유도 여기 담는다: version_type='plan', yyyymm = 계획 연도*100+1(2027년 계획 → 202701),
+    version_code = 그 차수(P00 · P02). 같은 연도의 P00 사유와 P02 사유는 version_code로 갈린다 — 차수마다
+    금액이 달라 사유도 따로 쓴다. 속보·실적 행의 version_code는 빈 문자열이다."""
 
     __tablename__ = "variance_reasons"
     __table_args__ = (
         UniqueConstraint(
-            "account_key", "basis_year", "basis_month", "kind", "stage", "base_version", "period",
+            "account_key", "yyyymm", "version_type", "version_code", "stage", "base_version", "period",
             "lab_scope", "category_key",
             name="uq_variance_reasons_key",
         ),
-        CheckConstraint("kind IN ('forecast', 'actual')", name="ck_overseas_variance_reasons_kind"),
+        CheckConstraint(YYYYMM_CHECK, name="ck_variance_reasons_yyyymm_format"),
+        CheckConstraint("version_type IN ('forecast', 'actual', 'plan')", name="ck_overseas_variance_reasons_version_type"),
+        CheckConstraint(PLAN_VERSION_CODE_CHECK, name="ck_variance_reasons_version_code"),
+        CheckConstraint(PLAN_YYYYMM_CHECK, name="ck_variance_reasons_plan_yyyymm"),
         CheckConstraint("stage IN ('', 'first', 'second')", name="ck_overseas_variance_reasons_stage"),
         CheckConstraint("base_version IN ('prev', 'prior', 'plan')", name="ck_overseas_variance_reasons_base_version"),
         {
             "comment": "증감분석 증감사유 한 칸의 전체 상태(회신 원문·번역·AI 초안·확정 문장). "
-            "저장 시점 증감액(saved_diff)을 같이 남겨 재업로드로 금액이 바뀌면 needs_recheck로 '재확인 필요'를 띄운다."
+            "저장 시점 증감액(saved_diff)을 같이 남겨 재업로드로 금액이 바뀌면 needs_recheck로 '재확인 필요'를 띄운다. "
+            "경영계획 사유는 version_type=plan, yyyymm=계획 연도*100+1, version_code=차수."
         },
     )
 
@@ -199,9 +209,15 @@ class VarianceReason(Base):
         comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
         "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
     )
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="편성 기준연도")
-    basis_month: Mapped[int] = mapped_column(SmallInteger, comment="편성 기준월(1~12)")
-    kind: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) — versions.kind와 같은 값")
+    yyyymm: Mapped[int] = mapped_column(
+        Integer, comment="편성 기준연월 YYYYMM 6자리 정수 (예: 202609). 경영계획은 계획 연도*100+1 (2027년 계획 → 202701)"
+    )
+    version_type: Mapped[str] = mapped_column(
+        String(10), comment="forecast(속보) | actual(실적) | plan(경영계획) — versions.version_type과 같은 값"
+    )
+    version_code: Mapped[str] = mapped_column(
+        String(4), default="", server_default=text("''"), comment=VERSION_CODE_COMMENT
+    )
     stage: Mapped[str] = mapped_column(
         String(8), default="", comment="실적 분석 단계: first(1차 ERP 약식) | second(2차 PL). 속보는 빈 문자열"
     )
@@ -214,7 +230,7 @@ class VarianceReason(Base):
     source_text: Mapped[str] = mapped_column(
         Text, default="", comment="연구소가 써 보낸 회신 원문(보통 영문). 번역·초안의 근거라 지우지 않고 같이 남긴다"
     )
-    source_ko: Mapped[str] = mapped_column(Text, default="", comment="회신 원문의 한국어 번역(overseas_reason_translations와 같은 규칙)")
+    source_ko: Mapped[str] = mapped_column(Text, default="", comment="회신 원문의 한국어 번역(text_translations와 같은 규칙)")
     ai_draft: Mapped[str] = mapped_column(Text, default="", comment="번역 + 증감 숫자로 AI가 만든 보고용 사유 초안")
     reason_text: Mapped[str] = mapped_column(
         Text, default="", comment="담당자가 고쳐서 [저장]한 확정 사유. 보고서에 실리는 문장이다"
@@ -252,10 +268,11 @@ class VarianceDriver(Base):
     __tablename__ = "variance_drivers"
     __table_args__ = (
         UniqueConstraint(
-            "account_key", "basis_year", "basis_month", "kind", "lab_scope", "driver_key",
+            "account_key", "yyyymm", "version_type", "lab_scope", "driver_key",
             name="uq_variance_drivers_key",
         ),
-        CheckConstraint("kind IN ('forecast', 'actual')", name="ck_overseas_variance_drivers_kind"),
+        CheckConstraint(YYYYMM_CHECK, name="ck_variance_drivers_yyyymm_format"),
+        CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_overseas_variance_drivers_version_type"),
         {
             "comment": "증감분석 화면에 AI가 덧붙인 증감 동인 분해 표. carry_over=True면 다음 버전에도 따라온다. "
             "금액이 아니라 계산식(factors)만 담아 원본이 바뀌면 같이 바뀐다."
@@ -268,9 +285,8 @@ class VarianceDriver(Base):
         comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
         "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
     )
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="이 표를 붙인 편성 기준연도")
-    basis_month: Mapped[int] = mapped_column(SmallInteger, comment="이 표를 붙인 편성 기준월(1~12)")
-    kind: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="이 표를 붙인 편성 기준연월 YYYYMM 6자리 정수 (예: 202609)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
     lab_scope: Mapped[str] = mapped_column(String(20), default="ALL", comment='연구소 범위("ALL" | 연구소 코드 | pk)')
     driver_key: Mapped[str] = mapped_column(String(40), comment='표 식별 키(같은 버전 안에서 유일). 예: "labor_hc_rate"')
     title: Mapped[str] = mapped_column(String(100), comment='표 제목("인건비 동인 — 인력수 × 인당 단가")')
@@ -301,7 +317,7 @@ class AnomalyRule(Base):
 
     쓰는 파라미터만 채우고 나머지는 NULL이다 — 급변은 pct+amount, 합계 불일치는 amount(오차),
     사유 누락은 켜고/끄기만, 단위 의심은 amount(절대값)+ratio(배수). 기본값과 각 기준의 뜻은
-    app/core/anomaly.py의 DEFAULTS에 있다(행이 없으면 그 값으로 동작한다)."""
+    app/shared/core/anomaly.py의 DEFAULTS에 있다(행이 없으면 그 값으로 동작한다)."""
 
     __tablename__ = "anomaly_rules"
     __table_args__ = (
@@ -309,7 +325,7 @@ class AnomalyRule(Base):
         UniqueConstraint("account_key", "rule_key", name="uq_anomaly_rules_key"),
         {
         "comment": "이상 감지 기준(급변·합계 불일치·사유 누락·단위 의심). 금액 단위는 $(저장 단위와 같다). "
-            "행이 없으면 app/core/anomaly.py의 기본값으로 동작한다."
+            "행이 없으면 app/shared/core/anomaly.py의 기본값으로 동작한다."
         },
     )
 

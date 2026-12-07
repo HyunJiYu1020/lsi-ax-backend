@@ -10,10 +10,9 @@ BASIS_YEAR = 2026
 def test_summary_matches_hero_card_shape(db):
     """히어로 카드가 보여주는 값이 다 채워져 나오는지. 금액은 DB 데이터에 따라 달라지므로
     "인건비 + 인건비외 = 개발비(매출)"이라는 카드 자체의 관계만 확인한다."""
-    s = get_overseas_summary(basis_year=BASIS_YEAR, db=db)
+    s = get_overseas_summary(db=db)
 
-    assert s.basis_label == f"{BASIS_YEAR % 100:02d}.{s.basis_month:02d}"
-    assert 0 <= s.step < s.step_count == 3
+    assert s.basis_label == f"{BASIS_YEAR % 100:02d}.{s.yyyymm % 100:02d}"
     assert s.total > 0
     assert s.labor + s.non_labor == pytest.approx(s.total)
     assert s.labor_pct + s.non_labor_pct == pytest.approx(100.0)
@@ -24,8 +23,8 @@ def test_summary_matches_hero_card_shape(db):
 
 def test_summary_quarters_add_up_to_year(db):
     """분기 4개의 합 = 연간. CP를 분기말에 몰아넣는 보정이 분기를 건너뛰며 새지 않는지 본다."""
-    year = get_overseas_summary(basis_year=BASIS_YEAR, db=db)
-    quarters = [get_overseas_summary(basis_year=BASIS_YEAR, period=f"q{q}", db=db) for q in (1, 2, 3, 4)]
+    year = get_overseas_summary(db=db)
+    quarters = [get_overseas_summary(period=f"q{q}", db=db) for q in (1, 2, 3, 4)]
 
     assert sum(q.total for q in quarters) == pytest.approx(year.total, rel=1e-9)
     assert sum(q.labor for q in quarters) == pytest.approx(year.labor, rel=1e-9)
@@ -33,7 +32,7 @@ def test_summary_quarters_add_up_to_year(db):
 
 def test_cp_contract_amount_is_folded_per_poc(db):
     """CP 계약은 POC 헤더값이 직급 행마다 반복 저장돼 있다 — 행마다 더하면 직급 수만큼 부풀려진다."""
-    total_q, labor_q = cp_quarter_amounts(db, BASIS_YEAR, f"{BASIS_YEAR:04d}-12")
+    total_q, labor_q = cp_quarter_amounts(db, BASIS_YEAR, BASIS_YEAR * 100 + 12)
     assert total_q >= labor_q >= 0
     # 분기 하나치 = 연 계약액 ÷ 4라, 연 금액으로 되돌리면 K$ 단위의 계약 총액이 된다.
     assert total_q * 4 > 0
@@ -41,11 +40,11 @@ def test_cp_contract_amount_is_folded_per_poc(db):
 
 def test_summary_rejects_bad_arguments(db):
     with pytest.raises(HTTPException) as e:
-        get_overseas_summary(basis_year=BASIS_YEAR, period="h1", db=db)
+        get_overseas_summary(period="h1", db=db)
     assert e.value.status_code == 400
 
     with pytest.raises(HTTPException) as e:
-        get_overseas_summary(basis_year=BASIS_YEAR, version="draft", db=db)
+        get_overseas_summary(version="draft", db=db)
     assert e.value.status_code == 400
 
 
@@ -54,7 +53,7 @@ def test_coverage_note_tells_how_many_labs_the_total_covers(db):
 
     합계는 올라온 값만 더하므로 숫자 자체는 그대로지만, 그 사실을 말로 안 붙이면 챗봇이 이 금액을
     "연구소 전체 합계"라고 단정해서 답한다 — 그래서 문장도 같이 내려주는지 본다."""
-    s = get_overseas_summary(basis_year=BASIS_YEAR, db=db)
+    s = get_overseas_summary(db=db)
 
     assert s.coverage_note
     assert str(s.lab_count) in s.coverage_note

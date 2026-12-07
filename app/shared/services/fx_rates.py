@@ -21,8 +21,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.shared.core.enums import CodeGroup
-from app.shared.core.periods import yyyymm
-from app.shared.models.fx import FxAppliedRate, FxRate
+from app.shared.core.periods import ym_month, ym_year, yyyymm
+from app.shared.models.fx import FxAppliedRate, FxRate, OverseasFxRuleOverride
 from app.shared.models.system import CommonCode
 from app.shared.schemas.fx import FxAppliedRow, FxCurrencyCoverage
 
@@ -51,28 +51,28 @@ class FxRateCache:
     kind='plan'은 이 계산에 아예 안 쓰여 제외한다."""
 
     def __init__(self, db: Session, basis_year: int) -> None:
-        self._by_key: dict[tuple[str, str, str], float] = {}
+        self._by_key: dict[tuple[int, str, str], float] = {}
         for r in db.scalars(
             select(FxRate).where(
                 FxRate.kind.in_(("actual_avg", "actual_eom", "forecast")),
-                FxRate.year_month >= f"{basis_year - 1}-01",
-                FxRate.year_month <= f"{basis_year}-12",
+                FxRate.yyyymm >= yyyymm(basis_year - 1, 1),
+                FxRate.yyyymm <= yyyymm(basis_year, 12),
             )
         ):
-            self._by_key[(r.year_month, r.currency_code, r.kind)] = float(r.rate) if r.rate else 0.0
+            self._by_key[(r.yyyymm, r.currency_code, r.kind)] = float(r.rate) if r.rate else 0.0
         self.currencies = sorted({c for _, c, _ in self._by_key})
         self._forecast_yms = {ym for ym, _, kind in self._by_key if kind == "forecast"}
 
-    def rate_of(self, ym: str, c: str, kind: str) -> float:
+    def rate_of(self, ym: int, c: str, kind: str) -> float:
         return self._by_key.get((ym, c, kind), 0.0)
 
-    def forecast_of(self, ym: str) -> str | None:
+    def forecast_of(self, ym: int) -> int | None:
         """ym 속보가 올라와 있으면 ym, 없으면 None. 이전 달 속보로 대신 채우지 않는다 — 대신
         채우면 그 달 속보 업로드가 빠진 걸 아무도 모른다(빈칸 + "N월 속보 환율 미등록"으로 알린다)."""
         return ym if ym in self._forecast_yms else None
 
 
-def avg_krw(cache: FxRateCache, ym: str, c: str) -> float:
+def avg_krw(cache: FxRateCache, ym: int, c: str) -> float:
     x = cache.rate_of(ym, c, "actual_avg")
     if not x:
         return 0.0
@@ -82,11 +82,11 @@ def avg_krw(cache: FxRateCache, ym: str, c: str) -> float:
     return round(u * x, 2) if fx_dir(c) == "inv" else (round(u / x, 2) if x else 0.0)
 
 
-def eom_krw(cache: FxRateCache, ym: str, c: str) -> float:
+def eom_krw(cache: FxRateCache, ym: int, c: str) -> float:
     return cache.rate_of(ym, c, "actual_eom")
 
 
-def forecast_krw(cache: FxRateCache, forecast_ym: str | None, c: str) -> float:
+def forecast_krw(cache: FxRateCache, forecast_ym: int | None, c: str) -> float:
     if not forecast_ym:
         return 0.0
     x = cache.rate_of(forecast_ym, c, "forecast")
@@ -99,14 +99,15 @@ def forecast_krw(cache: FxRateCache, forecast_ym: str | None, c: str) -> float:
 
 
 def compute_applied_rows(
-    cache: FxRateCache, basis_year: int, basis_month: int, basis_kind: str, rule: str
+    cache: FxRateCache, yyyymm: int, version_type: str, rule: str
 ) -> list[FxAppliedRow]:
-    """실적·속보(mst_fx_rates)를 기준(연도·월·속보실적)과 룰(평균/말일)에 맞춰 12개월치로 조합한다."""
-    th = basis_month + 1 if basis_kind == "actual" else basis_month
+    """실적·속보(mst_fx_rates)를 기준(편성 기준연월·속보실적)과 룰(평균/말일)에 맞춰 12개월치로 조합한다."""
+    year, month = ym_year(yyyymm), ym_month(yyyymm)
+    th = month + 1 if version_type == "actual" else month
     out: list[FxAppliedRow] = []
     for c in cache.currencies:
         for mo in range(1, 13):
-            ym = f"{basis_year}-{mo:02d}"
+            ym = year * 100 + mo
             if mo < th:
                 # 룰이 고른 원본만 쓴다 — 말일 환율이 없는 달을 평균으로 대신 채우지 않는다. 대신
                 # 채우면 업로드가 빠진 달이 정상 값처럼 보여서 아무도 빠진 줄 모른다. 없으면 아래에서
@@ -115,7 +116,7 @@ def compute_applied_rows(
             else:
                 # 속보 구간은 전부 **기준월** 속보표 한 장의 값이다(프론트 fxSeries와 같다) — 대상월마다
                 # 그 달 속보를 찾으면 과거 버전에 그 뒤에 올라온 속보가 섞인다. 기준월 속보가 없으면 빈칸.
-                forecast_ym = cache.forecast_of(f"{basis_year}-{basis_month:02d}")
+                forecast_ym = cache.forecast_of(yyyymm)
                 v = forecast_krw(cache, forecast_ym, c)
             # v가 0이면 원본에 그 달 환율이 없었다는 뜻이다(avg_krw/forecast_krw가 '없음'을 0으로
             # 돌려준다). 환율 0원은 존재하지 않으므로 0을 그대로 저장하지 않고 NULL로 남겨서,
@@ -128,9 +129,9 @@ APPLIED_MISSING_PREFIX = "적용 환율이 아직 생성되지 않았습니다"
 
 
 def applied_rows(
-    db: Session, basis_year: int, basis_month: int, basis_kind: str, rule: str
+    db: Session, yyyymm: int, version_type: str, rule: str
 ) -> list[FxAppliedRow]:
-    """그 기준(연도·월·속보실적·룰)의 적용 환율 12개월치 — fx_applied_rates만 읽는다. 집계·증감·
+    """그 기준(편성 기준연월·속보실적·룰)의 적용 환율 12개월치 — fx_applied_rates만 읽는다. 집계·증감·
     결산이 금액을 환산할 때 쓰는 환율은 전부 이 함수를 지나므로, 그 표가 곧 "화면 금액에 반영된
     환율"이다. 표는 환율 저장(PUT /fx/state)이 materialize_applied_rates로 미리 전부 만들어 둔다.
 
@@ -142,8 +143,8 @@ def applied_rows(
     stored = db.scalars(
         select(FxAppliedRate)
         .where(
-            FxAppliedRate.yyyymm == yyyymm(basis_year, basis_month),
-            FxAppliedRate.version == basis_kind,
+            FxAppliedRate.yyyymm == yyyymm,
+            FxAppliedRate.version_type == version_type,
             FxAppliedRate.rule == rule,
         )
         .order_by(FxAppliedRate.target_month, FxAppliedRate.currency_code)
@@ -158,35 +159,36 @@ def applied_rows(
             for r in stored
         ]
 
-    kind_label = "실적" if basis_kind == "actual" else "속보"
+    type_label = "실적" if version_type == "actual" else "속보"
+    year, month = ym_year(yyyymm), ym_month(yyyymm)
     has_originals = db.scalar(
         select(FxRate.id).where(
             FxRate.kind.in_(("actual_avg", "actual_eom", "forecast")),
-            FxRate.year_month >= f"{basis_year}-01",
-            FxRate.year_month <= f"{basis_year}-12",
+            FxRate.yyyymm >= year * 100 + 1,
+            FxRate.yyyymm <= year * 100 + 12,
         ).limit(1)
     )
     if has_originals is None:
         raise HTTPException(
             404,
-            f"{APPLIED_MISSING_PREFIX} — {basis_year}년 {basis_month}월 {kind_label} 기준의 실적·속보 "
+            f"{APPLIED_MISSING_PREFIX} — {year}년 {month}월 {type_label} 기준의 실적·속보 "
             f"환율이 올라온 적이 없습니다. 기준정보 › 환율에서 해당 연월의 환율을 업로드해 주세요.",
         )
     raise HTTPException(
         404,
-        f"{APPLIED_MISSING_PREFIX} — {basis_year}년 환율 원본은 있지만 적용 환율 표가 만들어지지 "
+        f"{APPLIED_MISSING_PREFIX} — {year}년 환율 원본은 있지만 적용 환율 표가 만들어지지 "
         f"않았습니다. 기준정보 › 환율에서 저장을 한 번 실행하면 전체 기준의 적용 환율이 생성됩니다.",
     )
 
 
 def write_applied_rows(
-    db: Session, basis_year: int, basis_month: int, basis_kind: str, rule: str, rows: list[FxAppliedRow]
+    db: Session, yyyymm: int, version_type: str, rule: str, rows: list[FxAppliedRow]
 ) -> None:
     """계산된 적용 환율로 그 기준 조합을 덮어쓴다(기존 행은 지우고 새로 넣음). commit은 호출한 쪽이 한다."""
     db.execute(
         delete(FxAppliedRate).where(
-            FxAppliedRate.yyyymm == yyyymm(basis_year, basis_month),
-            FxAppliedRate.version == basis_kind,
+            FxAppliedRate.yyyymm == yyyymm,
+            FxAppliedRate.version_type == version_type,
             FxAppliedRate.rule == rule,
         )
     )
@@ -196,7 +198,7 @@ def write_applied_rows(
         sa_insert(FxAppliedRate),
         [
             {
-                "yyyymm": yyyymm(basis_year, basis_month), "version": basis_kind, "rule": rule,
+                "yyyymm": yyyymm, "version_type": version_type, "rule": rule,
                 "target_month": row.target_month, "currency_code": row.currency_code, "rate": row.rate,
             }
             for row in rows
@@ -210,33 +212,36 @@ def frozen_bases(db: Session) -> set[tuple[int, int, str]]:
     완료를 풀면(작성 중으로 되돌리면) 다음 환율 저장 때 다시 계산된다."""
     from app.shared.models.version import Version  # 순환 import 피함
 
-    return {(y, m, k) for y, m, k in db.execute(select(Version.year, Version.month, Version.kind).where(Version.status == "done"))}
+    return {
+        (ym // 100, ym % 100, k)
+        for ym, k in db.execute(select(Version.yyyymm, Version.version_type).where(Version.status == "done"))
+    }
 
 
-def locked_changes(db: Session, changes: list[tuple[str, str, str, float]]) -> list[str]:
-    """완료된 달의 환율 원본을 **바꾸려는** 칸 — (연월, 통화, kind, 값) 목록 중 막을 것을 사람이 읽을 글로 돌려준다.
+def locked_changes(db: Session, changes: list[tuple[int, str, str, float]]) -> list[str]:
+    """완료된 달의 환율 원본을 **바꾸려는** 칸 — (연월 YYYYMM, 통화, kind, 값) 목록 중 막을 것을 사람이 읽을 글로 돌려준다.
 
     실적 환율(actual_avg · actual_eom) X월은 X월 실적이, 속보 환율 X월은 X월 속보가 완료(versions.status='done')면
     잠근다 — 그 달 숫자는 그 환율로 보고가 끝났다. 값이 같으면(파일을 통째로 다시 올린 경우) 통과하고, 저장된 값이
     없던 칸을 채우는 것도 통과한다. 경영 환율(plan)은 잠그지 않는다(경영계획 차수가 따로 확정을 관리한다)."""
     frozen = frozen_bases(db)
     want = [(ym, c, k, v) for ym, c, k, v in changes
-            if k != "plan" and (int(ym[:4]), int(ym[5:7]), "forecast" if k == "forecast" else "actual") in frozen]
+            if k != "plan" and (ym // 100, ym % 100, "forecast" if k == "forecast" else "actual") in frozen]
     if not want:
         return []
     have = {
-        (r.year_month, r.currency_code, r.kind): float(r.rate)
-        for r in db.scalars(select(FxRate).where(FxRate.year_month.in_({ym for ym, _, _, _ in want})))
+        (r.yyyymm, r.currency_code, r.kind): float(r.rate)
+        for r in db.scalars(select(FxRate).where(FxRate.yyyymm.in_({ym for ym, _, _, _ in want})))
     }
     name = {"actual_avg": "실적 평균", "actual_eom": "실적 말일", "forecast": "속보"}
     return [
-        f"{ym} {c} {name[k]} {have[(ym, c, k)]:g} → {v:g}"
+        f"{ym // 100}.{ym % 100:02d} {c} {name[k]} {have[(ym, c, k)]:g} → {v:g}"
         for ym, c, k, v in want
         if (ym, c, k) in have and abs(have[(ym, c, k)] - float(v)) > 1e-9
     ]
 
 
-def check_not_locked(db: Session, changes: list[tuple[str, str, str, float]]) -> None:
+def check_not_locked(db: Session, changes: list[tuple[int, str, str, float]]) -> None:
     bad = locked_changes(db, changes)
     if bad:
         raise HTTPException(
@@ -246,14 +251,14 @@ def check_not_locked(db: Session, changes: list[tuple[str, str, str, float]]) ->
         )
 
 
-def is_frozen(db: Session, basis_year: int, basis_month: int, basis_kind: str) -> bool:
+def is_frozen(db: Session, yyyymm: int, version_type: str) -> bool:
     """그 기준의 적용 환율이 이미 만들어져 있고 그 달이 완료됐는가 — 그러면 덮어쓰지 않는다. 완료됐어도 아직 한 번도
     만든 적이 없으면(표가 비어 있으면) 만든다: 비어 있으면 읽는 쪽이 환산을 못 한다."""
-    if (basis_year, basis_month, basis_kind) not in frozen_bases(db):
+    if (ym_year(yyyymm), ym_month(yyyymm), version_type) not in frozen_bases(db):
         return False
     return db.scalar(
         select(FxAppliedRate.id).where(
-            FxAppliedRate.yyyymm == yyyymm(basis_year, basis_month), FxAppliedRate.version == basis_kind
+            FxAppliedRate.yyyymm == yyyymm, FxAppliedRate.version_type == version_type
         ).limit(1)
     ) is not None
 
@@ -268,24 +273,25 @@ def materialize_applied_rates(db: Session) -> int:
     행 수로 연도당 수만 행이라 저장 한 번에 다시 만들어도 부담이 없다."""
     years = sorted(
         {
-            int(ym[:4])
+            ym // 100
             for ym in db.scalars(
-                select(FxRate.year_month).where(FxRate.kind.in_(("actual_avg", "actual_eom", "forecast"))).distinct()
+                select(FxRate.yyyymm).where(FxRate.kind.in_(("actual_avg", "actual_eom", "forecast"))).distinct()
             )
         }
     )
     combos = 0
     frozen = frozen_bases(db)
-    built = {(ym, v) for ym, v in db.execute(select(FxAppliedRate.yyyymm, FxAppliedRate.version).distinct())}
+    built = {(ym, v) for ym, v in db.execute(select(FxAppliedRate.yyyymm, FxAppliedRate.version_type).distinct())}
     for year in years:
         cache = FxRateCache(db, year)
         for month in range(1, 13):
-            for kind in ("forecast", "actual"):
+            for version_type in ("forecast", "actual"):
                 # 완료된 달은 얼린다(frozen_bases) — 이미 만든 표는 그대로 둔다.
-                if (year, month, kind) in frozen and (yyyymm(year, month), kind) in built:
+                if (year, month, version_type) in frozen and (yyyymm(year, month), version_type) in built:
                     continue
                 for rule in ("avg", "last"):
-                    write_applied_rows(db, year, month, kind, rule, compute_applied_rows(cache, year, month, kind, rule))
+                    ym = yyyymm(year, month)
+                    write_applied_rows(db, ym, version_type, rule, compute_applied_rows(cache, ym, version_type, rule))
                     combos += 1
     return combos
 
@@ -312,16 +318,16 @@ def currency_coverage(db: Session, currency_code: str, year: int) -> FxCurrencyC
     숫자는 서지만 환산이 빠진 숫자라서, 사람이 알아채지 못한다. 그래서 통화를 잡는 순간 확인해서
     없으면 입력을 요청할 근거를 만든다."""
     rows = db.execute(
-        select(FxRate.kind, FxRate.year_month).where(
+        select(FxRate.kind, FxRate.yyyymm).where(
             FxRate.currency_code == currency_code,
-            FxRate.year_month >= f"{year}-01",
-            FxRate.year_month <= f"{year}-12",
+            FxRate.yyyymm >= yyyymm(year, 1),
+            FxRate.yyyymm <= yyyymm(year, 12),
         )
     ).all()
     months: dict[str, list[int]] = {k: [] for k in ("actual_avg", "actual_eom", "forecast", "plan")}
     for kind, ym in rows:
         if kind in months:
-            months[kind].append(int(ym[5:7]))
+            months[kind].append(ym % 100)
     for v in months.values():
         v.sort()
 
@@ -355,7 +361,7 @@ def currency_coverage(db: Session, currency_code: str, year: int) -> FxCurrencyC
 
 def upsert_rate(
     db: Session,
-    year_month: str,
+    ym: int,
     currency_code: str,
     kind: str,
     rate: float,
@@ -370,12 +376,12 @@ def upsert_rate(
     commit은 호출한 쪽이 한다 — 적용 환율 재생성(materialize_applied_rates)과 한 트랜잭션으로
     묶어야 "원본은 들어갔는데 적용 환율은 옛날 것"인 중간 상태가 안 생긴다."""
     stmt = pg_insert(FxRate).values(
-        year_month=year_month, currency_code=currency_code, kind=kind, rate=rate,
+        yyyymm=ym, currency_code=currency_code, kind=kind, rate=rate,
         source_file=source_file, uploaded_at=uploaded_at or datetime.now(timezone.utc),
     )
     db.execute(
         stmt.on_conflict_do_update(
-            index_elements=["year_month", "currency_code", "kind"],
+            index_elements=["yyyymm", "currency_code", "kind"],
             set_={
                 "rate": stmt.excluded.rate,
                 "source_file": stmt.excluded.source_file,
@@ -401,3 +407,12 @@ def overseas_fx_default(db: Session) -> str:
     """
     row = overseas_fx_default_row(db)
     return row.name if row and row.name in ("avg", "last") else OVERSEAS_FX_RULE_FALLBACK
+
+
+def overseas_fx_rule_at(db: Session, ym: int) -> tuple[str, bool]:
+    """그 달(YYYYMM)에 실제로 쓰는 환산 기준과, 그게 그 달 예외인지(True) 기본값인지(False).
+
+    기본값을 바꾸면 바꾼 달 이전 달들에 예외가 심어져 옛 기준으로 고정된다 — 그래서 "그 달 예외가 있으면
+    그 rule, 없으면 기본값"이 곧 그 달의 기준이다."""
+    rule = db.scalar(select(OverseasFxRuleOverride.rule).where(OverseasFxRuleOverride.yyyymm == ym))
+    return (rule, True) if rule else (overseas_fx_default(db), False)

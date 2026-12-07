@@ -43,7 +43,7 @@ def test_total_slot_exists_in_reference(db, total_pks):
 
 def test_active_labs_excludes_total(db, total_pks):
     """계산에 들어가는 연구소 목록에서 총계는 빠진다 — 들어가면 SARC가 CPU+GPU+TOTAL로 두 배가 된다."""
-    labs = active_labs(db, BASIS_YEAR, BASIS_MONTH)
+    labs = active_labs(db, BASIS_YEAR * 100 + BASIS_MONTH)
 
     for pk in total_pks:
         assert pk not in labs, f"{pk}가 집계 대상에 들어 있다 — SARC 금액이 두 배가 된다"

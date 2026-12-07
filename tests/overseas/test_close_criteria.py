@@ -26,7 +26,7 @@ def _save(db, account_key, groups):
 
 
 def _vou(**kw):
-    base = dict(basis_year=2026, basis_month=9, voucher_no="9000001", line_no=1)
+    base = dict(yyyymm=202609, voucher_no="9000001", line_no=1)
     return CloseVoucher(**(base | kw))
 
 

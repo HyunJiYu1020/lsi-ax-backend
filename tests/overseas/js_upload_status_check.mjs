@@ -41,7 +41,7 @@ function browserStub() {
 // 없는 이름을 적으면 VM 스텁 프록시가 잡혀서 **무조건 truthy**가 된다 — 테스트가 통과한 것처럼
 // 보이므로, 이름을 바꿀 때는 여기도 같이 고쳐야 한다(ovHasS를 지웠을 때 실제로 그랬다).
 const EXPORTS = ["S", "ovEnsure", "ovVD", "ovBind", "ovSrvHasS", "ovHas", "ovStateQ", "ovRefApply",
-  "ovDropLocalData", "verSelect", "verCreate", "verGet", "fxYM", "OV_LABS", "OV_SHEETS", "ovPks", "ovL"];
+  "ovDropLocalData", "ovApiPayload", "verSelect", "verCreate", "verGet", "fxYM", "OV_LABS", "OV_SHEETS", "ovPks", "ovL"];
 const src = fs.readFileSync(CORE_JS, "utf8");
 const C = vm.runInContext(src + refEpilogue() + `\n;({ ${EXPORTS.join(", ")} })`,
   vm.createContext(browserStub()), { filename: CORE_JS });
@@ -57,19 +57,19 @@ console.log("\n[1] ovStateQ — 보고 있는 달을 서버에 알려준다");
 if (!C.verGet("2026-11-S")) C.verCreate({ y: 2026, m: 11, kind: "forecast" });
 C.verSelect("2026-11-S");
 const q11 = C.ovStateQ();
-ok(/basis_year=2026/.test(q11), `연도를 보낸다: ${q11}`);
-ok(/basis_month=11/.test(q11), `11월을 보낸다: ${q11}`);
+ok(/yyyymm=202611(&|$)/.test(q11), `편성 기준연월 202611을 보낸다: ${q11}`);
 
 // 버전 목록은 "지금"으로 세워져 당월만 들어 있다 — 지난달·경영계획은 만들어서 써야 한다
 // (verSelect는 없는 버전을 조용히 무시해서, 안 만들면 당월 질의가 그대로 나온다).
 if (!C.verGet("2026-09-S")) C.verCreate({ y: 2026, m: 9, kind: "forecast" });
 C.verSelect("2026-09-S");
-ok(/basis_month=9(&|$)/.test(C.ovStateQ()), `9월로 바꾸면 9를 보낸다: ${C.ovStateQ()}`);
+ok(/yyyymm=202609(&|$)/.test(C.ovStateQ()), `9월로 바꾸면 202609를 보낸다: ${C.ovStateQ()}`);
 
-if (!C.S.vers.list.some(v => v.kind === "plan")) C.verCreate({ y: 2026, kind: "plan", plan_no: "P01" });
+if (!C.S.vers.list.some(v => v.kind === "plan")) C.verCreate({ y: 2026, kind: "plan", pn: "P01" });
 const planId = (C.S.vers.list.find(v => v.kind === "plan") || {}).id;
 C.verSelect(planId);
-ok(!/basis_month/.test(C.ovStateQ()), `경영계획은 달을 안 보낸다: ${C.ovStateQ()}`);
+ok(/yyyymm=\d{6}(&|$)/.test(C.ovStateQ()) && /version_type=plan/.test(C.ovStateQ()),
+  `경영계획은 version_type=plan + 저장과 같은 편성 월을 붙인 연월을 보낸다: ${C.ovStateQ()}`);
 
 // ---------- 2) 새 버전은 빈 상태로 열린다 (verCreate가 복사하지 않는다) ----------
 console.log("\n[2] verCreate — 새 버전은 직전 버전을 복사하지 않는다");
@@ -77,36 +77,29 @@ const newId = "2026-12-S";
 // 복사 원본이 될 직전 버전에 값을 넣어 둔다
 const src11 = C.ovVD("2026-11-A");
 src11.d = { SARC_CPU: { sal: Array(12).fill(5) } };
-src11.files = { SARC_CPU: { file: "OV_SARC_2611.xlsx", at: "11.18 10:00" } };
 if (C.verGet(newId)) delete C.S.ov.VD[newId];
 C.S.vers.list = C.S.vers.list.filter(v => v.id !== newId);
 C.verCreate({ y: 2026, m: 12, kind: "forecast" });
 const made = C.ovVD(newId);
 ok(Object.keys(made.d).length === 0, "새 버전의 비용 버킷이 비어 있다");
-ok(Object.keys(made.files).length === 0, "새 버전에 '복사' 파일 기록이 안 생긴다");
 
 // ---------- 3) 브라우저에 남은 해외연구소 값은 한 번 싹 비운다 ----------
-// 정책이 바뀌었다: 전에는 "'… 복사' 버킷만" 비우고 업로드 · 예시 버킷은 지켰는데, 지켜 둔 그
-// 예시 버킷이 바로 "DB엔 없는데 화면엔 숫자가 있다"의 출처였다(예시 시드 ovSeedX · 자동 생성
-// 예시 버전 ovVerExamples). 지금은 가림 없이 전부 비우고 /overseas/state 로드가 DB 값으로 다시
-// 채운다(ovApplyApiState가 비용 · 증감사유 · 외주용역 · CP를 자리별로 꽂는다).
+// 가림 없이 전부 비우고 /overseas/state 로드가 DB 값으로 다시 채운다(ovApplyApiState가 비용 ·
+// 증감사유 · 외주용역 · CP를 자리별로 꽂는다). 일부 버킷을 남겨 두면 "DB엔 없는데 화면엔 숫자가
+// 있다"가 생긴다.
 console.log("\n[3] ovDropLocalData — 버킷을 가림 없이 비운다");
 const copied = C.ovVD("2026-07-S"), real = C.ovVD("2026-06-S"), ex = C.ovVD("2026-05-S");
 copied.d = { SARC_CPU: { sal: Array(12).fill(9) } };
-copied.files = { SARC_CPU: { file: "OV_SARC_2606.xlsx", at: "26.06 실적 복사" } };
 const sarcPks = C.ovPks(C.ovL("SARC"));
 real.d = Object.fromEntries(sarcPks.map(pk => [pk, { sal: Array(12).fill(7) }]));
-real.files = { SARC_CPU: { file: "OV_SARC_2606.xlsx", at: "06.15 09:30" } };
 ex.d = { SARC_CPU: { sal: Array(12).fill(3) } };
 ex.U = { SARC: { items: [{ comp: "Vendor SARC-01", m: Array(12).fill(1) }], at: "예시" } };
 ex.R = { SARC: { rows: {}, at: "예시" } };
-ex.files = { SARC_CPU: { file: "OV_SARC_2605.xlsx", at: "예시" } };
 // 반영 전 대기 파일은 서버에 아직 없다 — 여기서 지우면 다시 올릴 길이 없으므로 남겨야 한다.
 C.S.ov.pending = [{ id: "p1", ym: "202611", errs: [], lost: [] }];
 C.S.ov.nolocal = 0;
 C.ovDropLocalData();
 ok(Object.keys(copied.d).length === 0, "'… 복사' 버킷은 비워진다");
-ok(Object.keys(copied.files).length === 0, "'… 복사' 파일 기록도 지워진다");
 ok(Object.keys(real.d).length === 0, "업로드로 들어온 버킷도 비운다 — 서버가 다시 채운다");
 ok(Object.keys(ex.d).length === 0 && Object.keys(ex.U).length === 0 && Object.keys(ex.R).length === 0,
   "예시 버킷도 비운다 (비용 · 외주용역 · 증감사유)");
@@ -143,6 +136,22 @@ ok(C.ovSrvHasS("cost", "cur", "SARC"), "서버에 저장된 달은 ✓가 켜진
 ok(!C.ovSrvHasS("rsn", "cur", "SARC"), "증감사유는 따로 센다 — 비용만 저장됐으면 '미'다");
 localOnly.srv.rsn.SARC = 1;
 ok(C.ovSrvHasS("rsn", "cur", "SARC"), "증감사유가 서버에 있으면 ✓가 켜진다");
+
+// ---------- 5) 경영계획 화면의 [저장]은 속보 자리로 값을 보내지 않는다 ----------
+// cur 자리로 보내면 서버가 지금 보는 경영계획 값을 "계획 연도 1월 속보"로 저장한다.
+console.log("\n[5] ovApiPayload — 경영계획 화면은 plan 자리 + 지금 차수로만 보낸다");
+const planV = C.S.vers.list.find(v => v.kind === "plan");
+C.verSelect(planV.id);
+C.ovBind();
+const pp = C.ovApiPayload();
+ok(!("cur" in pp.V), `경영계획 화면은 속보 자리(cur)를 보내지 않는다: ${Object.keys(pp.V)}`);
+ok("plan" in pp.V && pp.plan_version_code === planV.pn, `지금 보는 차수(${planV.pn})로 보낸다: ${pp.plan_version_code}`);
+const fcV = C.S.vers.list.find(v => v.kind === "forecast");
+C.verSelect(fcV.id);
+C.S.ov.slots = { cur: `${fcV.y * 100 + fcV.m}|forecast`, plan: `${fcV.y}|P01` };
+C.ovBind();
+const pf = C.ovApiPayload();
+ok("cur" in pf.V && pf.plan_version_code === "P01", `속보 화면은 cur + plan 자리 차수(P01)로 보낸다: ${pf.plan_version_code}`);
 
 console.log(fails ? `\n${fails}건 실패` : "\n전부 통과");
 process.exit(fails ? 1 : 0);

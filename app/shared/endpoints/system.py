@@ -12,12 +12,14 @@ from app.shared.schemas.system import CommonCodeIn, CommonCodeOut, ErrorLogOut
 router = APIRouter()
 
 
-def _refresh_overseas_categories(db: Session, group_code: str) -> None:
-    """해외연구소 비용항목을 고쳤으면 서버가 들고 있는 계정 정의를 그 자리에서 다시 읽는다 —
-    안 하면 코드를 추가·중지해도 재기동할 때까지 서버 집계·검증은 옛 목록으로 돈다(화면은
-    공통코드를 직접 받아 쓰기 때문에 바로 바뀌어서, 둘이 서로 다른 계정 목록을 보게 된다)."""
+def _block_overseas_categories(group_code: str) -> None:
+    """해외연구소 비용 계정은 여기서 못 고친다 — 상위 계정 · 순서가 달별 이력이고(지난달 계층 불변),
+    상위 변경 · 사용 중지에 검사 규칙이 있다. PUT /overseas/categories로 저장한다."""
     if group_code == CodeGroup.OVERSEAS_CATEGORY.value:
-        cost_groups.reload_from_db(db)
+        raise HTTPException(
+            status_code=400,
+            detail="해외연구소 비용 계정은 [업로드 양식 관리](PUT /overseas/categories) 또는 챗봇 도구 save_overseas_category로 고칩니다.",
+        )
 
 
 @router.get("/common-codes", response_model=list[CommonCodeOut])
@@ -29,22 +31,33 @@ def list_common_codes(
         stmt = stmt.where(CommonCode.group_code == group_code)
     if is_active is not None:
         stmt = stmt.where(CommonCode.is_active == is_active)
-    return [
-        CommonCodeOut(
+    rows = list(db.scalars(stmt))
+    # 해외연구소 비용 계정의 상위 계정 · 순서는 달별 이력에 있다 — 지금 편성 중인 달 값으로 채운다.
+    cat: dict[str, dict] = {}
+    if any(c.group_code == CodeGroup.OVERSEAS_CATEGORY.value for c in rows):
+        from app.accounts.overseas.services.labs import current_basis_yyyymm
+
+        cat = {r["code"]: r for r in cost_groups.rows_at(db, current_basis_yyyymm(db))}
+    out = []
+    for c in rows:
+        r = cat.get(c.code) if c.group_code == CodeGroup.OVERSEAS_CATEGORY.value else None
+        out.append(CommonCodeOut(
             group_code=c.group_code,
             code=c.code,
             name=c.name,
-            parent_code=c.parent_code,
-            sort_order=c.sort_order,
+            parent_code=r["parent_code"] if r else c.parent_code,
+            sort_order=r["sort_order"] if r else c.sort_order,
             is_active=c.is_active,
             description=c.description,
-        )
-        for c in db.scalars(stmt)
-    ]
+        ))
+    if cat:
+        out.sort(key=lambda o: (o.group_code, o.sort_order))
+    return out
 
 
 @router.put("/common-codes", response_model=CommonCodeOut)
 def upsert_common_code(body: CommonCodeIn, db: Session = Depends(get_db)) -> CommonCodeOut:
+    _block_overseas_categories(body.group_code)
     stmt = pg_insert(CommonCode).values(**body.model_dump())
     stmt = stmt.on_conflict_do_update(
         index_elements=["group_code", "code"],
@@ -58,18 +71,17 @@ def upsert_common_code(body: CommonCodeIn, db: Session = Depends(get_db)) -> Com
     )
     db.execute(stmt)
     db.commit()
-    _refresh_overseas_categories(db, body.group_code)
     return CommonCodeOut(**body.model_dump())
 
 
 @router.delete("/common-codes")
 def delete_common_code(group_code: str, code: str, db: Session = Depends(get_db)) -> dict[str, str]:
+    _block_overseas_categories(group_code)
     row = db.scalar(select(CommonCode).where(CommonCode.group_code == group_code, CommonCode.code == code))
     if row is None:
         raise HTTPException(status_code=404, detail=f"공통코드를 찾을 수 없습니다: {group_code}.{code}")
     db.delete(row)
     db.commit()
-    _refresh_overseas_categories(db, group_code)
     return {"status": "ok"}
 
 

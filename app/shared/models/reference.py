@@ -16,7 +16,7 @@
 * 자산 Class 매핑은 **시점이 없다**(RefAssetClass). 감가상각비가 자산 Class로 비용계정을 찾는
   고정 변환표라서, 버전마다 다른 값일 이유가 없다.
 
-버전 식별은 (basis_year, version_kind, version_seq) 세 칼럼으로 한다. 속보·실적은 seq가 월(1~12),
+버전 식별은 (basis_year, version_type, version_seq) 세 칼럼으로 한다. 속보·실적은 seq가 월(1~12),
 경영계획은 seq가 P 번호(P01 → 1)다. 프런트의 버전 id("2026-09-S")를 그대로 담지 않는 이유는,
 그 문자열이 화면 표기 규칙이라 바뀔 수 있고 DB에서 연·월로 범위 조회를 못 하게 되기 때문이다.
 """
@@ -42,10 +42,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
 
-# 버전 종류 — cost_entries.version(forecast|actual)에 경영계획(plan)을 더한 집합.
+# 버전 종류 — cost_entries.version_type(forecast|actual)에 경영계획(plan)을 더한 집합.
 # 경영계획도 기준정보를 보고 계정명·FA를 붙이므로 같은 규칙을 적용해야 한다.
-VERSION_KINDS = ("forecast", "actual", "plan")
-_CK_KIND = "version_kind IN ('forecast', 'actual', 'plan')"
+VERSION_TYPES = ("forecast", "actual", "plan")
+_CK_VERSION_TYPE = "version_type IN ('forecast', 'actual', 'plan')"
 # 속보·실적은 월(1~12), 경영계획은 P 번호(0~99). 둘을 한 칼럼에 담되 범위는 넉넉히 둔다.
 _CK_SEQ = "version_seq BETWEEN 0 AND 99"
 
@@ -109,9 +109,9 @@ class RefCostElementSnapshot(Base):
     __tablename__ = "mst_cost_element_snapshots"
     __table_args__ = (
         UniqueConstraint(
-            "basis_year", "version_kind", "version_seq", "sort_order", name="uq_mst_cost_element_snapshots_key"
+            "basis_year", "version_type", "version_seq", "sort_order", name="uq_mst_cost_element_snapshots_key"
         ),
-        CheckConstraint(_CK_KIND, name="ck_mst_cost_element_snapshots_kind"),
+        CheckConstraint(_CK_VERSION_TYPE, name="ck_mst_cost_element_snapshots_version_type"),
         CheckConstraint(_CK_SEQ, name="ck_mst_cost_element_snapshots_seq"),
         {
             "comment": "버전(연·종류·월/P번호)을 처음 열 때 복사한 비용계정 사본. 연도표를 나중에 "
@@ -121,7 +121,7 @@ class RefCostElementSnapshot(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_kind: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
     version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호(P01 → 1)")
     source_year: Mapped[int] = mapped_column(SmallInteger, comment="이 사본을 떠 온 연도표의 연도(그 연도 표가 없으면 그 이하 가장 최근 연도)")
     sort_order: Mapped[int] = mapped_column(SmallInteger, comment="사본 안의 행 순서(원본 연도표 순서 그대로)")
@@ -190,8 +190,8 @@ class RefDeptCode(Base):
 
     __tablename__ = "mst_dept_codes"
     __table_args__ = (
-        UniqueConstraint("basis_year", "version_kind", "version_seq", "code", name="uq_mst_dept_codes_key"),
-        CheckConstraint(_CK_KIND, name="ck_mst_dept_codes_kind"),
+        UniqueConstraint("basis_year", "version_type", "version_seq", "code", name="uq_mst_dept_codes_key"),
+        CheckConstraint(_CK_VERSION_TYPE, name="ck_mst_dept_codes_version_type"),
         CheckConstraint(_CK_SEQ, name="ck_mst_dept_codes_seq"),
         CheckConstraint("state IN ('사용', '폐기')", name="ck_mst_dept_codes_state"),
         {
@@ -202,7 +202,7 @@ class RefDeptCode(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_kind: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
     version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호")
     code: Mapped[str] = mapped_column(String(20), comment='Cost Center("C10I3000"). 업로드 편성값의 귀속부서와 맞대는 키')
     job_category: Mapped[str] = mapped_column(String(20), default="", comment='Job Category("AAA")')
@@ -241,11 +241,11 @@ class RefPlmTask(Base):
 
     __tablename__ = "mst_plm_tasks"
     __table_args__ = (
-        UniqueConstraint("basis_year", "version_kind", "version_seq", "task_code", name="uq_mst_plm_tasks_key"),
-        CheckConstraint(_CK_KIND, name="ck_mst_plm_tasks_kind"),
+        UniqueConstraint("basis_year", "version_type", "version_seq", "task_code", name="uq_mst_plm_tasks_key"),
+        CheckConstraint(_CK_VERSION_TYPE, name="ck_mst_plm_tasks_version_type"),
         CheckConstraint(_CK_SEQ, name="ck_mst_plm_tasks_seq"),
         CheckConstraint("task_code <> ''", name="ck_mst_plm_tasks_code_not_empty"),
-        Index("ix_mst_plm_tasks_status", "basis_year", "version_kind", "version_seq", "status"),
+        Index("ix_mst_plm_tasks_status", "basis_year", "version_type", "version_seq", "status"),
         {
             "comment": "기준정보 › PLM 과제 — 버전별. status='Drop'인 과제가 위탁용역비 [검증]의 "
             "Drop 과제 판정에 쓰인다(과제 코드 기준)."
@@ -254,7 +254,7 @@ class RefPlmTask(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_kind: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
     version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호")
     task_code: Mapped[str] = mapped_column(String(40), comment='과제 코드("S5E9965-A01"). 계약의 PLM Code와 맞대는 키')
     product: Mapped[str] = mapped_column(String(60), default="", comment='제품("APPLICATION PROCESSOR")')
@@ -294,8 +294,8 @@ class RefProduct(Base):
 
     __tablename__ = "mst_products"
     __table_args__ = (
-        UniqueConstraint("basis_year", "version_kind", "version_seq", "device", name="uq_mst_products_key"),
-        CheckConstraint(_CK_KIND, name="ck_mst_products_kind"),
+        UniqueConstraint("basis_year", "version_type", "version_seq", "device", name="uq_mst_products_key"),
+        CheckConstraint(_CK_VERSION_TYPE, name="ck_mst_products_version_type"),
         CheckConstraint(_CK_SEQ, name="ck_mst_products_seq"),
         CheckConstraint("device <> ''", name="ck_mst_products_device_not_empty"),
         {
@@ -306,7 +306,7 @@ class RefProduct(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_kind: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
     version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호")
     device: Mapped[str] = mapped_column(String(60), comment='제품 코드(SC_FMMS의 device, "SA59955"). 이 표의 키')
     yyyy: Mapped[str] = mapped_column(String(4), default="", comment="SC_FMMS 파일의 연도 칼럼")
@@ -323,7 +323,7 @@ class RefProduct(Base):
     )
 
 
-# 이력을 남기는 표. 화면 "기준정보"로 불리는 것 전부 + 전표 분류 기준(close_dept_rules) —
+# 이력을 남기는 표. 화면 "기준정보"로 불리는 것 전부 + 전표 분류 기준(close_dept_rule — 지금은 이 키로 쓰는 곳이 없다) —
 # 그 표가 바뀌면 "왜 이 계정으로 갔나"라는 같은 질문을 받는다.
 CHANGE_TABLES = ("cost_element", "asset_class", "dept", "plm", "product", "close_dept_rule")
 # 행 단위 before/after를 남기는 상한. 넘으면 요약만 남기고 "상세 생략"을 로그에 적는다 —
@@ -342,9 +342,9 @@ class RefChangeLog(Base):
     **변경이 없으면 행을 만들지 않는다.** 화면은 [저장]을 누를 때마다 PUT을 보내므로, 그걸 그대로
     쌓으면 로그가 "아무 일도 없었음"으로 가득 차서 진짜 변경을 못 찾는다.
 
-    actor가 문자열인 이유: 이 플랫폼에 아직 로그인이 없다(users 테이블은 있지만 화면 인증이 없다).
+    actor가 문자열인 이유: 이 플랫폼에 아직 로그인이 없다(사용자 테이블도 인증과 함께 만든다).
     화면이 보내는 이름을 그대로 담고, 안 보내면 빈 문자열이다 — 가짜 이름을 서버가 박으면 감사
-    기록에 거짓 주체가 들어간다(빈칸보다 나쁘다). 인증이 붙으면 users.id로 승격한다.
+    기록에 거짓 주체가 들어간다(빈칸보다 나쁘다). 인증이 붙으면 사용자 테이블 FK로 승격한다.
     """
 
     __tablename__ = "mst_change_logs"

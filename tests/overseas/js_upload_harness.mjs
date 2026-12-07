@@ -60,7 +60,7 @@ ctx.render = () => {};
 core.S.basis = input.basis || "2026-11";
 // labs를 빼고 세우면 ovEnsure가 빈 목록으로 되돌려 연구소 탭이 사라진다 — 같이 세운다.
 core.S.ov = { upVer: "cur", lab: input.lab || "SIRC", part: "", pending: [], V: { cur: { d: {} } },
-  files: {}, R: {}, U: {}, labs: core.ovLabsFromApi(LABS) };
+  R: {}, U: {}, labs: core.ovLabsFromApi(LABS) };
 core.ovSyncLabs();
 core.ovRefApply();
 
@@ -89,7 +89,7 @@ if (input.form === "txt") {
 }
 const text = form ? form.text : input.text;
 const split = text ? core.ovTxtSheets(text, input.lab || "SIRC") : null;
-// 구분자를 못 찾은 텍스트 파일은 종전처럼 시트 한 장으로 본다 — ovHandleOneFile이 하는 그대로다
+// 구분자를 못 찾은 텍스트 파일은 시트 한 장으로 본다 — ovHandleOneFile이 하는 그대로다
 // (구분자가 없는 파일이 "읽을 시트가 없다"로 거절되면 안 된다).
 const txtSheets = text
   ? split || [{ name: input.file, aoa: core.parseCSV(text, core.ovTxtSep(text)) }]

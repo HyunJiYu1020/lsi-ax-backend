@@ -13,7 +13,7 @@ from app.accounts.overseas.cost_groups import resolve_leaves
 from app.accounts.overseas.services.fxcalc import rate_arrays
 from app.accounts.overseas.services.labs import ACCOUNT_KEY
 from app.accounts.overseas.services.variance import active_labs, load_cost_version
-from app.shared.core.periods import month_value, yyyymm
+from app.shared.core.periods import month_value, ym_month, ym_year
 from app.shared.core.values import n
 from app.shared.core.voucher_match import match_rule, normalize, suggest_lab, suggest_rules
 from app.shared.models.account import Account
@@ -41,9 +41,10 @@ from app.shared.schemas.close import (
 HINT_MONTHS = 12
 
 
-def check_month(month: int) -> None:
-    if not 1 <= month <= 12:
-        raise HTTPException(400, "basis_month는 1~12여야 한다.")
+def check_yyyymm(yyyymm: int) -> None:
+    """결산 대상 연월은 202609 모양만 받는다 — DB CHECK(YYYYMM_CHECK)와 같은 규칙을 400으로 먼저 막는다."""
+    if not (2000 <= ym_year(yyyymm) <= 2999 and 1 <= ym_month(yyyymm) <= 12):
+        raise HTTPException(400, f"yyyymm은 YYYYMM 6자리 정수여야 한다: {yyyymm!r}")
 
 
 def account_names(db: Session) -> dict[str, str]:
@@ -140,45 +141,42 @@ def classify_by_criteria(
 
 
 
-def map_rows(db: Session, year: int, month: int, account_key: str | None = None) -> dict[tuple[str, int], CloseVoucherMap]:
-    stmt = select(CloseVoucherMap).where(
-        CloseVoucherMap.basis_year == year, CloseVoucherMap.basis_month == month
-    )
+def map_rows(db: Session, yyyymm: int, account_key: str | None = None) -> dict[tuple[str, int], CloseVoucherMap]:
+    stmt = select(CloseVoucherMap).where(CloseVoucherMap.yyyymm == yyyymm)
     if account_key is not None:
         stmt = stmt.where(CloseVoucherMap.account_key == account_key)
     return {(m.voucher_no, m.line_no): m for m in db.scalars(stmt)}
 
 
-def vouchers(db: Session, year: int, month: int, account_key: str | None = None) -> list[CloseVoucher]:
-    stmt = select(CloseVoucher).where(CloseVoucher.basis_year == year, CloseVoucher.basis_month == month)
+def vouchers(db: Session, yyyymm: int, account_key: str | None = None) -> list[CloseVoucher]:
+    stmt = select(CloseVoucher).where(CloseVoucher.yyyymm == yyyymm)
     if account_key is not None:
         stmt = stmt.where(CloseVoucher.account_key == account_key)
     return sorted(db.scalars(stmt), key=lambda v: (v.voucher_no, v.line_no))
 
 
-def lab_list(db: Session, year: int, month: int) -> list[dict]:
+def lab_list(db: Session, yyyymm: int) -> list[dict]:
     """AI 매칭에 넘길 연구소 목록. 합계 행·원화 기타는 _active_labs가 이미 빼 준다."""
-    labs = active_labs(db, year, month)
+    labs = active_labs(db, yyyymm)
     return [
         {"pk": lab.pk, "lab_code": lab.lab_code, "name": lab.name}
         for lab in sorted(labs.values(), key=lambda x: (x.sort_order, x.pk))
     ]
 
 
-def hints(db: Session, year: int, month: int, account_key: str) -> dict:
+def hints(db: Session, yyyymm: int, account_key: str) -> dict:
     """과거 담당자 매핑에서 뽑은 단서표(거래처·과제·코스트센터 → 연구소).
 
     별도 기준정보로 두지 않는 이유: 표가 하나 더 늘면 아무도 갱신하지 않는다. 담당자가 지난달에
     직접 고른 매핑이 가장 정확하고 가장 최신인 대응표다. 같은 단서가 여러 연구소로 갔으면 단서에서
     **뺀다** — 애매한 단서로 추천하면 절반이 틀린다."""
-    months: list[tuple[int, int]] = []
-    y, m = year, month
+    keys: set[int] = set()
+    y, m = ym_year(yyyymm), ym_month(yyyymm)
     for _ in range(HINT_MONTHS):
         m -= 1
         if m == 0:
             y, m = y - 1, 12
-        months.append((y, m))
-    keys = {(yy, mm) for yy, mm in months}
+        keys.add(y * 100 + m)
 
     maps = db.scalars(
         select(CloseVoucherMap).where(
@@ -188,14 +186,13 @@ def hints(db: Session, year: int, month: int, account_key: str) -> dict:
     )
     by_key: dict[str, dict[str, set[str]]] = {"vendor": {}, "cost_center": {}, "project": {}}
     for mp in maps:
-        if (mp.basis_year, mp.basis_month) not in keys:
+        if mp.yyyymm not in keys:
             continue
         if not mp.scope_key or mp.transferred_to:
             continue
         vou = db.scalar(
             select(CloseVoucher).where(
-                CloseVoucher.basis_year == mp.basis_year,
-                CloseVoucher.basis_month == mp.basis_month,
+                CloseVoucher.yyyymm == mp.yyyymm,
                 CloseVoucher.voucher_no == mp.voucher_no,
                 CloseVoucher.line_no == mp.line_no,
             )
@@ -240,8 +237,7 @@ def rules_for(db: Session, account_key: str) -> list[dict]:
 def auto_map(vou: CloseVoucher, labs: list[dict], rules: list[dict], hints: dict) -> CloseVoucherMap:
     """전표 한 줄의 1차 매핑 — 승인된 규칙이 먼저, 없으면 AI 추천."""
     row = CloseVoucherMap(
-        basis_year=vou.basis_year,
-        basis_month=vou.basis_month,
+        yyyymm=vou.yyyymm,
         voucher_no=vou.voucher_no,
         line_no=vou.line_no,
         account_key=vou.account_key,
@@ -334,24 +330,25 @@ def voucher_out(v: CloseVoucher) -> VoucherOut:
 
 
 # ---------- 2단계 가공: 해외연구소 연구소 단위 매핑 ----------
-def prev_lab_krw(db: Session, year: int, month: int) -> tuple[dict[str, float], float]:
+def prev_lab_krw(db: Session, yyyymm: int) -> tuple[dict[str, float], float]:
     """전실행(당월 속보) 연구소별 당월 금액(원화)과 그 합계.
 
     속보 금액은 K$로 저장돼 있고 전표는 원화라서, 비교하려면 한쪽을 환산해야 한다. 속보 쪽을 원화로
     바꾸는 이유: 전표 금액을 건드리면 ERP와 안 맞아진다(공통 RULE: 원본 보관)."""
-    labs = active_labs(db, year, month)
+    year, month = ym_year(yyyymm), ym_month(yyyymm)
+    labs = active_labs(db, yyyymm)
     if not labs:
         return {}, 0.0
     j = month - 1
     rate = rate_arrays(db, year, month, "forecast", set(), (j,))
     usd_krw = rate["USD"][j]
-    data = load_cost_version(db, "forecast", yyyymm(year, month), set(labs))
+    data = load_cost_version(db, "forecast", yyyymm, set(labs))
     leaves = resolve_leaves("tot")
     out: dict[str, float] = {}
     for pk in labs:
         cats = data.get(pk, {})
         k = sum(n(month_value(cats, leaf, j)) for leaf in leaves)
-    out[pk] = k * usd_krw
+        out[pk] = k * usd_krw
     return out, sum(out.values())
 
 
@@ -373,22 +370,20 @@ def status_of(mp: CloseVoucherMap) -> str:
     return "ai" if mp.confidence == "high" else "check"
 
 
-def suggestions(db: Session, year: int, month: int, account_key: str, labs: dict) -> list[RuleSuggestion]:
+def suggestions(db: Session, yyyymm: int, account_key: str, labs: dict) -> list[RuleSuggestion]:
     """"3번 같은 수정을 하셨어요 — 앞으로 이렇게 할까요?". 이 달 것만 보지 않고 과거 수정까지
     같이 센다 — 매달 한 번씩 세 달 반복한 수정이 가장 전형적인 규칙 후보다."""
-    start = (year, month)
     rows: list[dict] = []
     for mp in db.scalars(
         select(CloseVoucherMap).where(
             CloseVoucherMap.account_key == account_key, CloseVoucherMap.decided_by == "user"
         )
     ):
-        if (mp.basis_year, mp.basis_month) > start:
+        if mp.yyyymm > yyyymm:
             continue
         vou = db.scalar(
             select(CloseVoucher).where(
-                CloseVoucher.basis_year == mp.basis_year,
-                CloseVoucher.basis_month == mp.basis_month,
+                CloseVoucher.yyyymm == mp.yyyymm,
                 CloseVoucher.voucher_no == mp.voucher_no,
                 CloseVoucher.line_no == mp.line_no,
             )
@@ -428,26 +423,24 @@ def suggestions(db: Session, year: int, month: int, account_key: str, labs: dict
     return out
 
 
-def stage_row(db: Session, year: int, month: int, account_key: str) -> CloseAccountStage | None:
+def stage_row(db: Session, yyyymm: int, account_key: str) -> CloseAccountStage | None:
     return db.scalar(
         select(CloseAccountStage).where(
-            CloseAccountStage.basis_year == year,
-            CloseAccountStage.basis_month == month,
+            CloseAccountStage.yyyymm == yyyymm,
             CloseAccountStage.account_key == account_key,
         )
     )
 
 
-def account_done(db: Session, year: int, month: int, account_key: str) -> bool:
+def account_done(db: Session, yyyymm: int, account_key: str) -> bool:
     """실적 버전의 계정 확정 여부(실적 시뮬레이션 [확정]). 해외연구소의 '완료'는 이쪽이고, 결산의
     '1차 완료'와 다른 층이다 — 행이 없으면 아직 확정 전이다(공통 RULE: 행 없음 = 작성 중)."""
     status = db.scalar(
         select(VersionAccountStatus.status)
         .join(Version, Version.id == VersionAccountStatus.version_id)
         .where(
-            Version.year == year,
-            Version.month == month,
-            Version.kind == "actual",
+            Version.yyyymm == yyyymm,
+            Version.version_type == "actual",
             VersionAccountStatus.account_key == account_key,
         )
     )
@@ -462,8 +455,8 @@ def save_map_edits(body: MapEditIn, db: Session) -> MapEditResult:
 
     저장 직후 규칙 제안을 같이 내려준다 — 화면이 [저장] 다음 화면에서 바로 "앞으로 이렇게 할까요?"를
     물을 수 있어야 담당자가 그 자리에서 답한다(따로 호출하면 그 질문을 아무도 안 본다)."""
-    check_month(body.basis_month)
-    labs = active_labs(db, body.basis_year, body.basis_month)
+    check_yyyymm(body.yyyymm)
+    labs = active_labs(db, body.yyyymm)
     names = account_names(db)
     if body.account_key and body.account_key not in names:
         raise HTTPException(404, f"그런 계정이 없다: {body.account_key!r}")
@@ -480,8 +473,7 @@ def save_map_edits(body: MapEditIn, db: Session) -> MapEditResult:
             raise HTTPException(400, "제외한 전표는 연구소에 붙이지 않는다 — 둘 중 하나만 지정해야 한다.")
         vou = db.scalar(
             select(CloseVoucher).where(
-                CloseVoucher.basis_year == body.basis_year,
-                CloseVoucher.basis_month == body.basis_month,
+                CloseVoucher.yyyymm == body.yyyymm,
                 CloseVoucher.voucher_no == edit.voucher_no,
                 CloseVoucher.line_no == edit.line_no,
             )
@@ -490,16 +482,14 @@ def save_map_edits(body: MapEditIn, db: Session) -> MapEditResult:
             raise HTTPException(404, f"그런 전표가 없다: {edit.voucher_no} 라인 {edit.line_no}")
         row = db.scalar(
             select(CloseVoucherMap).where(
-                CloseVoucherMap.basis_year == body.basis_year,
-                CloseVoucherMap.basis_month == body.basis_month,
+                CloseVoucherMap.yyyymm == body.yyyymm,
                 CloseVoucherMap.voucher_no == edit.voucher_no,
                 CloseVoucherMap.line_no == edit.line_no,
             )
         )
         if row is None:
             row = CloseVoucherMap(
-                basis_year=body.basis_year,
-                basis_month=body.basis_month,
+                yyyymm=body.yyyymm,
                 voucher_no=edit.voucher_no,
                 line_no=edit.line_no,
             )
@@ -527,7 +517,7 @@ def save_map_edits(body: MapEditIn, db: Session) -> MapEditResult:
 
     # 규칙 제안은 "연구소를 어떤 단서로 맞혔나"를 보는 것이라 해외연구소에서만 만든다.
     suggs = (
-        suggestions(db, body.basis_year, body.basis_month, body.account_key, labs)
+        suggestions(db, body.yyyymm, body.account_key, labs)
         if body.account_key == ACCOUNT_KEY
         else []
     )
@@ -540,10 +530,10 @@ def save_map_edits(body: MapEditIn, db: Session) -> MapEditResult:
 
 
 # ---------- 계정별 결산 상태 (3단계 확정) ----------
-def stage_out(db: Session, year: int, month: int, account_key: str) -> StageOut:
-    stage = stage_row(db, year, month, account_key)
-    rows = vouchers(db, year, month, account_key)
-    maps = map_rows(db, year, month, account_key)
+def stage_out(db: Session, yyyymm: int, account_key: str) -> StageOut:
+    stage = stage_row(db, yyyymm, account_key)
+    rows = vouchers(db, yyyymm, account_key)
+    maps = map_rows(db, yyyymm, account_key)
     unmapped = sum(
         1
         for v in rows
@@ -551,7 +541,7 @@ def stage_out(db: Session, year: int, month: int, account_key: str) -> StageOut:
         or (not m.scope_key and not m.excluded and not m.transferred_to)
     )
     done = bool(stage and stage.mapping_done)
-    acct_done = account_done(db, year, month, account_key)
+    acct_done = account_done(db, yyyymm, account_key)
     if account_key == ACCOUNT_KEY:
         # 해외연구소만 '1차 완료'와 '완료'를 가른다. 1차는 ERP 약식이고 완료는 PL 확정이라,
         # 둘을 한 칭호로 묶으면 1차만 끝난 달을 "결산 끝"으로 읽는다.
@@ -559,8 +549,7 @@ def stage_out(db: Session, year: int, month: int, account_key: str) -> StageOut:
     else:
         display = "완료" if done else "작성중" if rows else "미착수"
     return StageOut(
-        basis_year=year,
-        basis_month=month,
+        yyyymm=yyyymm,
         account_key=account_key,
         account_name=account_names(db).get(account_key, account_key),
         mapping_done=done,

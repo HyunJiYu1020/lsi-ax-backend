@@ -35,13 +35,13 @@ def lab(db):
 
 def _put_cell(db, lab, value, row_key="hc", label="비고"):
     return upsert_cost_extra(
-        ExtraValueIn(lab_pk=lab, version="forecast", row_key=row_key, yyyymm=YM, label=label, value=value),
+        ExtraValueIn(lab_pk=lab, version_type="forecast", row_key=row_key, yyyymm=YM, label=label, value=value),
         db=db,
     )
 
 
 def _cell(db, lab, row_key="hc", label="비고"):
-    rows = list_cost_extras(yyyymm=YM, version="forecast", lab_pk=lab, db=db)
+    rows = list_cost_extras(yyyymm=YM, version_type="forecast", lab_pk=lab, db=db)
     hit = [r.value for r in rows if r.row_key == row_key and r.label == label]
     return hit[0] if hit else None
 
@@ -95,15 +95,15 @@ def test_판정_규칙_한_곳의_경계값들():
 def _put_row(db, lab, per, v=None, row_key="ux_pertest"):
     return upsert_extra_row(
         ExtraRowIn(
-            lab_pk=lab, version="forecast", row_key=row_key, label="Cloud Fee", yyyymm=YM,
-            v=[0.0] * 12 if v is None else v, per=per,
+            lab_pk=lab, version_type="forecast", row_key=row_key, label="Cloud Fee", yyyymm=YM,
+            v=[0.0] * 12 if v is None else v, per=per, source="upload",
         ),
         db=db,
     )
 
 
 def _row_per(db, lab, row_key="ux_pertest"):
-    rows = read_extra_rows(db, YM, version="forecast", lab_pk=lab)
+    rows = read_extra_rows(db, YM, version_type="forecast", lab_pk=lab)
     hit = [r.per for r in rows if r.row_key == row_key]
     return hit[0] if hit else "행 없음"
 

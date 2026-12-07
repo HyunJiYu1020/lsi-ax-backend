@@ -1,18 +1,16 @@
 """취합(해외연구소 편성) 엔드포인트 — 화면 상태 저장/조회, 기준정보(연구소·시트), 세분화 CRUD,
-업로드 이력, 번역·요약, 이상 감지, 파생 행·열, 행 이름 맞추기/합치기.
+번역·요약, 이상 감지, 파생 행·열, 행 이름 맞추기/합치기.
 
 라우트는 요청을 받고 검증한 뒤 services/를 부르는 얇은 층이다 — 계산·저장 규칙은 전부
-services/(state·summary·vendor·anomaly_rules·row_alias·row_merge·carry·translate·notes·uploads·
+services/(state·summary·vendor·anomaly_rules·row_alias·row_merge·carry·translate·
 extra_rows·labs)에 있다. 쓰기 규칙이 두 벌이 되면 "같은 데이터, 두 가지 쓰기 규칙"이 되므로,
 일괄 저장(PUT /overseas/state)과 전용 저장 API는 같은 서비스 함수를 부른다.
 """
 
 import re
-import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -28,39 +26,35 @@ from app.shared.core.reason_translate import (
     resolve_provider,
     summarize_reasons,
 )
-from app.shared.core.storage import upload_bytes
 from app.accounts.overseas.endpoints.scenario_pick import scenario_pick
 from app.db.session import get_db
-from app.accounts.overseas.models import OverseasLab, OverseasLabSheet, OverseasVendorRow, OverseasVendorRowDetail
-from app.shared.models.account import AccountProgress
-from app.shared.models.version import Version
+from app.accounts.overseas.models import (
+    OverseasLab, OverseasLabRevision, OverseasLabSheet, OverseasVendorRow, OverseasVendorRowDetail,
+)
 from app.db.session import FINAL_VIEW
-from app.shared.models.common import CostEntry, CostEntryDetail, ExtraCol, Note, SheetRow, Upload
+from app.shared.models.common import CostEntry, CostEntryDetail, ExtraCol, SheetRow
 from app.shared.models.generic import AnomalyRuleLog, CarryDef, RowAlias, TextTranslation
 from app.shared.models.system import CommonCode
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS
 from app.shared.core.enums import CodeGroup
-from app.shared.core.periods import PERIOD_IX, ym_year, yyyymm
+from app.shared.core.periods import PERIOD_IX, ym_year
 from app.shared.core.values import n
+from app.accounts.overseas.services import scenario_follow
 from app.accounts.overseas.services.aggregate import ANCHORABLE, NO_ANCHOR
 from app.accounts.overseas.services import anomaly_rules as anomaly_rules_service
 from app.accounts.overseas.services import translate as translate_service
 from app.accounts.overseas.services.carry import carry_forward
 from app.accounts.overseas.services.cost_headers import check_labels, read_cost_headers, replace_cost_headers
-from app.accounts.overseas.services.cp_sheet import calc_sheet, read_sheet, save_sheet, sheet_to_rows
+from app.accounts.overseas.services.cp_sheet import CalcMode, calc_sheet, read_sheet, save_sheet, sheet_to_rows
 from app.accounts.overseas.services.cp import (
     contract_at,
     cp_rows_at,
-    cp_rows_of_version,
-    cp_versions,
     guard_cp_shrink,
-    next_version,
     replace_cp_rows,
     rescale_rows,
     shrink_note,
 )
 from app.accounts.overseas.services.entries import (
-    current_basis_month,
     MONTH_VALUES,
     entry_months_bulk,
     get_or_create_entry,
@@ -73,7 +67,7 @@ from app.accounts.overseas.services.extra_rows import (
     check_delete_step,
     check_lab_pk,
     check_row_formula,
-    check_version,
+    check_version_type,
     classify_extra_value,
     eval_col_formula,
     eval_row_formula,
@@ -91,29 +85,31 @@ from app.accounts.overseas.services.labs import (
     LabView,
     all_labs,
     check_category,
-    check_effective_from,
     current_basis_yyyymm,
+    current_labs,
     edit_month,
     lab_attrs,
     lab_views,
     overseas_account,
-    record_lab_revision,
+    save_lab_revision,
     to_yyyymm,
     ym_label,
 )
-from app.accounts.overseas.services.notes import upsert_note as upsert_note_row
 from app.accounts.overseas.services.reason_rows import prewarm_in_background, upsert_reason_rows
 from app.accounts.overseas.services.row_alias import alias_rows, match_candidates
 from app.accounts.overseas.services.row_merge import merge_rows as merge_rows_service
 from app.accounts.overseas.services.state import build_state, save_state, state_token
 from app.accounts.overseas.services.summary import build_summary
-from app.accounts.overseas.services.uploads import next_revision
+from app.shared.core.anomaly import _k as money_k
+from app.accounts.overseas.services.total_sheet import check_not_total, check_upload as check_total_upload, sync_for_pk
 from app.accounts.overseas.services.vendor import replace_vendor_rows, vendor_by_project, vendor_variance
-from app.accounts.overseas.services.versions import check_kind
+from app.accounts.overseas.services.versions import basis_yyyymm, check_version_type_with_plan
 from app.accounts.overseas.schemas import (
+    NewPartIn,
     AnomalyRuleIn,
     AnomalyRuleLogOut,
     AnomalyRuleOut,
+    AnomalyFinding,
     AnomalyScanIn,
     AnomalyScanResult,
     CarryDefIn,
@@ -128,13 +124,10 @@ from app.accounts.overseas.schemas import (
     CostEntryOut,
     CpContractAmountIn,
     CpContractChangeOut,
-    CpRow,
     CpRowsIn,
-    CpRowsOut,
     CpSheet,
     CpSheetIn,
     CpSheetOut,
-    CpVersionsOut,
     RefMonthOut,
     ExtraColIn,
     ExtraColOut,
@@ -148,8 +141,6 @@ from app.accounts.overseas.schemas import (
     LabSheetIn,
     LabSheetOut,
     LaborSplitResult,
-    NoteIn,
-    NoteOut,
     OverseasState,
     OverseasSummary,
     ReasonRowsIn,
@@ -168,9 +159,6 @@ from app.accounts.overseas.schemas import (
     RowMergeResult,
     SheetRowIn,
     SheetRowOut,
-    StepUpdate,
-    UploadIn,
-    UploadOut,
     VendorRow,
     VendorRowsIn,
     VendorByProjectResult,
@@ -198,33 +186,35 @@ def check_state_token(db: Session, token: str | None) -> None:
 
 
 # 경영계획(plan) 역할태그는 cost_entries에 저장하지 않고 management_plan_entries가 담당한다
-# (plan_no별로 영구 보관·비교해야 해서 cost_entries의 forecast/actual과는 다른 테이블).
+# (차수(version_code)별로 영구 보관·비교해야 해서 cost_entries의 forecast/actual과는 다른 테이블).
 # 어느 차수에 쓰는지는 services/entries.py가 정한다 — 여기에 차수 상수를 두면 화면이 P02를 보고
 # 있어도 저장이 다른 차수로 들어간다.
 
 
 @router.get("/overseas/state", response_model=OverseasState)
 def get_overseas_state(
-    basis_year: int,
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    yyyymm: int | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> OverseasState:
     """취합 화면이 처음 열릴 때 받는 전체 상태. 조립은 services가 한다 —
     집계 엔드포인트가 이 핸들러를 함수로 직접 부르던 걸 끊기 위함이다.
 
-    basis_month는 **보는 쪽이 어느 달 버전을 열었는지**다(다른 엔드포인트와 같은 규칙).
-    화면이 속보 2026년 11월을 열었으면 11을 보내고, 그 달에 cost_entries 행이 없으면
+    yyyymm(편성 기준연월)은 **보는 쪽이 어느 달 버전을 열었는지**다(다른 엔드포인트와 같은 규칙).
+    화면이 속보 2026년 11월을 열었으면 202611을 보내고, 그 달에 cost_entries 행이 없으면
     V["cur"]가 빈 채로 내려간다 — 업로드 현황이 전부 "미"가 되어야 맞다. 안 보내면 DB의 최신
-    속보월로 짐작한다.
+    속보 연월로 짐작한다. 경영계획은 달이 없어 연도 자리만 뜻이 있다(화면은 그해 + 지금 편성 월).
 
-    kind는 **속보를 보는지 실적을 보는지**다. 이게 있어야 비교 기준(전실행·전년·경영계획)을
+    version_type은 **속보를 보는지 실적을 보는지**다. 이게 있어야 비교 기준(전실행·전년·경영계획)을
     집계·증감분석과 같은 규칙으로 풀 수 있다 — 속보 M의 전실행은 실적 M-1이고, 실적 M의
     전실행은 같은 달 속보 M이라 종류를 모르면 어느 쪽인지 정할 수 없다. 안 보내면 속보로 본다.
+
+    plan_version_code는 속보 · 실적이면 V["plan"](경영계획 대비)에 담을 차수, version_type=plan이면
+    **지금 보고 있는 차수**다. 안 주면 ★ 기본 차수.
     """
-    check_kind(kind)
-    return build_state(db, basis_year, basis_month, kind, plan_no)
+    check_version_type_with_plan(version_type)
+    return build_state(db, yyyymm, version_type, plan_version_code)
 
 
 @router.put("/overseas/state")
@@ -260,11 +250,13 @@ def save_vendor_rows(body: VendorRowsIn, db: Session = Depends(get_db)) -> dict[
                     "[다시 불러오기]로 저장된 값을 받은 뒤 이 파일을 다시 올려 주세요."
                 ),
             )
-    lab_codes = {lab.lab_code for lab in all_labs(db)}
-    default_ym = yyyymm(body.basis_year, body.basis_month) if body.basis_month else 0
-    for ym_, ver_ in {(r.yyyymm or default_ym, r.version) for r in body.rows}:
+    lab_codes = {lab.lab_code for lab in current_labs(db)}
+    default_ym = body.yyyymm if body.yyyymm % 100 else 0
+    for ym_, ver_ in {(r.yyyymm or default_ym, r.version_type) for r in body.rows}:
         check_version_writable(db, ym_, ver_, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
-    replaced = replace_vendor_rows(db, body.basis_year, body.rows, lab_codes, default_ym)
+    follow_snap = scenario_follow.snapshot(db)
+    replaced = replace_vendor_rows(db, ym_year(body.yyyymm), body.rows, lab_codes, default_ym)
+    scenario_follow.follow(db, follow_snap)
     try:
         db.commit()
     except IntegrityError as e:
@@ -289,14 +281,10 @@ def save_cp_rows(body: CpRowsIn, db: Session = Depends(get_db)) -> dict[str, obj
                 "[다시 불러오기]로 저장된 값을 받은 뒤 이 파일을 다시 올려 주세요."
             ),
         )
-    effective_from = check_effective_from(body.effective_from, db)
+    effective_from = edit_month(db)
     # 가드 1(사람이 의도한 교체인가)은 업로드 경로에만 둔다 — 금액만 바꾸는 경로
     # (change_cp_contract_amount)는 POC를 보존하고 이미 전후 비교를 사람에게 보여준 뒤 반영한다.
     guard_cp_shrink(db, body.rows, effective_from, body.confirm_shrink)
-    # 저장될 차수를 미리 읽어 둔다 — 화면이 "2차로 저장했습니다"라고 말할 수 있어야 사용자가 방금
-    # 한 일이 새 차수인지 그 달 차수를 덮은 것인지 구분한다. 저장 뒤에 다시 읽어도 되지만, 그러면
-    # 같은 판정을 두 번 하게 된다(replace_cp_rows가 쓰는 번호와 갈릴 여지를 만든다).
-    saved_version = next_version(db, body.rows[0].year, effective_from) if body.rows else 0
     replaced = replace_cp_rows(db, body.rows, effective_from)
     try:
         db.commit()
@@ -304,76 +292,12 @@ def save_cp_rows(body: CpRowsIn, db: Session = Depends(get_db)) -> dict[str, obj
         db.rollback()
         raise HTTPException(status_code=400, detail=f"저장 실패 (제약조건 위반): {e.orig}") from e
     return {
-        "status": "ok", "replaced": replaced, "version": saved_version,
-        "yyyymm": effective_from, "state_token": state_token(db),
+        "status": "ok", "replaced": replaced, "yyyymm": effective_from, "state_token": state_token(db),
     }
 
 
-@router.get("/overseas/cp-versions", response_model=CpVersionsOut)
-def get_cp_versions(year: int, db: Session = Depends(get_db)) -> CpVersionsOut:
-    """그 해 CP 계약 차수 목록 — CP 계약 화면의 차수 select를 채운다.
-
-    각 줄에 **적용 범위**가 같이 온다("2차 · 2026-06부터 · POC 3개"). 차수 번호만으로는 어느 달이
-    어느 차수로 계산되는지 알 수 없는데, 사용자가 확인하려는 건 보통 그쪽이다 — 6월에 2차를 올렸으면
-    1~5월은 1차로 계산되고 있어야 한다.
-
-    적용 시점 오름차순이다(번호 순이 아니다 — services/cp.cp_versions 참고)."""
-    return cp_versions(db, year)
-
-
-@router.get("/overseas/cp-rows", response_model=CpRowsOut)
-def get_cp_rows(year: int, version: int, db: Session = Depends(get_db)) -> CpRowsOut:
-    """한 차수의 CP 계약 행 전체 — 화면이 과거 차수를 **조회**할 때 쓴다.
-
-    지금 차수는 /overseas/state가 이미 내려주므로 이 경로가 꼭 필요한 건 아니지만, 같은 응답
-    모양으로 받으면 화면이 "지금 차수냐 과거 차수냐"에 따라 표를 두 가지로 그리지 않아도 된다.
-
-    read_only는 적용 시점이 **가장 나중인** 차수가 아닐 때 true다. 과거 차수를 덮어쓰면 이미
-    마감·보고한 달의 분기 정산액이 소급해서 바뀌는데, 그건 숫자가 틀리는 게 아니라 과거 보고서가
-    달라지는 형태라 아무도 못 알아챈다 — 그래서 화면은 이 깃발을 보고 업로드 버튼을 잠근다.
-
-    "지금 기준월이 보는 차수인가"(is_current)로 잠그지 않는 이유는 CpVersionOut.is_latest 주석에
-    적어 뒀다 — 지금 기준월보다 뒤 시점으로 올려 둔 세트가 있으면 그 기준으로는 가장 나중 차수까지
-    잠겨서 고칠 길이 없어진다."""
-    rows = cp_rows_of_version(db, year, version)
-    if not rows:
-        raise HTTPException(404, f"{year}년 CP 계약에 {version}차가 없다.")
-    listing = cp_versions(db, year)
-    this = next((v for v in listing.versions if v.version == version), None)
-    read_only = not (this and this.is_latest)
-    since = f"{ym_label(rows[0].yyyymm)}부터"
-    return CpRowsOut(
-        year=year,
-        version=version,
-        yyyymm=rows[0].yyyymm,
-        applies_until=this.applies_until if this else "",
-        read_only=read_only,
-        rows=[
-            CpRow(
-                year=r.year, version=r.version,
-                poc_type=r.poc_type, poc_proj=r.poc_proj, poc_desc=r.poc_desc, title=r.title,
-                dedicated=float(r.dedicated), common=float(r.common), man_month=float(r.man_month),
-                cost_year=float(r.cost_year), poc_cost_sum=float(r.poc_cost_sum), poc_mm_sum=float(r.poc_mm_sum),
-                poc_direct=float(r.poc_direct), poc_ovh=float(r.poc_ovh), poc_total=float(r.poc_total),
-                source_file=r.source_file,
-            )
-            for r in rows
-        ],
-        note=(
-            f"{year}년 CP 계약 {version}차 — {since}"
-            + (f" {ym_label(this.applies_until)}까지" if this and this.applies_until else "")
-            + (
-                " 적용된다. 가장 나중 차수가 아니라 조회만 할 수 있다 — 덮어쓰면 이 차수로 계산된 "
-                "달의 분기 정산액이 소급해서 바뀐다."
-                if read_only
-                else " 적용된다. 가장 나중 차수라 업로드로 덮어쓸 수 있다."
-            )
-        ),
-    )
-
-
 @router.get("/overseas/cp-sheet", response_model=CpSheetOut)
-def get_cp_sheet(year: int, as_of: str | None = None, db: Session = Depends(get_db)) -> CpSheetOut:
+def get_cp_sheet(year: int, as_of: int | None = None, db: Session = Depends(get_db)) -> CpSheetOut:
     """CP 계약 화면 표 3개(① 인건비 단가표 · ② Overhead % · ③ 과제별 계약금액) + 합계 · 맞춰 보기.
 
     as_of(YYYYMM)는 기준정보 화면의 년/월 필터다 — 그 달에 저장돼 있던 계약(그 달 이하 가장 최근
@@ -384,19 +308,23 @@ def get_cp_sheet(year: int, as_of: str | None = None, db: Session = Depends(get_
 
 
 @router.post("/overseas/cp-sheet/calc", response_model=CpSheetOut)
-def calc_cp_sheet(body: CpSheet) -> CpSheetOut:
-    """화면에서 고친 표의 계산 칸을 다시 채운다 — 저장하지 않는다.
+def calc_cp_sheet(body: CpSheet, mode: CalcMode = "edit", changed: str | None = None) -> CpSheetOut:
+    """CP 계약 표의 계산 칸을 채운다 — 저장하지 않는다.
 
+    mode=upload: 올린 파일 값으로 계산 칸을 채우고(Cost Year는 파일 값 그대로), 파일 값과 달랐던 칸을 diffs로 준다.
+    mode=edit: 칸을 고친 뒤. changed(고친 칸 주소, 예: row|0|1|a)가 ③ 줄의 a · b · Job Title이면 그 줄 Cost Year도
+    다시 계산한다. Labor Cost · P/M을 고친 건 ③에 나눌 수 없어 warns(고칠 칸)로만 알린다.
+    mode=check: 값은 그대로 두고 계산식과 다른 칸을 diffs로.
     인건비 = Labor Cost × P/M, Man Month = (a)+(b), Cost Year = Man Month × 그 직급 Labor Cost,
     Cost Sum · MM Sum = 합, Overhead = (Cost Sum + Direct) × Overhead %, Total = 셋의 합."""
-    return calc_sheet(body, recalc=True)
+    return calc_sheet(body, mode=mode, changed=changed)
 
 
 @router.put("/overseas/cp-sheet")
 def save_cp_sheet(body: CpSheetIn, db: Session = Depends(get_db)) -> dict[str, object]:
     """CP 계약 표 3개를 한 번에 저장한다(업로드 · 화면 수정 저장 둘 다).
 
-    저장 규칙은 PUT /overseas/cp-rows와 같다 — 연도 × 적용 시점 전체 교체, 같은 달이면 그 달 차수를 덮는다.
+    저장 규칙은 PUT /overseas/cp-rows와 같다 — 연도 × 적용 시점 전체 교체, 같은 달이면 그 달 세트를 덮는다.
     올라와 있는 계약을 줄이는 교체는 confirm_shrink 없이는 저장하지 않고 status="confirm"과 비교 문장을
     돌려준다(화면이 그 문장으로 확인창을 띄운다)."""
     if body.state_token and body.state_token != state_token(db):
@@ -407,7 +335,7 @@ def save_cp_sheet(body: CpSheetIn, db: Session = Depends(get_db)) -> dict[str, o
                 "[다시 불러오기]로 저장된 값을 받은 뒤 다시 저장해 주세요."
             ),
         )
-    effective_from = check_effective_from(body.effective_from, db)
+    effective_from = edit_month(db)
     sheet = CpSheet(**body.model_dump(include=set(CpSheet.model_fields)))
     if not body.confirm_shrink:
         note = shrink_note(db, sheet_to_rows(sheet), effective_from)
@@ -416,14 +344,14 @@ def save_cp_sheet(body: CpSheetIn, db: Session = Depends(get_db)) -> dict[str, o
                 "status": "confirm",
                 "note": f"올라와 있는 CP 계약이 줄어듭니다 — {note}. {sheet.year}년 CP 계약 전체가 이 내용으로 바뀝니다. 계속할까요?",
             }
-    version = save_sheet(db, sheet, effective_from)
+    save_sheet(db, sheet, effective_from)
     try:
         db.commit()
     except IntegrityError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"저장 실패 (제약조건 위반): {e.orig}") from e
     return {
-        "status": "ok", "version": version, "yyyymm": effective_from,
+        "status": "ok", "yyyymm": effective_from,
         "state_token": state_token(db), "sheet": read_sheet(db, int(sheet.year), effective_from),
     }
 
@@ -462,7 +390,7 @@ def change_cp_contract_amount(body: CpContractAmountIn, db: Session = Depends(ge
     if new_amount is None or new_amount <= 0:
         raise HTTPException(400, f"계약액은 0보다 커야 한다(받은 값: {new_amount}).")
 
-    effective_from = check_effective_from(body.effective_from, db)
+    effective_from = edit_month(db)
     before = contract_at(db, body.year, effective_from)
     if not before.registered:
         raise HTTPException(
@@ -541,11 +469,13 @@ def save_reason_rows(
                 "[다시 불러오기]로 저장된 값을 받은 뒤 이 파일을 다시 올려 주세요."
             ),
         )
-    lab_codes = {lab.lab_code for lab in all_labs(db)}
-    default_ym = yyyymm(body.basis_year, body.basis_month) if (body.basis_year and body.basis_month) else 0
-    for ym_, ver_ in {(r.yyyymm or default_ym, r.version) for r in body.rows}:
+    lab_codes = {lab.lab_code for lab in current_labs(db)}
+    default_ym = body.yyyymm if body.yyyymm % 100 else 0
+    for ym_, ver_ in {(r.yyyymm or default_ym, r.version_type) for r in body.rows}:
         check_version_writable(db, ym_, ver_, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    follow_snap = scenario_follow.snapshot(db)
     saved = upsert_reason_rows(db, body.rows, lab_codes, default_ym)
+    scenario_follow.follow(db, follow_snap)
     try:
         db.commit()
     except IntegrityError as e:
@@ -559,12 +489,11 @@ def save_reason_rows(
 # ---------- 인건비 증감의 원인: 인원 효과 vs 단가 효과 ----------
 @router.get("/overseas/labor-split", response_model=LaborSplitResult)
 def get_labor_split(
-    basis_year: int,
+    yyyymm: int | None = None,
     base_version: str = "prev",
     period: str = "y",
     lab_scope: str = "ALL",
-    basis_month: int | None = None,
-    kind: str = "forecast",
+    version_type: str = "forecast",
     db: Session = Depends(get_db),
 ) -> LaborSplitResult:
     """인건비 증감을 인원 효과 · 단가 효과로 나눈다(한 기간).
@@ -572,229 +501,320 @@ def get_labor_split(
     계산은 services/labor_split.py에 있다 — 증감분석 표(17기간)와 **같은 함수**를 쓴다.
     식이 두 벌이 되면 화면과 챗봇이 다른 답을 한다.
 
-    basis_month · kind는 "어느 버전을 보고 있는가"다(집계표·증감 표와 같은 파라미터). 안 주면
+    yyyymm(편성 기준연월) · version_type은 "어느 버전을 보고 있는가"다(집계표·증감 표와 같은 파라미터). 안 주면
     지금 편성 중인 속보로 떨어진다 — 과거 버전의 분해를 보려면 같이 보내야 한다.
     """
     ix = PERIOD_IX.get(period)
     if ix is None:
         raise HTTPException(400, "period는 y(연간) | q1~q4 | m1~m12만 쓸 수 있다.")
-    inp = labor_split_prepare(db, basis_year, base_version, lab_scope, basis_month, kind)
+    inp = labor_split_prepare(db, yyyymm, base_version, lab_scope, version_type)
     return labor_split_for(db, inp, period, ix)
 
 
 # ---------- 히어로 카드(화면 맨 위 편성 현황) ----------
 @router.get("/overseas/summary", response_model=OverseasSummary, dependencies=[Depends(scenario_pick)])
 def get_overseas_summary(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
     period: str = "y",
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> OverseasSummary:
-    """화면 맨 위 히어로 카드와 ③집계 단계 KPI 카드에 들어가는 금액 — 계산은 services/summary.py."""
+    """화면 맨 위 히어로 카드와 ③집계 단계 KPI 카드에 들어가는 금액 — 계산은 services/summary.py.
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
     ix = PERIOD_IX.get(period)
     if ix is None:
         raise HTTPException(400, "period는 y(연간) | q1~q4 | m1~m12만 쓸 수 있다.")
-    return build_summary(db, basis_year, version, period, ix, basis_month, kind, plan_no)
+    return build_summary(db, yyyymm, version, period, ix, version_type, plan_version_code)
 
 
 # ---------- 외주용역비 과제별 집계 ----------
 @router.get("/overseas/vendor-by-project", response_model=VendorByProjectResult)
 def get_vendor_by_project(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
     base_version: str | None = None,
     lab_code: str | None = None,
     period: str = "y",
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> VendorByProjectResult:
-    """과제별 외주용역 금액. basis_year · basis_month · kind는 집계표와 같은 "어느 버전인가"다.
+    """과제별 외주용역 금액. yyyymm(편성 기준연월) · version_type은 집계표와 같은 "어느 버전인가"다.
 
     version(cur · prev …)은 화면 역할 이름이라 저장값 자리에 그대로 넣어 조회하면 늘 404가 난다.
     편성 연월도 반드시 거른다 — 안 거르면 여러 달 업로드가 한 덩어리로 더해진다. 해석은 비용
     쪽과 같은 해석기(services/vendor.vendor_slot → resolve_bases)로 한다.
-    """
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
     ix = PERIOD_IX.get(period)
     if ix is None:
         raise HTTPException(400, "period는 y(연간) | q1~q4 | m1~m12만 쓸 수 있다.")
     for v in (version, base_version):
         if v is not None and v not in ("cur", "prev", "prior", "plan"):
             raise HTTPException(400, "version/base_version은 cur | prev | prior | plan만 쓸 수 있다.")
-    month = basis_month or current_basis_month(db)
-    return vendor_by_project(db, version, base_version, lab_code, period, ix, basis_year, month, kind, plan_no)
+    return vendor_by_project(db, version, base_version, lab_code, period, ix, basis_yyyymm(db, yyyymm), version_type, plan_version_code)
 
 
 @router.get("/overseas/vendor-variance", response_model=VendorVarianceResult)
 def get_vendor_variance(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
     base_version: str = "prev",
     lab_code: str | None = None,
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> VendorVarianceResult:
     """외주용역 증감을 환차(현지→$ · $→원) · 환차外로 나눈 표 — 화면 외주용역 분석이 쓰는 값.
 
     분해 식은 비용 증감분석과 같은
-    함수(services/variance.fx_amounts)다 — 두 벌로 두면 같은 화면의 두 표가 다른 규칙을 쓴다."""
+    함수(services/variance.fx_amounts)다 — 두 벌로 두면 같은 화면의 두 표가 다른 규칙을 쓴다.
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
     for v in (version, base_version):
         if v not in ("cur", "prev", "prior", "plan"):
             raise HTTPException(400, "version/base_version은 cur | prev | prior | plan만 쓸 수 있다.")
-    month = basis_month or current_basis_month(db)
-    return vendor_variance(db, basis_year, month, kind, version, base_version, lab_code, plan_no)
-
-
-@router.get("/overseas/step")
-def get_overseas_step(db: Session = Depends(get_db)) -> StepUpdate:
-    acct = overseas_account(db)
-    progress = db.scalar(select(AccountProgress).where(AccountProgress.account_id == acct.id))
-    return StepUpdate(step=progress.current_step_order if progress else 1)
-
-
-@router.put("/overseas/step")
-def update_overseas_step(body: StepUpdate, db: Session = Depends(get_db)) -> StepUpdate:
-    """계정의 현재 진행 단계를 옮긴다(전체 현황판의 "해외연구소는 지금 2단계"). 보고 있는 회차(yyyymm · kind)를
-    주면, 지금 편성 중인 회차 — versions에 열린 가장 늦은 속보 — 일 때만 옮기고 아니면 그대로 둔다(saved=False)."""
-    acct = overseas_account(db)
-    progress = db.scalar(select(AccountProgress).where(AccountProgress.account_id == acct.id))
-    if body.yyyymm is not None or body.kind is not None:
-        latest = db.execute(
-            select(Version.year, Version.month).where(Version.kind == "forecast")
-            .order_by(Version.year.desc(), Version.month.desc()).limit(1)
-        ).first()
-        cur = latest[0] * 100 + latest[1] if latest else None
-        if body.kind != "forecast" or body.yyyymm != cur:
-            return StepUpdate(step=progress.current_step_order if progress else 1, saved=False)
-    if progress is None:
-        progress = AccountProgress(account_id=acct.id, current_step_order=body.step)
-        db.add(progress)
-    else:
-        progress.current_step_order = body.step
-    try:
-        db.commit()
-    except IntegrityError as e:
-        db.rollback()
-        raise HTTPException(
-            status_code=400, detail=f"해외연구소에 정의되지 않은 단계입니다: {body.step}"
-        ) from e
-    return StepUpdate(step=body.step)
+    return vendor_variance(db, basis_yyyymm(db, yyyymm), version_type, version, base_version, lab_code, plan_version_code)
 
 
 # ---------- 세분화 CRUD (MCP 등 외부 클라이언트용) ----------
 # scope_code는 연구소 pk를 그대로 쓴다(공용 테이블이라 overseas_labs로 FK는 못 걸고, check_lab_pk로 검증).
-# version은 forecast(속보) | actual(실적) 두 값만 받는다 — plan(경영계획)은 /management-plan 쪽을 쓸 것.
+# version_type은 forecast(속보) | actual(실적) 두 값만 받는다 — plan(경영계획)은 /management-plan 쪽을 쓸 것.
 
 
 @router.get("/overseas/labs", response_model=list[LabOut])
-def list_labs(as_of: str | None = None, db: Session = Depends(get_db)) -> list[LabOut]:
-    """연구소·파트 기준정보. 프론트는 이 목록을 lab_code로 묶어 탭을 그리므로,
-    여기 행만 추가하면(배포 없이) 새 연구소 탭이 화면에 나타난다.
+def list_labs(as_of: int, db: Session = Depends(get_db)) -> list[LabOut]:
+    """as_of(YYYYMM) 달에 저장돼 있던 연구소·파트 기준정보. 프론트는 이 목록을 lab_code로 묶어 탭을 그린다.
 
-    as_of(YYYYMM · "YYYY-MM")를 주면 그 달에 저장돼 있던 기준정보를 돌려준다(기준정보 화면 년/월
-    필터) — 기준정보를 바꿔도 지난 달은 옛 값으로 계산되므로, "그때는 통화가 뭐였나"를 확인할 때도
-    쓴다. 안 주면 지금 값."""
-    return [
-        LabOut(
-            pk=lab.pk,
-            lab_code=lab.lab_code,
-            part_code=lab.part_code,
-            name=lab.name,
-            country=lab.country,
-            sort_order=lab.sort_order,
-            currency=lab.currency,
-            is_active=lab.is_active,
-            memo=lab.memo or "",
-        )
-        for lab in sorted(lab_views(db, as_of), key=lambda lab: (lab.sort_order, lab.pk))
-    ]
+    달은 필수다 — 기준정보는 달마다 값이 있어서 "달을 정하지 않은 값"이 없다. 화면은 보고 있는 편성 월을,
+    기준정보 화면은 년/월 필터의 달을 보낸다. 그 달에 없던 연구소(그 뒤에 만든 연구소)와 그 달에 삭제된
+    연구소는 빠진다."""
+    views = lab_views(db, as_of)
+    added = _added_parts(db, views)
+    return [_lab_out(lab).model_copy(update={"added": lab.pk in added}) for lab in views]
 
 
-def _lab_out(lab) -> LabOut:
+def _added_parts(db: Session, views: list[LabView]) -> set[str]:
+    """나중에 붙인 파트(pk) — 첫 이력 달이 그 연구소 파트들의 가장 이른 첫 이력 달보다 늦은 파트. 총계(TOTAL)는 빼고 본다."""
+    parts = [v for v in views if v.part_code and v.part_code.upper() != "TOTAL"]
+    if not parts:
+        return set()
+    first = dict(db.execute(
+        select(OverseasLabRevision.lab_pk, func.min(OverseasLabRevision.yyyymm))
+        .where(OverseasLabRevision.lab_pk.in_([v.pk for v in parts])).group_by(OverseasLabRevision.lab_pk)
+    ).all())
+    base: dict[str, int] = {}
+    for v in parts:
+        if v.pk in first:
+            base[v.lab_code] = min(base.get(v.lab_code, first[v.pk]), first[v.pk])
+    return {v.pk for v in parts if v.pk in first and first[v.pk] > base[v.lab_code]}
+
+
+def _lab_out(lab: LabView) -> LabOut:
     return LabOut(
-        pk=lab.pk, lab_code=lab.lab_code, part_code=lab.part_code, name=lab.name, country=lab.country,
+        pk=lab.pk, lab_code=lab.lab_code, part_code=lab.part_code, name=lab.name,
+        lab_name=lab.lab_name, part_name=lab.part_name,
         sort_order=lab.sort_order, currency=lab.currency, is_active=lab.is_active, memo=lab.memo or "",
     )
 
 
-def _ym_text(yyyymm: int) -> str:
-    return f"{yyyymm // 100:04d}-{yyyymm % 100:02d}"
-
-
-def _soft_delete_lab(db: Session, rows: list[OverseasLab], yyyymm: int) -> None:
-    """연구소를 지운다 — 행은 남기고 그 달부터 "삭제됨" 이력을 단다. 지난 달을 조회하면 삭제 전 값이 나온다.
+def _soft_delete_lab(db: Session, parts: list[LabView], yyyymm: int) -> None:
+    """연구소를 그 달부터 삭제됨으로 둔다. 지난 달을 조회하면 삭제 전 값이 나온다.
     cost_entries 등에 남은 데이터는 그대로고, 집계에서만 빠진다."""
-    before = lab_attrs(rows)
-    record_lab_revision(db, rows[0].lab_code, before, {**before, "is_deleted": True}, yyyymm)
-    for lab in rows:
-        lab.is_deleted = True
+    for part in parts:
+        save_lab_revision(db, part.pk, {**lab_attrs(part), "is_deleted": True}, yyyymm)
 
 
-def _apply_lab(db: Session, existing: list[OverseasLab], row: LabIn, sort_order: int, yyyymm: int) -> None:
-    """연구소 하나를 그 달 값으로 저장한다(새로 만들거나 · 고치거나 · 지운 것을 되살리거나)."""
-    memo = row.memo if row.memo is not None else (existing[0].memo if existing else "")
-    after = {
-        "name": row.name, "currency": row.currency, "is_active": row.is_active, "sort_order": sort_order,
-        "country": existing[0].country if existing else "", "memo": memo or "", "is_deleted": False,
-    }
-    if not existing:
-        # 새로 만든 연구소는 "그 전에는 없던 것"으로 고정한다 — 안 그러면 지난 달 조회 · 집계에
-        # 방금 만든 연구소가 끼어든다.
-        record_lab_revision(db, row.lab_code, {**after, "is_deleted": True}, after, yyyymm)
-        db.add(
-            OverseasLab(
-                pk=row.lab_code, lab_code=row.lab_code, part_code=None, name=row.name, country="",
-                sort_order=sort_order, currency=row.currency, is_active=row.is_active, memo=memo or "",
-            )
+def _apply_lab(
+    db: Session, parts: list[OverseasLab], at: dict[str, LabView], row: LabIn, sort_order: int, yyyymm: int
+) -> None:
+    """연구소 하나를 그 달 값으로 저장한다(새로 만들거나 · 고치거나 · 지운 것을 되살리거나).
+
+    parts는 그 lab_code의 식별 행, at은 그 달 값(삭제된 연구소 포함)이다. 새 연구소는 그 달에 첫 이력이
+    생기므로 지난 달 조회 · 집계에는 나오지 않는다. 화면이 준 이름은 연구소명이다 — SARC처럼 파트가 여러 개면
+    파트 전부의 연구소명을 바꾼다(통화 · 순서 · 메모도 파트 전부에 같이 넣는다). 파트명 · 사용 여부는 파트마다
+    다르다(_part_names · _part_flags). 파트가 없는 연구소는 이력의 name 칸이 연구소명이다."""
+    if not parts:
+        lab = OverseasLab(pk=row.lab_code, lab_code=row.lab_code, part_code=None)
+        db.add(lab)
+        db.flush()
+        parts = [lab]
+    added = _new_part_labs(db, parts, row)
+    parts = parts + [lab for lab, _ in added]
+    names = _part_names(db, parts, at, row, {lab.pk: q.name.strip() for lab, q in added})
+    active = _part_flags(parts, at, row, {lab.pk: q.is_active for lab, q in added})
+    for lab in parts:
+        now = at.get(lab.pk)
+        memo = row.memo if row.memo is not None else (now.memo if now else "")
+        save_lab_revision(
+            db,
+            lab.pk,
+            {
+                "lab_name": row.name,
+                "name": names.get(lab.pk, row.name),
+                "currency": row.currency,
+                "is_active": active[lab.pk],
+                "sort_order": sort_order,
+                "memo": memo or "",
+                "is_deleted": False,
+            },
+            yyyymm,
         )
-        return
-    record_lab_revision(db, row.lab_code, lab_attrs(existing), after, yyyymm)
-    # SARC처럼 lab_code 하나에 파트(pk)가 여러 개면 이름은 파트별로 다르므로
-    # 화면에서 준 단일 이름으로 덮어쓰지 않는다(통화·사용여부·순서·메모만 공통 적용).
-    for lab in existing:
-        lab.currency = row.currency
-        lab.is_active = row.is_active
-        lab.sort_order = sort_order
-        lab.memo = memo or ""
-        lab.is_deleted = False
-        if len(existing) == 1:
-            lab.name = row.name
+
+
+def _is_part(lab: OverseasLab) -> bool:
+    return bool(lab.part_code) and lab.part_code.upper() != "TOTAL"
+
+
+_SHEET_BAD = re.compile(r"[:\\/?*\[\]]")
+
+
+def _part_names(
+    db: Session, parts: list[OverseasLab], at: dict[str, LabView], row: LabIn, new: dict[str, str]
+) -> dict[str, str]:
+    """pk별 이력 name 칸. 새 파트는 받은 파트명, 있는 파트는 고친 파트명(없으면 지금 이름), 합계 시트(TOTAL)는 지금 이름("총계").
+    파트명이 곧 업로드 양식의 파트 비용 시트명이라 엑셀 시트명 규칙(31자 · : \\ / ? * [ ] 금지)을 지키고, 한 연구소
+    안에서 · 다른 시트명(Format · Analysis …)과 겹치지 않아야 한다 — 겹치면 업로드할 때 시트를 가릴 수 없다."""
+    edit = row.part_names or {}
+    out: dict[str, str] = {}
+    for lab in parts:
+        now = at.get(lab.pk)
+        if not lab.part_code:
+            continue
+        if not _is_part(lab):
+            out[lab.pk] = now.part_name if now and now.part_name else "총계"
+            continue
+        if lab.pk in new:
+            out[lab.pk] = new[lab.pk]
+        elif lab.part_code in edit:
+            out[lab.pk] = edit[lab.part_code].strip()
+        else:
+            out[lab.pk] = now.part_name if now and now.part_name else lab.part_code
+    reserved = {
+        (c or "").strip().upper()
+        for c in db.scalars(select(CommonCode.description).where(CommonCode.group_code == CodeGroup.OVERSEAS_SHEET_TYPE.value))
+    } | {"TOTAL", "총계"}
+    seen: set[str] = set()
+    for lab in parts:
+        if not _is_part(lab):
+            continue
+        nm = out[lab.pk]
+        if not nm:
+            raise HTTPException(400, f"'{row.name}'에 파트명이 비어 있는 파트가 있습니다.")
+        if len(nm) > 31 or _SHEET_BAD.search(nm):
+            raise HTTPException(400, f"파트명 '{nm}'은 엑셀 시트명으로 쓸 수 없습니다(31자 이내, : \\ / ? * [ ] 제외).")
+        if nm.upper() in reserved:
+            raise HTTPException(400, f"파트명 '{nm}'은 다른 시트 이름과 겹칩니다.")
+        # 다른 파트의 코드와 같은 이름도 막는다 — 업로드는 시트명을 파트명 · 파트코드 둘 다로 찾아서(옛 양식은 코드가 시트명),
+        # 같으면 어느 파트 시트인지 가릴 수 없다.
+        if any(_is_part(o) and o.pk != lab.pk and o.part_code.upper() == nm.upper() for o in parts):
+            raise HTTPException(400, f"파트명 '{nm}'은 다른 파트의 코드와 같아 쓸 수 없습니다.")
+        if nm.upper() in seen:
+            raise HTTPException(400, f"'{row.name}'에 파트명 '{nm}'이 두 번 있습니다.")
+        seen.add(nm.upper())
+    return out
+
+
+def _part_flags(
+    parts: list[OverseasLab], at: dict[str, LabView], row: LabIn, new: dict[str, bool]
+) -> dict[str, bool]:
+    """pk별 사용 여부. 연구소가 꺼져 있으면 전부 끔. 합계 시트(TOTAL)는 연구소 사용 여부를 따른다 — 합계는 켜진
+    파트만 더한다(services/total_sheet.part_pks). 켜진 연구소에 켜진 파트가 하나도 없으면 막는다(그 연구소는 집계할
+    값이 없는데 목록에는 "사용"으로 보인다)."""
+    real = [lab for lab in parts if _is_part(lab)]
+    out = {lab.pk: row.is_active for lab in parts}
+    if not real or not row.is_active:
+        return out
+    if row.part_active is not None:
+        for lab in real:
+            out[lab.pk] = bool(row.part_active.get(lab.part_code, True))
+    else:
+        now = {lab.pk: (at[lab.pk].is_active if lab.pk in at else True) for lab in real}
+        if any(now.values()):
+            out.update(now)
+    out.update(new)
+    if not any(out[lab.pk] for lab in real):
+        raise HTTPException(400, f"'{row.name}'에 사용하는 파트가 하나 이상 있어야 합니다 — 연구소를 빼려면 연구소 사용 여부를 끄세요.")
+    return out
+
+
+def _new_lab_code(db: Session) -> str:
+    """새 연구소 코드 — 이름과 상관없는 번호(LAB21). 연구소명은 고칠 수 있어서, 이름에서 코드를 만들면 이름을 고친 뒤
+    코드만 옛 이름으로 남아 둘이 어긋나 보인다. 번호는 처음부터 이름이 아니니 어긋날 것이 없다."""
+    taken = set(db.scalars(select(OverseasLab.lab_code)))
+    n = (db.scalar(select(func.max(OverseasLab.id))) or 0) + 1
+    while f"LAB{n}" in taken:
+        n += 1
+    return f"LAB{n}"
+
+
+def _new_part_labs(db: Session, parts: list[OverseasLab], row: LabIn) -> list[tuple[OverseasLab, "NewPartIn"]]:
+    """row.new_parts의 파트 식별 행(SARC:P1)을 만든다. 파트코드는 그 연구소 안의 다음 번호(P1 · P2 …)다 — 이름에서
+    만들지 않는다(파트명은 고칠 수 있다). 파트가 이미 나뉜 연구소에만 붙인다 — 파트가 없는 연구소의 비용은 연구소
+    pk(DSRA) 자리에 저장돼 있어서, 파트를 붙이면 그 금액이 어느 파트 것인지 정할 수 없다. 업로드 양식의 파트 비용
+    시트는 이 목록에서 만들어지므로(화면 ovWantSheets) 여기서 행을 넣으면 양식에 시트가 같이 생긴다."""
+    if not row.new_parts:
+        return []
+    have = {(lab.part_code or "").upper() for lab in parts}
+    if not any(code and code != "TOTAL" for code in have):
+        raise HTTPException(400, f"'{row.name}'는 파트가 나뉜 연구소가 아니라 파트를 추가할 수 없습니다.")
+    out: list[tuple[OverseasLab, NewPartIn]] = []
+    n = 1
+    for q in row.new_parts:
+        while f"P{n}" in have:
+            n += 1
+        code = f"P{n}"
+        lab = OverseasLab(pk=f"{row.lab_code}:{code}", lab_code=row.lab_code, part_code=code)
+        db.add(lab)
+        have.add(code)
+        out.append((lab, q))
+    db.flush()
+    return out
+
+
+def _labs_by_code(db: Session) -> dict[str, list[OverseasLab]]:
+    out: dict[str, list[OverseasLab]] = {}
+    for lab in all_labs(db):
+        out.setdefault(lab.lab_code, []).append(lab)
+    return out
 
 
 @router.put("/overseas/labs", response_model=list[LabOut])
 def save_labs(body: list[LabIn], db: Session = Depends(get_db)) -> list[LabOut]:
     """연구소 기준정보 편집 화면(ovLabPage)의 "저장" — 화면에 보이는 전체 목록을 통째로 받아
-    저장하고, 목록에서 빠진 lab_code는 삭제한다(행은 남기고 그 달부터 삭제 이력).
+    저장하고, 목록에서 빠진 lab_code는 삭제한다(그 달부터 삭제 이력).
 
     지금 편성 기준월에만 저장된다 — 같은 달에 또 저장하면 그 달 값을 덮고(월 단위 최종값), 지난 달은
     조회 전용이다."""
     yyyymm = edit_month(db)
-    for row in body:
-        edit_month(db, row.effective_from)  # 지난 달을 가리키면 400
-    by_code: dict[str, list[OverseasLab]] = {}
-    for lab in all_labs(db, include_deleted=True):
-        by_code.setdefault(lab.lab_code, []).append(lab)
+    at = {lab.pk: lab for lab in lab_views(db, yyyymm, include_deleted=True)}
+    by_code = _labs_by_code(db)
 
+    for row in body:
+        if not row.lab_code:
+            row.lab_code = _new_lab_code(db)
+            by_code[row.lab_code] = []
     submitted_codes = {row.lab_code for row in body}
-    for lab_code, rows in by_code.items():
-        if lab_code not in submitted_codes and not rows[0].is_deleted:
-            _soft_delete_lab(db, rows, yyyymm)
+    for lab_code, parts in by_code.items():
+        live = [at[p.pk] for p in parts if p.pk in at and not at[p.pk].is_deleted]
+        if lab_code not in submitted_codes and live:
+            _soft_delete_lab(db, live, yyyymm)
 
     for order, row in enumerate(body):
-        _apply_lab(db, by_code.get(row.lab_code, []), row, order * 10, yyyymm)
+        _apply_lab(db, by_code.get(row.lab_code, []), at, row, order * 10, yyyymm)
 
     try:
         db.commit()
     except IntegrityError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"저장 실패 (제약조건 위반): {e.orig}") from e
-    return [_lab_out(lab) for lab in sorted(all_labs(db), key=lambda lab: (lab.sort_order, lab.pk))]
+    return [_lab_out(lab) for lab in lab_views(db, yyyymm)]
 
 
 @router.put("/overseas/labs/one", response_model=LabOneOut)
@@ -804,13 +824,17 @@ def upsert_lab(body: LabIn, db: Session = Depends(get_db)) -> LabOneOut:
     삭제됨) 대신 반드시 이걸 써라. 화면에 보이는 "연구소 기준정보 편집" 그리드(ovLabPage)의 저장만
     예외적으로 `PUT /overseas/labs`를 그대로 쓴다 — 그 화면은 "그리드에서 지운 행 = 삭제"라는 동작이
     필요하기 때문이다. 지금 편성 기준월에만 저장된다(save_labs와 같은 규칙)."""
-    yyyymm = edit_month(db, body.effective_from)
-    existing = list(db.scalars(select(OverseasLab).where(OverseasLab.lab_code == body.lab_code)))
-    if existing and not existing[0].is_deleted:
-        sort_order = existing[0].sort_order  # 순서는 이 API로 바꾸지 않는다
+    yyyymm = edit_month(db)
+    at = {lab.pk: lab for lab in lab_views(db, yyyymm, include_deleted=True)}
+    if not body.lab_code:
+        body.lab_code = _new_lab_code(db)
+    parts = _labs_by_code(db).get(body.lab_code, [])
+    live = [at[p.pk] for p in parts if p.pk in at and not at[p.pk].is_deleted]
+    if live:
+        sort_order = live[0].sort_order  # 순서는 이 API로 바꾸지 않는다
     else:
-        sort_order = (db.scalar(select(func.max(OverseasLab.sort_order))) or 0) + 10
-    _apply_lab(db, existing, body, sort_order, yyyymm)
+        sort_order = max((lab.sort_order for lab in at.values()), default=0) + 10
+    _apply_lab(db, parts, at, body, sort_order, yyyymm)
 
     try:
         db.commit()
@@ -818,29 +842,48 @@ def upsert_lab(body: LabIn, db: Session = Depends(get_db)) -> LabOneOut:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"저장 실패 (제약조건 위반): {e.orig}") from e
 
-    lab = db.scalars(select(OverseasLab).where(OverseasLab.lab_code == body.lab_code)).first()
+    lab = next(lab for lab in lab_views(db, yyyymm) if lab.lab_code == body.lab_code)
     return LabOneOut(
         **_lab_out(lab).model_dump(),
         # 통화는 환율표와 따로 관리돼서, 환율 없는 통화를 잡아도 아무도 안 막는다 — 저장은 그대로
         # 하되(사용자가 환율보다 연구소를 먼저 등록할 수 있다) 환산이 안 된다는 사실을 같이 돌려준다.
-        fx_warning=lab_currency_warning(db, lab.currency, _ym_text(yyyymm)),
+        fx_warning=lab_currency_warning(db, lab.currency, yyyymm),
     )
 
 
 @router.delete("/overseas/labs/one")
 def delete_lab(lab_code: str, db: Session = Depends(get_db)) -> dict[str, str]:
-    """연구소 하나(lab_code, 파트가 있으면 그 파트들 전부)를 지금 편성 기준월부터 삭제한다. 행은 남는다 —
-    지난 달 기준정보를 조회하면 삭제 전 값이 나온다. cost_entries 등에 남은 데이터는 그대로고 집계에서만 빠진다."""
+    """연구소 하나(lab_code, 파트가 있으면 그 파트들 전부)를 지금 편성 기준월부터 삭제한다. 지난 달
+    기준정보를 조회하면 삭제 전 값이 나온다. cost_entries 등에 남은 데이터는 그대로고 집계에서만 빠진다."""
     yyyymm = edit_month(db)
-    rows = list(db.scalars(select(OverseasLab).where(OverseasLab.lab_code == lab_code, OverseasLab.is_deleted.is_(False))))
-    if rows:
-        _soft_delete_lab(db, rows, yyyymm)
+    live = [lab for lab in lab_views(db, yyyymm) if lab.lab_code == lab_code]
+    if live:
+        _soft_delete_lab(db, live, yyyymm)
         db.commit()
     return {"status": "ok"}
 
 
+@router.delete("/overseas/labs/part")
+def delete_lab_part(pk: str, db: Session = Depends(get_db)) -> dict[str, str]:
+    """파트 하나(SARC:TEST 같은 pk)를 지금 편성 기준월부터 뺀다 — [업로드 양식 관리]에서 파트 시트를 지울 때 쓴다.
+    지난 달 기준정보 · 올린 값은 그대로다. 총계(TOTAL)는 지울 수 없고, 파트가 하나만 남으면 더 지울 수 없다."""
+    yyyymm = edit_month(db)
+    live = lab_views(db, yyyymm)
+    me = next((v for v in live if v.pk == pk), None)
+    if me is None or not me.part_code:
+        raise HTTPException(404, f"{pk}: 이 달에 있는 파트가 아닙니다.")
+    if me.part_code.upper() == "TOTAL":
+        raise HTTPException(400, "총계 시트는 지울 수 없습니다 — 파트 합으로 만들어집니다.")
+    rest = [v for v in live if v.lab_code == me.lab_code and v.part_code and v.part_code.upper() != "TOTAL" and v.pk != pk]
+    if not rest:
+        raise HTTPException(400, f"{me.lab_name}에 파트가 하나만 남아 지울 수 없습니다.")
+    _soft_delete_lab(db, [me], yyyymm)
+    db.commit()
+    return {"status": "ok"}
+
+
 @router.get("/overseas/ref-month", response_model=RefMonthOut)
-def get_ref_month(as_of: str | None = None, db: Session = Depends(get_db)) -> RefMonthOut:
+def get_ref_month(as_of: int | None = None, db: Session = Depends(get_db)) -> RefMonthOut:
     """기준정보 화면 년/월 필터의 달이 고칠 수 있는 달인가. 지금 편성 기준월만 업로드 · 수정할 수 있고
     지난 달은 조회 전용이다(같은 달 여러 번 저장 = 마지막 값)."""
     cur = current_basis_yyyymm(db)
@@ -858,7 +901,7 @@ def get_ref_month(as_of: str | None = None, db: Session = Depends(get_db)) -> Re
 
 @router.get("/overseas/lab-sheets", response_model=list[LabSheetOut])
 def list_lab_sheets(lab_code: str | None = None, db: Session = Depends(get_db)) -> list[LabSheetOut]:
-    """연구소(lab_code)별 워크북 시트 구성(비용|증감분석|외주용역업체). 연구소마다 시트 수가
+    """연구소(lab_code)별 워크북 시트 구성(비용|증감분석|외주용역비 내역). 연구소마다 시트 수가
     다를 수 있어(SARC+ACL은 비용만) overseas_lab_sheets에 행으로 저장돼 있고, 시트명은
     common_codes(group_code='OVERSEAS_SHEET_TYPE')에서 가져온다."""
     names = {
@@ -911,7 +954,7 @@ def delete_lab_sheet(lab_code: str, sheet_key: str, db: Session = Depends(get_db
 @router.get("/overseas/cost-entries", response_model=list[CostEntryOut])
 def list_cost_entries(
     yyyymm: int,
-    version: str | None = None,
+    version_type: str | None = None,
     lab_pk: str | None = None,
     category_key: str | None = None,
     db: Session = Depends(get_db),
@@ -920,8 +963,8 @@ def list_cost_entries(
     기본 12건(1~12월)이지만, 다음 연도치까지 저장돼 있으면 month가 13 이상(13=2년차 1월…)까지
     이어지고 year도 그만큼 넘어간다(기간을 12개월 너머로 늘려 받을 때 쓰는 확장 지점)."""
     stmt = select(CostEntry).where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == yyyymm)
-    if version:
-        stmt = stmt.where(CostEntry.version == check_version(version))
+    if version_type:
+        stmt = stmt.where(CostEntry.version_type == check_version_type(version_type))
     if lab_pk:
         stmt = stmt.where(CostEntry.scope_code == check_lab_pk(db, lab_pk))
     if category_key:
@@ -937,7 +980,7 @@ def list_cost_entries(
         for i, amount in enumerate(months):
             out.append(
                 CostEntryOut(
-                    lab_pk=entry.scope_code, version=entry.version, category_key=entry.category_code,
+                    lab_pk=entry.scope_code, version_type=entry.version_type, category_key=entry.category_code,
                     yyyymm=entry.yyyymm, year=base_year + i // 12, month=i + 1, amount=amount,
                 )
             )
@@ -947,10 +990,12 @@ def list_cost_entries(
 @router.put("/overseas/cost-entries", response_model=CostEntryOut)
 def upsert_cost_entry(body: CostEntryIn, db: Session = Depends(get_db)) -> CostEntryOut:
     check_lab_pk(db, body.lab_pk)
-    check_version(body.version)
-    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_not_total(db, body.lab_pk)
+    check_version_type(body.version_type)
+    check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     check_category(db, body.category_key)
-    entry_id = get_or_create_entry(db, body.lab_pk, body.version, body.category_key, body.yyyymm)
+    follow_snap = scenario_follow.snapshot(db, [(body.yyyymm, body.version_type)])
+    entry_id = get_or_create_entry(db, body.lab_pk, body.version_type, body.category_key, body.yyyymm)
     base_year = ym_year(body.yyyymm)
     year, period = base_year + (body.month - 1) // 12, (body.month - 1) % 12 + 1
     stmt = pg_insert(CostEntryDetail).values(
@@ -961,114 +1006,10 @@ def upsert_cost_entry(body: CostEntryIn, db: Session = Depends(get_db)) -> CostE
         set_={"amount": stmt.excluded.amount, "updated_at": datetime.now(timezone.utc)},
     )
     db.execute(stmt)
+    sync_for_pk(db, body.lab_pk, body.yyyymm, body.version_type)
+    scenario_follow.follow(db, follow_snap)
     db.commit()
-    return CostEntryOut(lab_pk=body.lab_pk, version=body.version, category_key=body.category_key, yyyymm=body.yyyymm, year=year, month=body.month, amount=body.amount)
-
-
-@router.get("/overseas/uploads", response_model=list[UploadOut])
-def list_uploads(
-    yyyymm: int | None = None,
-    version: str | None = None,
-    lab_pk: str | None = None,
-    db: Session = Depends(get_db),
-) -> list[UploadOut]:
-    stmt = select(Upload).where(Upload.account_key == ACCOUNT_KEY).order_by(Upload.uploaded_at.desc())
-    if yyyymm:
-        stmt = stmt.where(Upload.yyyymm == yyyymm)
-    if version:
-        stmt = stmt.where(Upload.version == version)
-    if lab_pk:
-        stmt = stmt.where(Upload.scope_key == check_lab_pk(db, lab_pk))
-    return [
-        UploadOut(
-            lab_pk=u.scope_key, version=u.version, yyyymm=u.yyyymm, filename=u.filename,
-            uploaded_at=u.uploaded_at, s3_key=u.s3_key,
-        )
-        for u in db.scalars(stmt)
-    ]
-
-
-@router.post("/overseas/uploads", response_model=UploadOut)
-def record_upload(body: UploadIn, db: Session = Depends(get_db)) -> UploadOut:
-    check_lab_pk(db, body.lab_pk)
-    rev = body.version or next_revision(db, body.lab_pk, body.yyyymm)
-    up = Upload(
-        account_key=ACCOUNT_KEY, scope_key=body.lab_pk, yyyymm=body.yyyymm, version=rev, filename=body.filename
-    )
-    db.add(up)
-    db.commit()
-    db.refresh(up)
-    return UploadOut(lab_pk=body.lab_pk, version=rev, yyyymm=body.yyyymm, filename=body.filename, uploaded_at=up.uploaded_at)
-
-
-@router.post("/overseas/uploads/file", response_model=UploadOut)
-async def upload_raw_file(
-    lab_pk: str = Form(...),
-    yyyymm: int | None = Form(None),
-    version: str = Form(""),
-    client_token: str = Form("", alias="state_token"),
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db),
-) -> UploadOut:
-    """프론트가 엑셀을 파싱해 /overseas/state로 숫자만 보내는 것과 별개로, 원본 바이트를 그대로
-    보관한다(S3 설정이 있으면 S3, 없으면 로컬 폴더 — storage.upload_bytes 참고). 값이 틀어졌을 때
-    되돌릴 유일한 근거이고, 양식이 바뀐 뒤 과거 파일을 그때 양식으로 다시 읽을 때도 필요하다.
-    보관에 실패해도 s3_key만 NULL로 남을 뿐 업로드 이력 자체는 기록된다 — 이 엔드포인트가 막혀도
-    /overseas/state 저장 흐름(파싱 결과)에는 영향이 없다."""
-    check_lab_pk(db, lab_pk)
-    data = await file.read()
-    # 파일명은 사용자가 준 값이라 경로 구분자나 ".."가 섞일 수 있다 — 보관 키에 그대로 쓰면 폴더
-    # 밖을 가리킬 수 있어 마지막 경로 조각만 남기고 위험한 문자를 지운다(로컬 보관 시 특히 중요).
-    safe_name = re.sub(r"[^\w.\-]", "_", Path(file.filename or "upload").name) or "upload"
-    # 보관 경로도 달 밑으로 둔다 — 자리 이름(cur)으로 나누면 같은 폴더에 서로 다른 달 파일이 섞인다.
-    rev = version or next_revision(db, lab_pk, yyyymm)
-    key = (
-        f"overseas/{lab_pk}/{yyyymm or 'plan'}/{rev or 'v1'}/"
-        f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}_{uuid.uuid4().hex[:8]}_{safe_name}"
-    )
-    s3_key = upload_bytes(data, key, content_type=file.content_type)
-    # 보관도 uploads 행을 추가해 동시 편집 지문을 움직인다. 화면 지문이 보관 직전과 같았을 때만
-    # 새 지문을 돌려준다 — 409는 내지 않는다(UploadOut.state_token 주석).
-    token_was_fresh = bool(client_token) and client_token == state_token(db)
-    up = Upload(
-        account_key=ACCOUNT_KEY, scope_key=lab_pk, yyyymm=yyyymm, version=rev,
-        filename=file.filename, s3_key=s3_key,
-    )
-    db.add(up)
-    db.commit()
-    db.refresh(up)
-    return UploadOut(
-        lab_pk=lab_pk, version=rev, yyyymm=yyyymm, filename=file.filename,
-        uploaded_at=up.uploaded_at, s3_key=up.s3_key,
-        state_token=state_token(db) if token_was_fresh else None,
-    )
-
-
-@router.get("/overseas/notes", response_model=list[NoteOut])
-def list_notes(
-    base_version: str | None = None,
-    period: str | None = None,
-    lab_scope: str | None = None,
-    db: Session = Depends(get_db),
-) -> list[NoteOut]:
-    stmt = select(Note).where(Note.account_key == ACCOUNT_KEY)
-    if base_version:
-        stmt = stmt.where(Note.base_version == base_version)
-    if period:
-        stmt = stmt.where(Note.period == period)
-    if lab_scope:
-        stmt = stmt.where(Note.scope == lab_scope)
-    return [
-        NoteOut(base_version=n.base_version, period=n.period, lab_scope=n.scope, category_key=n.category_key, note_text=n.note_text)
-        for n in db.scalars(stmt)
-    ]
-
-
-@router.put("/overseas/notes", response_model=NoteOut)
-def upsert_note(body: NoteIn, db: Session = Depends(get_db)) -> NoteOut:
-    upsert_note_row(db, body.base_version, body.period, body.lab_scope, body.category_key, body.note_text)
-    db.commit()
-    return NoteOut(**body.model_dump())
+    return CostEntryOut(lab_pk=body.lab_pk, version_type=body.version_type, category_key=body.category_key, yyyymm=body.yyyymm, year=year, month=body.month, amount=body.amount)
 
 
 # ---------- 증감사유 번역 (영문 회신 → 보고용 한국어) ----------
@@ -1171,13 +1112,43 @@ def list_anomaly_rule_history(limit: int = 50, db: Session = Depends(get_db)) ->
 def scan_anomalies(body: AnomalyScanIn, db: Session = Depends(get_db)) -> AnomalyScanResult:
     """업로드 값(또는 이미 저장된 값)을 기준에 걸어 본다. 반영을 막지 않고 목록만 돌려준다.
     vals(반영 전 파일 값)를 보냈으면 미리보기 표 17칸도 같이 계산해 준다(services/preview.py)."""
-    from app.accounts.overseas.services.preview import preview_extra, preview_table
+    from app.accounts.overseas.services.preview import computed_table, preview_extra, preview_table
 
     res = anomaly_rules_service.scan(db, body)
     if body.vals is not None:
         res.preview, res.preview_calc = preview_table(body.vals, body.sums, body.periods)
+        res.preview_computed = computed_table(body.vals)
         res.preview_extra = preview_extra(body.extra_rows)
+        # 총계 시트 대조(파트 합)는 버전의 해 1~12월만 본다 — 다음 해 시트는 저장 뒤 파트 합으로 다시 만든다.
+        if not body.year_offset:
+            _check_total_sheet(db, body, res)
     return res
+
+
+def _check_total_sheet(db: Session, body: AnomalyScanIn, res: AnomalyScanResult) -> None:
+    """총계 시트 카드의 1차 검증 — 업로드한 총계를 파트 합과 맞대 본다. 미리보기 표는 엑셀에 적힌 그대로 두고,
+    다른 칸은 계정마다 한 건(total_mismatch, 칸 = months)으로 알린다. 저장을 막지는 않는다 — 저장은 늘 파트 합이다."""
+    got = check_total_upload(db, body.lab_pk, body.yyyymm, body.version_type, body.vals or {}, body.part_vals)
+    if got is None:
+        return
+    calc, diffs, from_db = got
+    res.total_calc, res.total_from_db = calc, from_db
+    by_key: dict[str, list[tuple[int, float | None, float | None]]] = {}
+    for k, m, f, c in diffs:
+        by_key.setdefault(k, []).append((m, f, c))
+    for k, cells in by_key.items():
+        # 표 칸과 같은 단위로 적는다 — 금액은 K$, 인력은 명(경고 문장의 숫자가 표와 달라 보이면 확인할 수 없다).
+        fmt = lambda v: "빈칸" if v is None else (f"{v:,.1f}명" if k == "hc" else money_k(v))  # noqa: E731
+        res.findings.append(
+            AnomalyFinding(
+                rule="total_mismatch", rule_label="총계 ≠ 파트 합", category_key=k,
+                category_label=CATEGORY_LABELS.get(k, k), months=[m for m, _, _ in cells],
+                message=" · ".join(f"{m}월 업로드 {fmt(f)} ≠ 계산 {fmt(c)}" for m, f, c in cells)
+                + " — 업로드 값이 파트 합과 달라 계산값으로 저장합니다.",
+            )
+        )
+    if by_key:
+        res.counts["total_mismatch"] = len(by_key)
 
 
 # ---------- 집계 파생 행·열의 "다음 버전에도 유지" ----------
@@ -1223,7 +1194,7 @@ def upsert_carry_def(body: CarryDefIn, db: Session = Depends(get_db)) -> list[Ca
 @router.post("/overseas/carry-forward", response_model=CarryForwardResult)
 def carry_forward_defs(body: CarryForwardIn, db: Session = Depends(get_db)) -> CarryForwardResult:
     """유지 승인한 파생 행·열의 정의를 from 버전 → to 버전으로 복제한다(새 버전을 열 때 호출)."""
-    check_version_writable(db, body.to_yyyymm, body.to_version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_version_writable(db, body.to_yyyymm, body.to_version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     return carry_forward(db, body)
 
 
@@ -1247,7 +1218,7 @@ def match_row_labels(body: RowMatchIn, db: Session = Depends(get_db)) -> RowMatc
         return RowMatchResult(items=[])
 
     aliases = alias_rows(db, [row_match.normalize(x) for x in labels])
-    candidates = match_candidates(db, body.yyyymm, body.version)
+    candidates = match_candidates(db, body.yyyymm, body.version_type)
     items: list[RowMatchItem] = []
     for label in labels:
         alias = aliases.get(row_match.normalize(label))
@@ -1356,14 +1327,21 @@ def delete_row_alias(alias_label: str, db: Session = Depends(get_db)) -> dict:
 def merge_rows(body: RowMergeIn, db: Session = Depends(get_db)) -> RowMergeResult:
     """이미 적재된 추가 행의 금액을 다른 행으로 합쳐 옮긴다. 원본 행은 지운다.
     규칙(지나간 칸 금지 · dry_run 기본 · 분기 재계산)은 services/row_merge.py에 있다."""
-    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     return merge_rows_service(db, body)
 
 
 # ---------- 파생 행·열 · 추가 열 ----------
+# 이름이 곧 식별자다 — 행은 이름으로 연구소를 가로질러 같은 줄로 묶이고, 열은 label 자체가 키라 빈 이름은
+# 다른 빈 줄 · 빈 열과 겹친다.
+NO_ROW_NAME = "행 이름을 입력해 주세요 — 이름이 빈 추가 행은 저장할 수 없습니다."
+NO_COL_NAME = "열 이름을 입력해 주세요 — 이름이 빈 추가 열은 저장할 수 없습니다."
+
 @router.put("/overseas/extra-rows", response_model=ExtraRowOut)
 def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRowOut:
     check_state_token(db, body.state_token)
+    if not body.label.strip():
+        raise HTTPException(status_code=400, detail=NO_ROW_NAME)
     # 파생 행은 월별 값을 저장하지 않고 계산식만 저장한다 — 원본이 업로드로 바뀌면 파생값도 자동으로
     # 따라 바뀌어야 하므로, 조회할 때마다 계산식을 다시 평가한다(저장된 숫자는 금방 낡기 때문).
     formula = None
@@ -1372,15 +1350,17 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
     # 전체 합산 범위(ALL)는 집계 화면의 파생 행 전용이다 — 원시 행(연구소가 실제로 보고한 값)은
     # 반드시 실재하는 연구소에 붙어야 하므로 ALL을 받지 않는다.
     check_lab_pk(db, body.lab_pk, allow_all=body.is_derived)
-    check_version(body.version)
-    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    if not body.is_derived:
+        check_not_total(db, body.lab_pk)  # 총계 시트의 값은 파트 합으로만 만든다(services/total_sheet.py)
+    check_version_type(body.version_type)
+    check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     # row_key가 하필 고정 계정 code(예: "sal")와 같으면 get_or_create_entry가 그 업로드된 실제
     # 행을 "찾아서" 돌려주고, 아래 update가 그 label·월별 값을 custom row 내용으로 덮어써 버린다 —
     # 업로드 데이터가 조용히 사라지는 사고를 막기 위해 미리 막는다(label이 NULL인 기존 행 = 업로드행).
     existing = db.scalar(
         select(CostEntry).where(
             CostEntry.account_key == ACCOUNT_KEY, CostEntry.scope_code == body.lab_pk,
-            CostEntry.version == body.version, CostEntry.category_code == body.row_key,
+            CostEntry.version_type == body.version_type, CostEntry.category_code == body.row_key,
             CostEntry.yyyymm == body.yyyymm,
         )
     )
@@ -1391,6 +1371,7 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
         )
     if body.source == "chat":
         block_duplicate_label(db, body, existing)
+    follow_snap = None if body.is_derived else scenario_follow.snapshot(db, [(body.yyyymm, body.version_type)])
     # anchor_key는 **고정 계정 코드**(또는 합산 제외)만 받는다. 다른 추가 행의 row_key 같은 값은
     # 자리로 쓸 수 없어 화면도 집계도 조용히 기타경비로 떨어뜨리는데, 보낸 쪽은 "그 항목 밑에
     # 넣었다"고 믿는다 — 금액이 아니라 자리가 틀리는 형태라 숫자만 봐서는 못 알아챈다.
@@ -1422,7 +1403,7 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
             "같이 보내세요 — v를 빼는 건 이미 있는 행의 자리·이름만 고칠 때만 쓸 수 있습니다."
         )
         raise HTTPException(status_code=400, detail=detail)
-    entry_id = get_or_create_entry(db, body.lab_pk, body.version, body.row_key, body.yyyymm)
+    entry_id = get_or_create_entry(db, body.lab_pk, body.version_type, body.row_key, body.yyyymm)
     db.execute(
         update(CostEntry).where(CostEntry.id == entry_id)
         .values(
@@ -1465,6 +1446,9 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
         ]
         if period_values:
             db.execute(pg_insert(CostEntryDetail).values(period_values))
+    if not body.is_derived:
+        sync_for_pk(db, body.lab_pk, body.yyyymm, body.version_type)
+        scenario_follow.follow(db, follow_snap)
     db.commit()
 
     result = ExtraRowOut(**body.model_dump())
@@ -1481,14 +1465,14 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
         # 저장 직후 다시 조회하지 않고도 "인건비 1,000 ÷ 인력 10 = 100"을 보여줄 수 있게.
         result.formula = formula
         result.v, result.basis = eval_row_formula(
-            months_by_category(db, body.lab_pk, body.version, body.yyyymm), formula
+            months_by_category(db, body.lab_pk, body.version_type, body.yyyymm), formula
         )
     return result
 
 
 @router.delete("/overseas/extra-rows")
 def delete_extra_row(
-    lab_pk: str, version: str, row_key: str, yyyymm: int, step: str | None = None,
+    lab_pk: str, version_type: str, row_key: str, yyyymm: int, step: str | None = None,
     confirmed: bool = False,
     client_token: str | None = Query(None, alias="state_token"),
     db: Session = Depends(get_db),
@@ -1504,13 +1488,13 @@ def delete_extra_row(
     낡은 채 남지 않게 한다(다른 사람 저장이 끼었으면 새 지문을 안 주고, 다음 전체 저장의 409가
     그 사실을 알린다)."""
     check_lab_pk(db, lab_pk, allow_all=True)
-    check_version(version)
-    check_version_writable(db, yyyymm, version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_version_type(version_type)
+    check_version_writable(db, yyyymm, version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     target = db.scalar(
         select(CostEntry).where(
             CostEntry.account_key == ACCOUNT_KEY,
             CostEntry.scope_code == lab_pk,
-            CostEntry.version == version,
+            CostEntry.version_type == version_type,
             CostEntry.category_code == row_key,
             CostEntry.yyyymm == yyyymm,
             CostEntry.label.is_not(None),
@@ -1519,8 +1503,14 @@ def delete_extra_row(
     if target is None:
         return {"status": "ok"}  # 이미 없음 — 멱등하게 성공으로 둔다
     check_delete_step(step, target.is_derived, "행", confirmed)
+    if not target.is_derived:
+        check_not_total(db, lab_pk)
     token_was_fresh = bool(client_token) and client_token == state_token(db)
+    follow_snap = None if target.is_derived else scenario_follow.snapshot(db, [(yyyymm, version_type)])
     db.execute(delete(CostEntry).where(CostEntry.id == target.id))
+    if not target.is_derived:
+        sync_for_pk(db, lab_pk, yyyymm, version_type)
+        scenario_follow.follow(db, follow_snap)
     db.commit()
     return {"status": "ok", "state_token": state_token(db) if token_was_fresh else None}
 
@@ -1539,17 +1529,17 @@ COL_FMTS = ("raw", "pct_ratio", "pct_plain")
 
 @router.get("/overseas/extra-cols", response_model=list[ExtraColOut])
 def list_extra_cols(
-    yyyymm: int, version: str | None = None, lab_pk: str | None = None, db: Session = Depends(get_db)
+    yyyymm: int, version_type: str | None = None, lab_pk: str | None = None, db: Session = Depends(get_db)
 ) -> list[ExtraColOut]:
     stmt = select(ExtraCol).where(ExtraCol.account_key == ACCOUNT_KEY, ExtraCol.yyyymm == yyyymm)
-    if version:
-        stmt = stmt.where(ExtraCol.version == check_version(version))
+    if version_type:
+        stmt = stmt.where(ExtraCol.version_type == check_version_type(version_type))
     if lab_pk:
         # 집계 화면은 전체 합산 범위(ALL)로도 조회한다 — 그 범위에 열은 없어서 빈 목록이 맞는 답이다.
         stmt = stmt.where(ExtraCol.scope_key == check_lab_pk(db, lab_pk, allow_all=True))
     return [
         ExtraColOut(
-            lab_pk=c.scope_key, version=c.version, yyyymm=c.yyyymm, label=c.label,
+            lab_pk=c.scope_key, version_type=c.version_type, yyyymm=c.yyyymm, label=c.label,
             is_derived=c.is_derived, formula=c.formula, fmt=c.fmt,
         )
         for c in db.scalars(stmt)
@@ -1562,18 +1552,20 @@ def upsert_extra_col(body: ExtraColIn, db: Session = Depends(get_db)) -> ExtraCo
     파생 열은 칸 값 없이 이 등록만으로 끝난다(값은 계산식으로 매번 계산되므로)."""
     # 집계 화면의 파생 열은 연구소 하나가 아니라 전체 합산 범위(ALL)에 붙는다 — 행과 같은 규칙.
     # 원시 열(사람이 칸마다 값을 넣는 열)은 반드시 실재하는 연구소에 붙어야 하므로 ALL을 받지 않는다.
+    if not body.label.strip():
+        raise HTTPException(status_code=400, detail=NO_COL_NAME)
     check_lab_pk(db, body.lab_pk, allow_all=body.is_derived)
-    check_version(body.version)
-    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_version_type(body.version_type)
+    check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     formula = check_col_formula(body.formula) if body.is_derived else None
     if body.fmt not in COL_FMTS:
         raise HTTPException(400, f"표시 형식은 {' | '.join(COL_FMTS)}만 쓸 수 있다.")
     stmt = pg_insert(ExtraCol).values(
-        account_key=ACCOUNT_KEY, scope_key=body.lab_pk, version=body.version, yyyymm=body.yyyymm,
+        account_key=ACCOUNT_KEY, scope_key=body.lab_pk, version_type=body.version_type, yyyymm=body.yyyymm,
         label=body.label, is_derived=body.is_derived, formula=formula, fmt=body.fmt,
     )
     stmt = stmt.on_conflict_do_update(
-        index_elements=["account_key", "scope_key", "version", "yyyymm", "label"],
+        index_elements=["account_key", "scope_key", "version_type", "yyyymm", "label"],
         set_={
             "is_derived": stmt.excluded.is_derived,
             "formula": stmt.excluded.formula,
@@ -1588,11 +1580,11 @@ def upsert_extra_col(body: ExtraColIn, db: Session = Depends(get_db)) -> ExtraCo
 
 @router.get("/overseas/cost-extras", response_model=list[ExtraValueOut])
 def list_cost_extras(
-    yyyymm: int, version: str | None = None, lab_pk: str | None = None, db: Session = Depends(get_db)
+    yyyymm: int, version_type: str | None = None, lab_pk: str | None = None, db: Session = Depends(get_db)
 ) -> list[ExtraValueOut]:
     stmt = select(CostEntry).where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == yyyymm)
-    if version:
-        stmt = stmt.where(CostEntry.version == check_version(version))
+    if version_type:
+        stmt = stmt.where(CostEntry.version_type == check_version_type(version_type))
     if lab_pk:
         stmt = stmt.where(CostEntry.scope_code == check_lab_pk(db, lab_pk, allow_all=True))
     entries = list(db.scalars(stmt))
@@ -1608,7 +1600,7 @@ def list_cost_extras(
         entry = entries_by_id[row.cost_entry_id]
         out.append(
             ExtraValueOut(
-                lab_pk=entry.scope_code, version=entry.version, row_key=entry.category_code, yyyymm=yyyymm,
+                lab_pk=entry.scope_code, version_type=entry.version_type, row_key=entry.category_code, yyyymm=yyyymm,
                 # JSON 타입이 곧 저장된 타입이다(숫자면 number, 문자열이면 text) — 화면은 typeof로
                 # 가른다: 숫자는 계산에 쓰고 글자는 그대로 그린다.
                 label=row.col_name, value=extra_cell_value(row.data_type, row.value, float(row.amount)),
@@ -1620,8 +1612,8 @@ def list_cost_extras(
     col_stmt = select(ExtraCol).where(
         ExtraCol.account_key == ACCOUNT_KEY, ExtraCol.yyyymm == yyyymm, ExtraCol.is_derived.is_(True)
     )
-    if version:
-        col_stmt = col_stmt.where(ExtraCol.version == version)
+    if version_type:
+        col_stmt = col_stmt.where(ExtraCol.version_type == version_type)
     if lab_pk:
         col_stmt = col_stmt.where(ExtraCol.scope_key == lab_pk)
     derived_cols = list(db.scalars(col_stmt))
@@ -1629,15 +1621,15 @@ def list_cost_extras(
         months_by_entry = entry_months_bulk(db, entries)
         entries_by_scope: dict[tuple[str, str], list[CostEntry]] = {}
         for entry in entries:
-            entries_by_scope.setdefault((entry.scope_code, entry.version), []).append(entry)
+            entries_by_scope.setdefault((entry.scope_code, entry.version_type), []).append(entry)
         for col in derived_cols:
             if not col.formula:
                 continue
-            for entry in entries_by_scope.get((col.scope_key, col.version), []):
+            for entry in entries_by_scope.get((col.scope_key, col.version_type), []):
                 value, basis = eval_col_formula(col.formula, [n(v) for v in months_by_entry[entry.id]])
                 out.append(
                     ExtraValueOut(
-                        lab_pk=entry.scope_code, version=entry.version, row_key=entry.category_code,
+                        lab_pk=entry.scope_code, version_type=entry.version_type, row_key=entry.category_code,
                         yyyymm=yyyymm, label=col.label, value=value, basis=basis,
                     )
                 )
@@ -1647,15 +1639,17 @@ def list_cost_extras(
 @router.put("/overseas/cost-extras", response_model=ExtraValueOut)
 def upsert_cost_extra(body: ExtraValueIn, db: Session = Depends(get_db)) -> ExtraValueOut:
     check_state_token(db, body.state_token)
+    if not body.label.strip():
+        raise HTTPException(status_code=400, detail=NO_COL_NAME)
     check_lab_pk(db, body.lab_pk)
-    check_version(body.version)
-    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_version_type(body.version_type)
+    check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     # 칸 값을 넣으면 그 열이 원시 열로 등록돼 있어야 한다(아직 없으면 지금 등록). 파생 열에는 칸 값을
     # 직접 넣을 수 없다 — 계산식 결과와 수동 입력값이 섞이면 어느 쪽이 참인지 알 수 없어진다.
     existing_col = db.scalar(
         select(ExtraCol).where(
             ExtraCol.account_key == ACCOUNT_KEY, ExtraCol.scope_key == body.lab_pk,
-            ExtraCol.version == body.version, ExtraCol.yyyymm == body.yyyymm, ExtraCol.label == body.label,
+            ExtraCol.version_type == body.version_type, ExtraCol.yyyymm == body.yyyymm, ExtraCol.label == body.label,
         )
     )
     if existing_col is not None and existing_col.is_derived:
@@ -1667,12 +1661,12 @@ def upsert_cost_extra(body: ExtraValueIn, db: Session = Depends(get_db)) -> Extr
         db.execute(
             pg_insert(ExtraCol)
             .values(
-                account_key=ACCOUNT_KEY, scope_key=body.lab_pk, version=body.version, yyyymm=body.yyyymm,
+                account_key=ACCOUNT_KEY, scope_key=body.lab_pk, version_type=body.version_type, yyyymm=body.yyyymm,
                 label=body.label, is_derived=False, formula=None,
             )
-            .on_conflict_do_nothing(index_elements=["account_key", "scope_key", "version", "yyyymm", "label"])
+            .on_conflict_do_nothing(index_elements=["account_key", "scope_key", "version_type", "yyyymm", "label"])
         )
-    entry_id = get_or_create_entry(db, body.lab_pk, body.version, body.row_key, body.yyyymm)
+    entry_id = get_or_create_entry(db, body.lab_pk, body.version_type, body.row_key, body.yyyymm)
     # 타입 판정(숫자인가 글자인가)은 classify_extra_value 한 곳에서만 한다 — 원문은 value에
     # 글자 그대로, data_type이 읽는 쪽의 분기 기준이다(models.CostEntryDetail 주석).
     data_type, raw, amount = classify_extra_value(body.value)
@@ -1700,7 +1694,7 @@ def upsert_cost_extra(body: ExtraValueIn, db: Session = Depends(get_db)) -> Extr
 
 @router.delete("/overseas/extra-cols")
 def delete_extra_col(
-    lab_pk: str, version: str, label: str, yyyymm: int, step: str | None = None,
+    lab_pk: str, version_type: str, label: str, yyyymm: int, step: str | None = None,
     confirmed: bool = False,
     client_token: str | None = Query(None, alias="state_token"),
     db: Session = Depends(get_db),
@@ -1709,12 +1703,12 @@ def delete_extra_col(
     step: 지금 보고 있는 화면 단계(취합|집계) — 추가한 단계에서만 지울 수 있게 검사한다.
     state_token은 검사하지 않고 응답에만 쓴다 — delete_extra_row와 같은 이유(409의 뜻이 겹친다)."""
     check_lab_pk(db, lab_pk, allow_all=True)
-    check_version(version)
-    check_version_writable(db, yyyymm, version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_version_type(version_type)
+    check_version_writable(db, yyyymm, version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     target = db.scalar(
         select(ExtraCol).where(
             ExtraCol.account_key == ACCOUNT_KEY, ExtraCol.scope_key == lab_pk,
-            ExtraCol.version == version, ExtraCol.yyyymm == yyyymm, ExtraCol.label == label,
+            ExtraCol.version_type == version_type, ExtraCol.yyyymm == yyyymm, ExtraCol.label == label,
         )
     )
     # 레지스트리가 생기기 전에 만들어졌는데 백필에서 빠진 열(칸 값이 하나도 없던 빈 열)도 지울 수
@@ -1728,7 +1722,7 @@ def delete_extra_col(
         for e in db.scalars(
             select(CostEntry).where(
                 CostEntry.account_key == ACCOUNT_KEY, CostEntry.scope_code == lab_pk,
-                CostEntry.version == version, CostEntry.yyyymm == yyyymm,
+                CostEntry.version_type == version_type, CostEntry.yyyymm == yyyymm,
             )
         )
     ]
@@ -1752,13 +1746,13 @@ def delete_extra_col(
 
 @router.get("/overseas/cost-headers", response_model=list[CostHeaderOut])
 def list_cost_headers(
-    yyyymm: int, version: str | None = None, lab_pk: str | None = None, db: Session = Depends(get_db)
+    yyyymm: int, version_type: str | None = None, lab_pk: str | None = None, db: Session = Depends(get_db)
 ) -> list[CostHeaderOut]:
-    if version:
-        check_version(version)
+    if version_type:
+        check_version_type(version_type)
     if lab_pk:
         check_lab_pk(db, lab_pk)
-    return read_cost_headers(db, yyyymm, version, lab_pk)
+    return read_cost_headers(db, yyyymm, version_type, lab_pk)
 
 
 @router.put("/overseas/cost-memo", response_model=CostMemoOut)
@@ -1769,8 +1763,8 @@ def put_cost_memo(body: CostMemoIn, db: Session = Depends(get_db)) -> CostMemoOu
     check_state_token(db, body.state_token)
     for it in body.items:
         check_lab_pk(db, it.lab_pk)
-        check_version(it.version)
-        check_version_writable(db, it.yyyymm, it.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+        check_version_type(it.version_type)
+        check_version_writable(db, it.yyyymm, it.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     saved = upsert_cost_memos(db, body.items)
     db.commit()
     return CostMemoOut(saved=saved, state_token=state_token(db))
@@ -1783,11 +1777,11 @@ def upsert_cost_headers(body: CostHeaderIn, db: Session = Depends(get_db)) -> Co
     빈 labels는 "머리글을 지운다"는 뜻이다(= 그 표가 코드 머리글로 돌아간다) — 머리글이 없는
     파일을 다시 올렸을 때 지난 파일의 머리글이 남지 않게 하려고 지우기를 따로 두지 않았다."""
     check_lab_pk(db, body.lab_pk)
-    check_version(body.version)
-    check_version_writable(db, body.yyyymm, body.version, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
+    check_version_type(body.version_type)
+    check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     # 저장한 것과 돌려주는 것이 같아야 한다 — 빈 글자를 떨어낸 뒤의 한 벌이 실제로 저장된 머리글이다.
     labels = check_labels(body.labels)
-    replace_cost_headers(db, body.lab_pk, body.version, body.yyyymm, labels, body.source_file)
+    replace_cost_headers(db, body.lab_pk, body.version_type, body.yyyymm, labels, body.source_file)
     db.commit()
     return CostHeaderOut(**body.model_dump() | {"labels": labels})
 
@@ -1797,23 +1791,30 @@ def upsert_cost_headers(body: CostHeaderIn, db: Session = Depends(get_db)) -> Co
 
 
 @router.get("/overseas/vendor-reconcile")
-def get_vendor_reconcile(yyyymm: int, version: str = "forecast", labs: str = "", db: Session = Depends(get_db)) -> list[dict]:
+def get_vendor_reconcile(yyyymm: int, version_type: str = "forecast", labs: str = "", db: Session = Depends(get_db)) -> list[dict]:
     """외주용역 대사 — 연구소(labs: 쉼표로 나눈 연구소 코드)마다 상세 합계 · 비용 시트 외주용역비 · 차이(17칸, $)."""
     from app.accounts.overseas.services.vendor import vendor_reconcile
 
     codes = [c.strip() for c in labs.split(",") if c.strip()]
-    return vendor_reconcile(db, check_version(version), yyyymm, codes)
+    return vendor_reconcile(db, check_version_type(version_type), yyyymm, codes)
 
 
 @router.get("/overseas/vendor-rows", response_model=list[VendorRow])
 def list_vendor_rows(
-    lab_code: str | None = None, version: str = "cur", year: int | None = None, db: Session = Depends(get_db)
+    lab_code: str | None = None, version_type: str = "forecast", year: int | None = None, db: Session = Depends(get_db),
+    version_code: str | None = None,
 ) -> list[VendorRow]:
-    # 챗봇 조회 — 그 달 최종 시나리오(cost_scenarios.is_final)의 행.
+    """챗봇 조회 — 그 달 최종 시나리오(cost_scenarios.is_final)의 행.
+
+    경영계획(version_type=plan) 행은 yyyymm = 계획 연도*100+1, version_code = 차수(P00 · P02)에 있다.
+    version_code를 주면 그 차수만, year를 주면 그 해 월 금액만 읽는다."""
     stmt = (
-        select(OverseasVendorRow).where(OverseasVendorRow.version == version).order_by(OverseasVendorRow.row_no)
+        select(OverseasVendorRow).where(OverseasVendorRow.version_type == version_type)
+        .order_by(OverseasVendorRow.yyyymm, OverseasVendorRow.version_code, OverseasVendorRow.row_no)
         .execution_options(**{FINAL_VIEW: True})
     )
+    if version_code is not None:
+        stmt = stmt.where(OverseasVendorRow.version_code == version_code)
     if lab_code:
         stmt = stmt.where(OverseasVendorRow.lab_code == lab_code)
     rows = list(db.scalars(stmt))
@@ -1829,7 +1830,8 @@ def list_vendor_rows(
         months.setdefault(d.vendor_row_id, [0.0] * 12)[d.month - 1] = float(d.amount)
     return [
         VendorRow(
-            lab_code=r.lab_code, version=r.version, row_no=r.row_no, category=r.category, project=r.project,
+            lab_code=r.lab_code, version_type=r.version_type, version_code=r.version_code, yyyymm=r.yyyymm,
+            row_no=r.row_no, category=r.category, project=r.project,
             company=r.company, description=r.description, m=months.get(r.id, [0.0] * 12), source_file=r.source_file,
         )
         for r in rows
@@ -1916,7 +1918,7 @@ def delete_sheet_rows_all(lab_pk: str, version: str, sheet_key: str, db: Session
 @router.get("/overseas/extra-rows", response_model=list[ExtraRowOut])
 def list_extra_rows(
     yyyymm: int,
-    version: str | None = None,
+    version_type: str | None = None,
     lab_pk: str | None = None,
     values: str = "final",
     db: Session = Depends(get_db),
@@ -1925,4 +1927,4 @@ def list_extra_rows(
     values: final(기본, 원본 + 조정) | orig(원본 — 취합 화면의 원본 칸) | adjust."""
     if values not in MONTH_VALUES:
         raise HTTPException(status_code=400, detail=f"values는 {', '.join(MONTH_VALUES)} 중 하나입니다.")
-    return read_extra_rows(db, yyyymm=yyyymm, version=version, lab_pk=lab_pk, values=values)
+    return read_extra_rows(db, yyyymm=yyyymm, version_type=version_type, lab_pk=lab_pk, values=values)

@@ -11,13 +11,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.accounts.overseas import cost_groups
 from app.accounts.overseas.models import REF_EPOCH, OverseasLab, OverseasLabRevision
 from app.shared.core.enums import CodeGroup
-from app.shared.core.periods import ym_month, ym_year
 from app.shared.models.account import Account
 from app.shared.models.common import CostEntry
 from app.shared.models.system import CommonCode
@@ -39,40 +39,27 @@ def overseas_account(db: Session) -> Account:
     return acct
 
 
-def all_labs(db: Session, include_deleted: bool = False) -> list[OverseasLab]:
-    """지금 값(overseas_labs) 그대로. 쓰기(수정·삭제)와 "pk가 실재하나" 검증에만 쓴다 —
-    버전별 숫자를 계산할 때는 lab_views(as_of=...)로 그 시점 값을 읽어야 한다.
-
-    삭제한 연구소도 행은 남아 있다(지난 달 조회용) — 지금 목록에서는 뺀다."""
-    stmt = select(OverseasLab)
-    if not include_deleted:
-        stmt = stmt.where(OverseasLab.is_deleted.is_(False))
-    return list(db.scalars(stmt))
+def all_labs(db: Session) -> list[OverseasLab]:
+    """연구소·파트 식별 행(pk · lab_code · part_code) 전부 — 지금은 삭제된 연구소도 들어 있다.
+    "그 pk가 실재하나" · "그 연구소의 파트가 무엇인가"처럼 달과 무관한 질문에만 쓴다. 이름 · 통화 ·
+    사용 여부 · 삭제 여부처럼 달마다 다른 값은 lab_views(db, 그 달)로 읽는다."""
+    return list(db.scalars(select(OverseasLab).order_by(OverseasLab.id)))
 
 
 # ---------- 연구소 기준정보를 "그 버전 시점"으로 읽기 ----------
-# 공통 RULE: 기준정보 변경은 변경한 버전부터 적용하고 지난 버전은 영향받지 않는다.
-# overseas_labs에는 "지금 값" 한 줄뿐이라 그대로 읽으면 과거 버전까지 새 값으로 다시 계산된다
-# (통화를 USD→ILS로 바꾸는 순간 이미 마감한 달의 환차 분해가 달라진다). 그래서 변경 이력
-# (overseas_lab_revisions)을 남기고, 버전이 보는 시점의 값으로 되돌려 읽는다.
-# fx가 기본 환산 기준을 바꿀 때 과거 달에 예외를 심어 고정하는 것과 같은 방식이다.
+# 공통 RULE: 기준정보 변경은 변경한 달(편성 기준월)부터 적용하고 지난 달은 영향받지 않는다.
+# 연구소 속성은 overseas_lab_revisions에만 있다 — 어떤 달이든 "그 달 이하 가장 최근 행"으로 읽는다.
+# 통화를 USD→ILS로 바꿔도 이미 마감한 달의 환차 분해는 그 달 통화 그대로다.
 
-LAB_EPOCH = REF_EPOCH  # "처음부터"(0) — 기준정보가 처음 바뀌기 전 구간을 가리키는 yyyymm
 
 
 def to_yyyymm(value: int | str | None) -> int | None:
-    """조회 시점을 YYYYMM 정수로. 202611 · "202611" · "2026-11"을 모두 받는다(0 · "0000-01" = 처음부터).
-
-    읽는 쪽 호출부(집계 · 상태 · 챗봇)는 지금도 "YYYY-MM"을 넘긴다 — 저장 칼럼만 정수로 바꾸고 그
-    호출부들은 여기서 맞춰 읽는다."""
+    """조회 시점을 YYYYMM 정수로. 202611 · "202611"을 받는다(0 = 처음부터)."""
     if value is None or value == "":
         return None
     if isinstance(value, int):
         return value
     text_value = str(value).strip()
-    if re.fullmatch(r"\d{4}-\d{2}", text_value):
-        year, month = int(text_value[:4]), int(text_value[5:])
-        return REF_EPOCH if year == 0 else year * 100 + month
     if re.fullmatch(r"\d{1,6}", text_value):
         return int(text_value)
     raise HTTPException(400, f"조회 연월은 YYYYMM(예: 202611)이어야 한다: {value!r}")
@@ -85,63 +72,61 @@ def ym_label(yyyymm: int) -> str:
 
 @dataclass(frozen=True)
 class LabView:
-    """as_of 시점으로 읽은 연구소 기준정보. 필드 이름을 OverseasLab과 맞춰 놔서 읽기만 하는
-    호출부는 둘 중 아무거나 받아도 된다(쓰기는 ORM 객체인 labs 쪽을 써야 한다)."""
+    """as_of 시점으로 읽은 연구소·파트 하나(식별 정보 + 그 달 속성)."""
 
     pk: str
     lab_code: str
     part_code: str | None
-    name: str
-    country: str
+    lab_name: str  # 연구소명("SARC+ACL")
+    part_name: str | None  # 파트명("CPU"). 파트가 없는 연구소는 None
     sort_order: int
     currency: str
     is_active: bool
     memo: str = ""
+    is_deleted: bool = False
+
+    @property
+    def name(self) -> str:
+        """화면 · 보고서에 쓰는 이름 — 파트가 있으면 "SARC+ACL · CPU", 없으면 연구소명."""
+        return f"{self.lab_name} · {self.part_name}" if self.part_name else self.lab_name
 
 
-def lab_views(db: Session, as_of: int | str | None = None) -> list[LabView]:
-    """as_of(YYYYMM · "YYYY-MM") 시점의 기준정보. as_of가 없으면 지금 값 그대로 본다.
+def lab_views(db: Session, as_of: int | str, include_deleted: bool = False) -> list[LabView]:
+    """as_of(YYYYMM) 시점의 연구소 목록 — 표시 순서(sort_order, pk)대로.
 
-    그 시점 값 = yyyymm이 as_of 이하인 이력 중 가장 최근 행. 한 번도 안 바뀐 연구소는 이력이 없어서
-    overseas_labs를 그대로 쓴다(바뀐 적이 없으니 시점과 무관하게 같은 값이다). 그 시점에 삭제된
-    연구소는 빠진다 — 지금은 삭제됐어도 그 전 달을 보면 나온다."""
+    그 시점 값 = yyyymm이 as_of 이하인 이력 중 가장 최근 행. 그런 행이 없는 연구소는 그 달에 없던
+    연구소라 빠진다. 그 시점에 삭제된 연구소도 빠진다(include_deleted면 넣는다 — 저장할 때 지운 연구소를
+    되살리는 경로만 쓴다). 달은 늘 받는다: "지금 값"이라는 것이 따로 없고, 지금 편성 기준월도 한 달이다."""
     ym = to_yyyymm(as_of)
-    labs = all_labs(db, include_deleted=ym is not None)
-    part_count: dict[str, int] = {}
-    for lab in labs:
-        part_count[lab.lab_code] = part_count.get(lab.lab_code, 0) + 1
-
+    if ym is None:
+        raise HTTPException(400, "연구소 기준정보는 조회 연월(as_of, YYYYMM)을 줘야 한다.")
     at: dict[str, OverseasLabRevision] = {}
-    if ym is not None:
-        for rev in db.scalars(
-            select(OverseasLabRevision)
-            .where(OverseasLabRevision.yyyymm <= ym)
-            .order_by(OverseasLabRevision.lab_code, OverseasLabRevision.yyyymm)
-        ):
-            at[rev.lab_code] = rev  # 정렬돼 있으므로 마지막으로 덮어쓴 것이 가장 최근 이력
+    for rev in db.scalars(
+        select(OverseasLabRevision)
+        .where(OverseasLabRevision.yyyymm <= ym)
+        .order_by(OverseasLabRevision.lab_pk, OverseasLabRevision.yyyymm)
+    ):
+        at[rev.lab_pk] = rev  # 정렬돼 있으므로 마지막으로 덮어쓴 것이 가장 최근 이력
 
     out: list[LabView] = []
-    for lab in labs:
-        rev = at.get(lab.lab_code)
-        deleted = rev.is_deleted if rev else lab.is_deleted
-        if deleted:
+    for lab in all_labs(db):
+        rev = at.get(lab.pk)
+        if rev is None or (rev.is_deleted and not include_deleted):
             continue
         out.append(
             LabView(
-                pk=lab.pk,
-                lab_code=lab.lab_code,
-                part_code=lab.part_code,
-                # SARC처럼 파트가 여러 개면 이름이 파트마다 달라서 이력의 단일 이름으로 덮어쓰지
-                # 않는다 — save_labs/upsert_lab이 저장할 때 쓰는 규칙과 같다.
-                name=rev.name if rev and part_count[lab.lab_code] == 1 else lab.name,
-                country=rev.country if rev and rev.country else lab.country,
-                sort_order=rev.sort_order if rev else lab.sort_order,
-                currency=rev.currency if rev else lab.currency,
-                is_active=rev.is_active if rev else lab.is_active,
-                memo=(rev.memo if rev else lab.memo) or "",
+                pk=lab.pk, lab_code=lab.lab_code, part_code=lab.part_code,
+                lab_name=rev.lab_name, part_name=rev.name if lab.part_code else None, sort_order=rev.sort_order, currency=rev.currency,
+                is_active=rev.is_active, memo=rev.memo or "", is_deleted=rev.is_deleted,
             )
         )
+    out.sort(key=lambda v: (v.sort_order, v.pk))
     return out
+
+
+def current_labs(db: Session, include_deleted: bool = False) -> list[LabView]:
+    """지금 편성 기준월의 연구소 목록 — 저장 · 검증처럼 "지금 고치는 달"이 기준인 서버 내부 경로용."""
+    return lab_views(db, edit_month(db), include_deleted=include_deleted)
 
 
 def is_summable(lab: LabView) -> bool:
@@ -152,92 +137,74 @@ def is_summable(lab: LabView) -> bool:
     return bool(lab.is_active) and (lab.part_code or "").upper() != "TOTAL"
 
 
-def summable_pks(db: Session, as_of: int | str | None = None) -> list[str]:
+def summable_pks(db: Session, as_of: int) -> list[str]:
     """그 시점에 합산에 넣을 연구소 pk 목록(is_summable 기준)."""
     return sorted(lab.pk for lab in lab_views(db, as_of) if is_summable(lab))
 
 
 # ---------- 기준정보 변경(연구소 편집 화면·단건 API)이 쓰는 헬퍼 ----------
-def current_basis_ym(db: Session) -> str:
-    """지금 편성 중인 기준연월 "YYYY-MM" — 기준정보를 바꿀 때 기본 적용 시점(= "이 버전부터")."""
+def current_basis_yyyymm(db: Session) -> int:
+    """지금 편성 중인 기준연월 YYYYMM — 기준정보를 업로드 · 수정할 수 있는 유일한 달. 속보 값이 하나도
+    없으면 오늘이 속한 달이다."""
     latest = db.scalar(
-        select(func.max(CostEntry.yyyymm)).where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version == "forecast")
+        select(func.max(CostEntry.yyyymm)).where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == "forecast")
     )
     if latest:
-        return f"{ym_year(latest):04d}-{ym_month(latest):02d}"
-    return datetime.now(timezone.utc).strftime("%Y-%m")
+        return latest
+    now = datetime.now(timezone.utc)
+    return now.year * 100 + now.month
 
 
-def current_basis_yyyymm(db: Session) -> int:
-    """지금 편성 중인 기준연월 YYYYMM — 기준정보를 업로드 · 수정할 수 있는 유일한 달."""
-    return to_yyyymm(current_basis_ym(db))
+def edit_month(db: Session) -> int:
+    """기준정보를 저장할 달 = 지금 편성 기준월. 몇 월부터 적용할지는 받지 않는다 — 바꾼 그 달부터다.
+
+    같은 달에 여러 번 저장하면 그 달 값을 덮는다(월 단위 최종값). 지난 달은 조회 전용이다 — 지난 달을
+    고치면 이미 마감 · 보고한 달의 숫자가 소급해서 바뀌는데, 그건 숫자가 틀리는 게 아니라 과거 보고서가
+    달라지는 형태라 아무도 못 알아챈다."""
+    return current_basis_yyyymm(db)
 
 
-def edit_month(db: Session, requested: int | str | None = None) -> int:
-    """기준정보를 저장할 달. 지금 편성 기준월만 된다 — 지난 달(과 아직 오지 않은 달)은 조회 전용.
+# 이력 한 줄의 칸 — name은 파트명(파트가 없으면 연구소명과 같다)이다.
+LAB_ATTRS = ("lab_name", "name", "currency", "is_active", "sort_order", "memo", "is_deleted")
 
-    같은 달에 여러 번 저장하면 그 달 값을 덮는다(월 단위 최종값). 지난 달을 고치면 이미 마감 · 보고한
-    달의 숫자가 소급해서 바뀌는데, 그건 숫자가 틀리는 게 아니라 과거 보고서가 달라지는 형태라 아무도
-    못 알아챈다 — 그래서 받지 않는다."""
-    cur = current_basis_yyyymm(db)
-    ym = to_yyyymm(requested)
-    if ym is not None and ym != cur:
-        raise HTTPException(
-            400,
-            f"{ym_label(ym)} 기준정보는 고칠 수 없다 — 지금 편성 기준월({ym_label(cur)})만 업로드 · 수정할 수 "
-            f"있다(지난 달은 조회 전용). 저장하지 않았다.",
+
+def lab_attrs(view: LabView) -> dict:
+    """이력 한 줄에 담는 속성 묶음."""
+    out = {k: getattr(view, k) for k in LAB_ATTRS if k != "name"}
+    out["name"] = view.part_name or view.lab_name
+    return out
+
+
+def save_lab_revision(db: Session, lab_pk: str, values: dict, yyyymm: int) -> None:
+    """연구소·파트 하나의 속성을 그 달(yyyymm) 값으로 저장한다.
+
+    같은 달 행이 있으면 덮는다(월 단위 최종값). 저장할 값이 그 전 달까지의 값과 같으면 그 달 행을
+    두지 않는다(있으면 지운다) — 같은 달에 바꿨다가 되돌린 경우 "바뀐 적 없음"으로 남는다."""
+    before = db.scalars(
+        select(OverseasLabRevision)
+        .where(OverseasLabRevision.lab_pk == lab_pk, OverseasLabRevision.yyyymm < yyyymm)
+        .order_by(OverseasLabRevision.yyyymm.desc())
+        .limit(1)
+    ).first()
+    if before is not None and {k: getattr(before, k) for k in LAB_ATTRS} == values:
+        db.execute(
+            delete(OverseasLabRevision).where(OverseasLabRevision.lab_pk == lab_pk, OverseasLabRevision.yyyymm == yyyymm)
         )
-    return cur
-
-
-def check_effective_from(value: int | str | None, db: Session) -> int:
-    """저장 요청의 적용 시점(옛 이름 effective_from) — edit_month와 같다."""
-    return edit_month(db, value)
-
-
-def record_lab_revision(db: Session, lab_code: str, before: dict, after: dict, yyyymm: int) -> None:
-    """기준정보가 실제로 바뀔 때만 이력 두 줄을 남긴다.
-
-    1) 바뀌기 전 값을 0(처음부터)으로 한 번 박아서 지난 달 전부를 옛 값으로 고정하고,
-    2) 새 값을 그 달(yyyymm)로 넣는다(같은 달에 또 고치면 그 줄을 덮어쓴다 — 월 단위 최종값).
-    1)은 이미 있으면 건드리지 않는다 — 처음 고정해 둔 "원래 값"이 두 번째 변경 때 덮이면
-    과거가 다시 흔들린다."""
-    if before == after:
         return
-    db.execute(
-        pg_insert(OverseasLabRevision)
-        .values(lab_code=lab_code, yyyymm=LAB_EPOCH, **before)
-        .on_conflict_do_nothing(index_elements=["lab_code", "yyyymm"])
-    )
-    stmt = pg_insert(OverseasLabRevision).values(lab_code=lab_code, yyyymm=yyyymm, **after)
+    stmt = pg_insert(OverseasLabRevision).values(lab_pk=lab_pk, yyyymm=yyyymm, **values)
     db.execute(
         stmt.on_conflict_do_update(
-            index_elements=["lab_code", "yyyymm"],
-            set_={k: stmt.excluded[k] for k in after},
+            index_elements=["lab_pk", "yyyymm"],
+            set_={k: stmt.excluded[k] for k in values},
         )
     )
-
-
-def lab_attrs(labs: list[OverseasLab]) -> dict:
-    """이력에 남길 값 묶음. 파트가 여러 개면 이름은 파트마다 다르므로 대표(첫 파트) 이름을 쓴다 —
-    되돌려 읽을 때도 파트가 여럿이면 이름은 안 덮어쓰므로 비교·복원에 영향이 없다."""
-    head = labs[0]
-    return {
-        "name": head.name,
-        "currency": head.currency,
-        "is_active": head.is_active,
-        "sort_order": head.sort_order,
-        "country": head.country or "",
-        "memo": head.memo or "",
-        "is_deleted": bool(head.is_deleted),
-    }
 
 
 def check_category(db: Session, category_key: str) -> str:
     """category_code가 고정 항목(common_codes group=OVERSEAS_CATEGORY) 이거나, 이미 등록된 커스텀
     행(cost_entries.label이 채워진 행)이어야 한다 — 둘 다 아니면 오타·존재하지 않는 코드로 보고 막는다.
-    고정 항목 중에서도 "그룹"(A·hr·labor·asset·direct·gen·mgr·itx처럼 common_codes에서 다른 코드의
-    parent_code로 가리켜지는 집계 전용 행)은 직접 금액을 못 넣는다 — 하위 항목들의 합계로만 존재해야
+    고정 항목 중에서도 "그룹"(A·hr·labor·asset·direct·gen·mgr·itx처럼 그 달 계층에서 하위가 있는
+    집계 전용 행)은 직접 금액을 못 넣는다 — 하위 항목들의 합계로만 존재해야
     하는 행에 실제 비용을 꽂으면 집계가 깨진다."""
     is_fixed = db.scalar(
         select(CommonCode.id).where(CommonCode.group_code == CodeGroup.OVERSEAS_CATEGORY.value, CommonCode.code == category_key)
@@ -249,9 +216,7 @@ def check_category(db: Session, category_key: str) -> str:
     )
     if not is_fixed and not is_registered_custom:
         raise HTTPException(status_code=400, detail=f"알 수 없는 비용항목 코드: {category_key}")
-    is_group = db.scalar(
-        select(CommonCode.id).where(CommonCode.group_code == CodeGroup.OVERSEAS_CATEGORY.value, CommonCode.parent_code == category_key)
-    )
-    if is_group:
+    # 소계인지는 보는 달의 계층으로 판단한다 — 계층은 달마다 다를 수 있다(cost_groups).
+    if category_key in cost_groups.GROUP_CALC:
         raise HTTPException(status_code=400, detail=f"'{category_key}'는 하위 항목의 합계로만 쓰이는 그룹이라 직접 금액을 넣을 수 없습니다.")
     return category_key

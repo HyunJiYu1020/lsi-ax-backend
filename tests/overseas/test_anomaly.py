@@ -27,13 +27,13 @@ K = 1000
 
 
 def _detect(vals, base=None, sums=None, reasons=None, periods=None, outs_rows=None,
-            analysis=None, basis_month=None, abases=None, **over):
+            analysis=None, basis_month=None, abases=None, sum_periods=None, avg_keys=None, **over):
     rules = anomaly.merged_rules([], over or None)
     return anomaly.detect(
         vals=vals, base_vals=base, sums=sums, reasons=reasons, rules=rules,
         group_calc=GROUP_CALC, label_of=category_label, leaves_of=resolve_leaves,
         periods=periods, outs_rows=outs_rows, analysis=analysis, basis_month=basis_month,
-        analysis_bases=abases, count_keys=COUNT_KEYS,
+        analysis_bases=abases, count_keys=COUNT_KEYS, sum_periods=sum_periods, avg_keys=avg_keys,
     )
 
 
@@ -75,6 +75,17 @@ def test_new_item_without_base_is_reported_as_new():
     assert f[0].get("rate") is None and f[0].get("base") == 0
 
 
+def test_new_item_without_base_marks_the_month_cells_not_the_row():
+    """전실행에 없던 항목도 문제는 행이 아니라 값이다 — 값이 든 달(1~12월) 칸을 짚는다.
+    0으로 적은 달은 짚지 않는다(그 달은 전실행과 같다)."""
+    vals = {"cons": [0, 0] + [5 * K] * 10}
+    out = _detect(vals, {"travel": [1 * K] * 12}, reasons={})
+    jump = next(f for f in out if f["rule"] == "jump")
+    miss = next(f for f in out if f["rule"] == "missing_reason")
+    assert jump["months"] == list(range(3, 13)) and jump["month"] == 3
+    assert miss["months"] == jump["months"] and miss["month"] == jump["month"]
+
+
 def test_sum_mismatch_allows_rounding():
     """소계와 하위 합의 차이가 허용 오차 안이면 안 걸린다(연구소가 반올림해서 보낸다)."""
     leaves = {"sal": [100 * K] * 12, "bonus": [10 * K] * 12, "welf": [5 * K] * 12}  # 합 1,380K$
@@ -93,6 +104,21 @@ def test_sum_mismatch_allows_rounding():
     assert f[0]["month"] == 17
 
 
+def test_sum_mismatch_marks_each_wrong_cell():
+    """소계는 칸마다 맞대 본다 — 미리보기가 어긋난 칸만 칠하고 [계산값으로 반영]이 그 칸만 바꾼다.
+    연간 합이 맞아도 두 달이 서로 바뀌어 온 소계는 걸린다. 분기 · 연간 칸(sum_periods)도 같이 본다."""
+    leaves = {"sal": [100 * K] * 12, "bonus": [10 * K] * 12, "welf": [5 * K] * 12}  # 월 115K$
+    swapped = [115 * K] * 12
+    swapped[2], swapped[3] = 105 * K, 125 * K  # 3 · 4월이 엇갈림, 합계는 같다
+    f = [x for x in _detect(leaves, sums={"labor": swapped}) if x["rule"] == "sum_mismatch"]
+    assert len(f) == 1 and f[0]["months"] == [3, 4] and f[0]["month"] == 3
+
+    per = _detect(leaves, sums={"labor": [None] * 12},
+                  sum_periods={"labor": [345 * K, 345 * K, 300 * K, 345 * K, 1380 * K]})
+    g = [x for x in per if x["rule"] == "sum_mismatch"]
+    assert len(g) == 1 and g[0]["months"] == [15], "3Q 칸만 어긋났다"
+
+
 def test_missing_reason_follows_the_jump_rule():
     """사유 누락은 급변에 종속이다 — 급변으로 안 걸린 항목은 사유가 없어도 묻지 않는다."""
     vals, base = {"travel": [12 * K] * 12}, {"travel": [10 * K] * 12}
@@ -106,9 +132,8 @@ def test_missing_reason_follows_the_jump_rule():
 def test_missing_reason_marks_the_same_cell_as_the_jump():
     """사유 누락은 급변이 찍은 **그 칸**에 붙는다 — 행 전체가 아니다.
 
-    화면은 month도 months도 없는 지적을 행 테두리로 그린다(core.js ovModFlags). 그 표시는
-    "행이 통째로 새것"(전실행에 없던 항목)이라는 뜻으로 쓰기로 한 자리라, 칸을
-    짚을 수 있는 지적까지 행으로 그리면 담당자가 어디를 고쳐야 하는지 알 수 없다(빈 양식을 그대로
+    화면은 month도 months도 없는 급변을 행 테두리로 그린다(core.js ovModFlags). 칸을 짚을 수
+    있는 지적까지 행으로 그리면 담당자가 어디를 고쳐야 하는지 알 수 없다(빈 양식을 그대로
     올렸을 때 사유 누락이 행을 통째로 칠하면 신규 행처럼 보인다).
     """
     vals, base = {"travel": [10 * K] * 11 + [60 * K]}, {"travel": [10 * K] * 12}
@@ -117,11 +142,11 @@ def test_missing_reason_marks_the_same_cell_as_the_jump():
     miss = next(f for f in out if f["rule"] == "missing_reason")
     assert miss["month"] == jump["month"] == 12
 
-    # 신규(전실행에 값이 없던 항목)만 행 전체로 남는다 — 그 행은 실제로 통째로 새 행이다.
+    # 전실행에 값이 없던 항목도 행 전체가 아니라 값이 든 달 칸이다.
     # new_category는 여기 없다: 급변이 같은 사실을 이미 올렸으면 빠진다
     # (test_new_value_in_an_old_account_is_reported_once_as_a_jump).
     new = _detect({"cons": [5 * K] * 12}, {"travel": [1 * K] * 12}, reasons={})
-    assert {f["rule"] for f in new if f["month"] is None} == {"jump", "missing_reason"}
+    assert [f["rule"] for f in new if f["month"] is None and not f.get("months")] == []
 
 
 def test_only_new_rows_are_marked_row_wide():
@@ -218,7 +243,7 @@ def test_bad_rule_changes_are_rejected(db):
 
 
 def _scan(db, **kw):
-    base = dict(lab_pk="DSRA", version=VER, yyyymm=YM, vals={"travel": [12 * K] * 12}, reasons={"travel": "사유 있음"})
+    base = dict(lab_pk="DSRA", version_type=VER, yyyymm=YM, vals={"travel": [12 * K] * 12}, reasons={"travel": "사유 있음"})
     return ov.scan_anomalies(AnomalyScanIn(**(base | kw)), db=db)
 
 
@@ -289,21 +314,21 @@ def test_scan_compares_jump_with_the_prev_version_the_server_resolves(db):
     ])
     db.flush()
 
-    fc = _scan(db, yyyymm=209901, version="forecast")
+    fc = _scan(db, yyyymm=209901, version_type="forecast")
     assert fc.base_label == "98.12 실적", fc.base_label
     assert not any(s.startswith("급변") for s in fc.skipped), fc.skipped
     assert [f for f in fc.findings if f.rule == "jump"] == [], "속보가 전월 속보와 비교됐다"
 
-    ac = _scan(db, yyyymm=209901, version="actual")
+    ac = _scan(db, yyyymm=209901, version_type="actual")
     assert ac.base_label == "99.01 속보", ac.base_label
     assert [f for f in ac.findings if f.rule == "jump"], "실적이 같은 달 속보와 비교되지 않았다"
 
 
 def test_scan_ignores_a_base_the_caller_sends(db):
-    """예전 화면·챗봇이 보내던 base_yyyymm · base_version은 더는 쓰지 않는다 — 보내도 무시된다
+    """base_yyyymm · base_version은 보내도 무시된다
     (비교 상대를 두 곳에서 정하면 또 갈린다)."""
     r = ov.scan_anomalies(AnomalyScanIn(**{
-        "lab_pk": "DSRA", "version": VER, "yyyymm": YM, "vals": {"travel": [12 * K] * 12},
+        "lab_pk": "DSRA", "version_type": VER, "yyyymm": YM, "vals": {"travel": [12 * K] * 12},
         "base_yyyymm": 202609, "base_version": "forecast",
     }), db=db)
     assert r.base_label == "" and any(s.startswith("급변") for s in r.skipped), r
@@ -314,7 +339,7 @@ def test_scan_rejects_unknown_lab_or_version(db):
     with pytest.raises(HTTPException):
         _scan(db, lab_pk="NOPE")
     with pytest.raises(HTTPException):
-        _scan(db, version="made_up")
+        _scan(db, version_type="made_up")
 
 
 # ---------- 2026-11 추가: 빈칸 · 기간 합 · 신규 계정 · 증감분석 대조 ----------
@@ -512,12 +537,16 @@ def test_scan_reports_checks_it_skipped_for_missing_input(db):
 def test_headcount_period_cells_are_checked_in_people_not_dollars():
     """인력(명) 행의 분기 칸도 걸린다 — 금액 허용값($500)이 명수를 묻어 버리면 안 된다.
 
-    왜 필요한가: 인력을 월 100명씩 적고 1Q~4Q 칸에 100을 적어 보낸 파일이 **연간만** 이상값으로
-    뜨고 분기 넷은 조용히 통과했다(100 ≠ 300, 차이 200이 허용값 500 안). 같은 어긋남인데 칸에
+    왜 필요한가: 인력을 월 100명씩 적고 1Q~4Q 칸에 300(평균이 아니라 합)을 적어 보낸 파일에서, 금액
+    허용값을 쓰면 차이 200이 허용값 500 안이라 분기 넷이 조용히 통과한다. 같은 어긋남인데 칸에
     따라 걸리고 안 걸리면 담당자는 분기 칸을 "맞는 값"으로 읽는다. 값은 파일에 적혀 온 그대로
     보여 주고(화면이 그 값을 그린다) 어긋난 칸만 짚는 것이 이 검사의 몫이다.
     """
-    hc = _detect({"hc": [100] * 12}, periods={"hc": [100, 100, 100, 100, 100]})
+    # 인력의 분기 · 연간 칸은 월 평균이다(양식 · 미리보기 표와 같은 규칙) — 평균으로 적어 온 칸은 맞는 값이다.
+    ok = _detect({"hc": [52, 52, 53] + [55] * 9}, periods={"hc": [52.3, 55, 55, 55, 54.6]})
+    assert not [f for f in ok if f["rule"] == "period_mismatch"], "월 평균으로 적은 인력 분기 칸은 맞다"
+
+    hc = _detect({"hc": [100] * 12}, periods={"hc": [300, 300, 300, 300, 1200]})
     pm = [f for f in hc if f["rule"] == "period_mismatch"]
     assert [f["month"] for f in pm] == [13, 14, 15, 16, 17], (
         "분기 1Q~4Q(13~16)와 연간(17)이 모두 걸려야 한다: " + str([(f["month"], f["message"]) for f in pm])
@@ -571,3 +600,104 @@ def test_new_value_in_an_old_account_is_reported_once_as_a_jump():
     # 급변의 금액 하한에 못 미치는 소액은 여전히 이쪽이 맡는다 — 숨기지는 않는다.
     small = _detect({"eda": [1] * 12}, base)
     assert [f["rule"] for f in small if f["rule"] in ("jump", "new_category")] == ["new_category"]
+
+
+# ---------- 실적 월 변경 · 음수 · 외주용역 건별 (목업 v3 261206 검증 항목) ----------
+
+
+def test_actual_changed_only_past_months():
+    """1월 ~ 기준월 전달만 전실행과 맞댄다. 기준월 이후(전망 달)는 바뀌는 게 정상이라 보지 않는다."""
+    base = {"sal": [100 * K] * 12}
+    cur = {"sal": [100 * K, 103 * K] + [100 * K] * 8 + [150 * K] * 2}  # 2월 실적 수정 · 11~12월 전망 변경
+    hit = [f for f in _detect(cur, base, basis_month=9) if f["rule"] == "actual_changed"]
+    assert len(hit) == 1 and hit[0]["months"] == [2] and "2월" in hit[0]["message"]
+    # 반올림 차이(허용값 이하)는 넘긴다
+    tiny = {"sal": [100 * K + 400] + [100 * K] * 11}
+    assert [f for f in _detect(tiny, base, basis_month=9) if f["rule"] == "actual_changed"] == []
+    # 기준월을 모르면 지어내지 않는다
+    assert [f for f in _detect(cur, base) if f["rule"] == "actual_changed"] == []
+
+
+def test_negative_skips_nonop():
+    """음수는 비용 입력 칸만 본다 — 영업외수지는 수익이 크면 음수가 정상이다."""
+    got = _detect({"travel": [1 * K, -2 * K] + [1 * K] * 10, "nonop": [-5 * K] * 12})
+    neg = [f for f in got if f["rule"] == "negative"]
+    assert [(f["category_key"], f["months"]) for f in neg] == [("travel", [2])]
+
+
+def _outs(project, company, desc, months):
+    return {"label": f"{company} · {project} · {desc}", "project": project, "company": company,
+            "description": desc, "months": months, "periods": []}
+
+
+def test_outs_prev_change_new_ended():
+    """외주용역은 건(과제 · 업체 · 내용) 단위로 전실행과 맞댄다 — 변동 · 신규 · 종료를 각각 알린다."""
+    base = [
+        {"key": ("P1", "V1", "D1"), "label": "V1 · P1 · D1", "months": [10 * K] * 12},
+        {"key": ("P2", "V2", "D2"), "label": "V2 · P2 · D2", "months": [5 * K] * 12},
+        {"key": ("P3", "V3", "D3"), "label": "V3 · P3 · D3", "months": [1 * K] * 12},
+    ]
+    rows = [
+        _outs("P1", "V1", "D1", [12 * K] * 12),   # +20%, $24K → 변동
+        _outs("P2", "V2", "D2", [5 * K] * 12),    # 같음
+        _outs("P4", "V4", "D4", [0.1 * K] * 12),  # 신규 (금액 하한 없음)
+    ]
+    rules = anomaly.merged_rules([])
+    got = [f for f in anomaly.detect(
+        vals={}, base_vals=None, sums=None, reasons=None, rules=rules, group_calc=GROUP_CALC,
+        label_of=category_label, leaves_of=resolve_leaves, outs_rows=rows, base_outs_rows=base,
+    ) if f["rule"] == "outs_prev"]
+    assert sorted((f["kind"], f["row_label"].split(" · ")[0]) for f in got) == [
+        ("change", "V1"), ("ended", "V3"), ("new", "V4"),
+    ]
+    # 비교할 전실행 목록이 없으면(None) 전부 신규로 올리지 않는다
+    none = anomaly.detect(
+        vals={}, base_vals=None, sums=None, reasons=None, rules=rules, group_calc=GROUP_CALC,
+        label_of=category_label, leaves_of=resolve_leaves, outs_rows=rows, base_outs_rows=None,
+    )
+    assert [f for f in none if f["rule"] == "outs_prev"] == []
+
+
+def test_next_year_sheet_is_compared_with_next_year_of_the_base(db):
+    """27년 시트(year_offset=1)는 전실행의 27년 값과 비교한다 — 26년 값과 비교하면 모든 칸이 급변으로 걸린다.
+    실적 달이 없으므로 실적 월 변경 검사는 건너뛴다(건너뛴 이유는 skipped에 남는다)."""
+    from app.accounts.overseas.schemas import AnomalyScanIn
+    from app.accounts.overseas.services import anomaly_rules as ar
+
+    seen = {}
+
+    def fake_base(db_, lab_pk, vt, ym, wide):
+        return {"travel": [10 * K] * 12 + [50 * K] * 12}
+
+    orig = ar.base_months
+    ar.base_months = fake_base
+    try:
+        class P:
+            has_data, resolved_label, fallback_note = True, "26.10 실적", ""
+            version_type, yyyymm, version_code = "actual", 202610, ""
+        orig_rb = ar.resolved_bases
+        ar.resolved_bases = lambda db_, body: {"prev": P()}
+        try:
+            body = AnomalyScanIn(lab_pk="SIRC", version_type="forecast", yyyymm=202611,
+                                 vals={"travel": [50 * K] * 12}, basis_month=11, year_offset=1)
+            out = ar.scan(db, body)
+            seen["jump"] = [f for f in out.findings if f.rule == "jump"]
+            seen["skipped"] = out.skipped
+        finally:
+            ar.resolved_bases = orig_rb
+    finally:
+        ar.base_months = orig
+    assert not seen["jump"], "27년 값(50)을 전실행 26년 값(10)과 비교했다"
+    assert any("다음 해 시트에는 실적 달이 없습니다" in s for s in seen["skipped"])
+
+
+def test_period_check_follows_the_account_setting():
+    """[업로드 양식 관리]에서 평균으로 고른 계정은 분기 · 연간 칸을 월 평균과 맞대고, 합으로 고른 인력은 월 합과 맞댄다."""
+    K = 1000
+    vals = {"sal": [100 * K] * 12, "hc": [10] * 12}
+    per = {"sal": [100 * K] * 4 + [100 * K], "hc": [30, 30, 30, 30, 120]}
+    got = _detect(vals, periods=per, avg_keys={"sal"})
+    assert not [f for f in got if f["rule"] == "period_mismatch"]
+    # 같은 파일을 기본 설정(인력만 평균)으로 보면 둘 다 어긋난다
+    got = _detect(vals, periods=per)
+    assert {f["category_key"] for f in got if f["rule"] == "period_mismatch"} == {"sal", "hc"}

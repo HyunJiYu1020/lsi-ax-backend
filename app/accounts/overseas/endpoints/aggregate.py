@@ -12,22 +12,20 @@ overseas.py(취합·기준정보·행/열)와 overseas_variance.py(증감분석)
   비율과 어긋난다.
 """
 
-import re
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.shared.core.periods import PERIOD_IX, QUARTER_END_IX, yyyymm
+from app.shared.core.periods import PERIOD_IX, QUARTER_END_IX, ym_month, ym_year
 from app.shared.core.values import n
 from app.accounts.overseas.services.fxcalc import rate_arrays
 from app.shared.services.fx_rates import APPLIED_MISSING_PREFIX
-from app.accounts.overseas.services.entries import current_basis_month
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, ALL_SCOPE, LabView, all_labs, lab_views
-from app.accounts.overseas.services.extra_rows import read_extra_rows
+from app.accounts.overseas.services.extra_rows import check_version_type, read_extra_rows
 from app.accounts.overseas.services.state import build_state
 from app.accounts.overseas.services.variance import compute_reason_check
-from app.accounts.overseas.services.versions import table_inputs
+from app.accounts.overseas.services.versions import basis_yyyymm, table_inputs
 from app.accounts.overseas.services.cp import contract_at
 from app.accounts.overseas.services.aggregate import (
     LabGroup,
@@ -67,22 +65,13 @@ from app.accounts.overseas.schemas import (
 
 router = APIRouter()
 
-_KIND_VERSION = {"forecast": "forecast", "actual": "actual"}
-
-
-def _check_kind(kind: str) -> str:
-    if kind not in _KIND_VERSION:
-        raise HTTPException(400, "kind는 forecast(속보 편성) | actual(실적 시뮬레이션)만 쓸 수 있다.")
-    return kind
-
-
 # ---------- CP 계약 ----------
 @router.get("/overseas/cp-contract", response_model=CpContractOut)
-def get_cp_contract(year: int, as_of: str, db: Session = Depends(get_db)) -> CpContractOut:
+def get_cp_contract(year: int, as_of: int, db: Session = Depends(get_db)) -> CpContractOut:
     """그 해 CP 계약. POC 헤더값(poc_total · poc_cost_sum)은 직급 행마다 반복 저장돼 있어 POC 단위로
     접어서 더한다 — 행마다 더하면 직급 수만큼 부풀려진다(services/cp.contract_at).
 
-    as_of("YYYY-MM")는 보고 있는 버전의 기준연월이고 생략할 수 없다 — 계약을 고쳐도 지난 버전의
+    as_of(YYYYMM, 예: 202609)는 보고 있는 버전의 기준연월이고 생략할 수 없다 — 계약을 고쳐도 지난 버전의
     분기 정산액이 소급해서 바뀌지 않게, 그 버전 시점의 계약 세트를 읽는다(services/cp.py 참고).
 
     계약이 없으면 404가 아니라 registered=false로 200을 준다. 집계 화면은 "계약이 없다"는 사실을
@@ -92,7 +81,7 @@ def get_cp_contract(year: int, as_of: str, db: Session = Depends(get_db)) -> CpC
 
 
 # ---------- 확정 사전점검 ----------
-def _uploaded_lab_pks(db: Session, ym: int, version: str) -> set[str]:
+def _uploaded_lab_pks(db: Session, ym: int, version_type: str) -> set[str]:
     """그 버전·연월에 "칸이 하나라도 등록된" 연구소 pk.
 
     값이 0인 칸도 올라온 것으로 센다 — 0으로 보고한 연구소를 미업로드로 세면 "12개 중 n개 기준"이
@@ -103,7 +92,7 @@ def _uploaded_lab_pks(db: Session, ym: int, version: str) -> set[str]:
         .join(CostEntryDetail, CostEntryDetail.cost_entry_id == CostEntry.id)
         .where(
             CostEntry.account_key == ACCOUNT_KEY,
-            CostEntry.version == version,
+            CostEntry.version_type == version_type,
             CostEntry.yyyymm == ym,
             CostEntry.label.is_(None),
             CostEntryDetail.period_type == "MONTH",
@@ -115,19 +104,17 @@ def _uploaded_lab_pks(db: Session, ym: int, version: str) -> set[str]:
 
 @router.get("/overseas/confirm-check", response_model=OverseasConfirmCheck)
 def check_overseas_confirm(
-    basis_year: int,
-    basis_month: int | None = None,
-    kind: str = "forecast",
+    yyyymm: int | None = None,
+    version_type: str = "forecast",
     db: Session = Depends(get_db),
 ) -> OverseasConfirmCheck:
     """[계정 확정] 직전 점검. 막는 것(blocking)과 알리는 것(warnings)을 나눠 돌려준다.
 
-    실적 시뮬레이션(kind=actual)도 같은 점검을 하고, 거기서의 확정은 "해외연구소 실적 계정 완료"를
+    실적 시뮬레이션(version_type=actual)도 같은 점검을 하고, 거기서의 확정은 "해외연구소 실적 계정 완료"를
     뜻한다 — 보는 버전만 다르고 규칙은 같다."""
-    _check_kind(kind)
-    month = basis_month or current_basis_month(db) or 1
-    version = _KIND_VERSION[kind]
-    ym = yyyymm(basis_year, month)
+    check_version_type(version_type)
+    ym = basis_yyyymm(db, yyyymm)
+    year, month = ym_year(ym), ym_month(ym)
 
     blocking: list[str] = []
     warnings: list[str] = []
@@ -138,14 +125,14 @@ def check_overseas_confirm(
     # 이 엔드포인트는 "무엇이 없는지 보고하는 게 일"이라 멈추지 않고 12개월 전부 미등록으로 담는다.
     labs = [
         lab
-        for lab in lab_views(db, f"{basis_year:04d}-{month:02d}")
+        for lab in lab_views(db, year * 100 + month)
         if lab.is_active and (lab.part_code or "").upper() != "TOTAL"
     ]
     # 현지통화 연구소(ILS · INR …)는 현지통화 → $ 환산이 한 번 더 필요해서 그 통화 환율도 봐야 한다.
     # 원화(KRW)·달러(USD) 연구소는 따로 볼 환율이 없다(rate_arrays도 둘은 만들지 않는다).
     local_curs = sorted({(lab.currency or "").upper() for lab in labs} - {"", "USD", "KRW"})
     try:
-        arrays = rate_arrays(db, basis_year, month, version, set(local_curs), ())
+        arrays = rate_arrays(db, year, month, version_type, set(local_curs), ())
         fx_missing = [m for m, v in enumerate(arrays["USD"], start=1) if not v]
         local_fx_missing = {
             c: miss for c in local_curs if (miss := [m for m, v in enumerate(arrays[c], start=1) if not v])
@@ -167,13 +154,13 @@ def check_overseas_confirm(
         )
 
     # ② 미업로드 연구소 — 합계는 올라온 것만 더하므로 금액은 그대로지만, 그 사실을 단서로 남긴다.
-    uploaded_pks = _uploaded_lab_pks(db, ym, version)
+    uploaded_pks = _uploaded_lab_pks(db, ym, version_type)
     by_code: dict[str, list] = {}
     for lab in labs:
         by_code.setdefault(lab.lab_code, []).append(lab)
     # 파트가 여러 개인 연구소(SARC)는 파트가 모두 올라와야 1건으로 센다.
     missing_labs = [
-        parts[0].name.split("·")[0].strip()
+        parts[0].lab_name
         for code, parts in sorted(by_code.items(), key=lambda kv: kv[1][0].sort_order)
         if not all(p.pk in uploaded_pks for p in parts)
     ]
@@ -185,15 +172,15 @@ def check_overseas_confirm(
         )
 
     # ③ CP 계약 — 미등록이면 CP 정산 칸이 빈칸인 채로 확정된다.
-    cp = get_cp_contract(year=basis_year, as_of=f"{basis_year:04d}-{month:02d}", db=db)
+    cp = get_cp_contract(year=year, as_of=year * 100 + month, db=db)
     if not cp.registered:
-        warnings.append(f"{basis_year}년 CP 계약이 등록되지 않아 CP 정산 칸이 빈칸이다(합계에서 빠진다).")
+        warnings.append(f"{year}년 CP 계약이 등록되지 않아 CP 정산 칸이 빈칸이다(합계에서 빠진다).")
 
     # ④ 증감사유 — 증감률이 기준치를 넘었는데 사유가 비었거나, 사유 저장 뒤 금액이 바뀌어 재확인이
     # 필요한 항목. 판정은 증감분석 화면과 같은 함수를 쓴다(두 군데서 따로 세면 숫자가 어긋난다).
     reason_missing = reason_stale = 0
     try:
-        chk = compute_reason_check(db, basis_year=basis_year, basis_month=month, kind=kind)
+        chk = compute_reason_check(db, yyyymm=ym, version_type=version_type)
         reason_missing, reason_stale = len(chk.missing), len(chk.stale)
     except HTTPException:
         # 비교 기준(전실행 등)이 아직 없으면 사유를 따질 수 없다 — 그건 경고가 아니라 "해당 없음"이다.
@@ -216,9 +203,8 @@ def check_overseas_confirm(
     note = " · ".join(parts) + " 확정" if parts else ""
 
     return OverseasConfirmCheck(
-        basis_year=basis_year,
-        basis_month=month,
-        kind=kind,
+        yyyymm=ym,
+        version_type=version_type,
         can_confirm=not blocking,
         blocking=blocking,
         warnings=warnings,
@@ -237,12 +223,11 @@ def check_overseas_confirm(
 # ---------- 인건비율 ----------
 @router.get("/overseas/labor-ratio", response_model=OverseasLaborRatio)
 def get_labor_ratio(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
     period: str = "y",
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> OverseasLaborRatio:
     """인건비율(인건비 ÷ 개발비(매출)) — 전체와 연구소별. 집계 화면의 인건비율 팝업과 같은 값이다.
@@ -250,38 +235,40 @@ def get_labor_ratio(
     기준은 /overseas/summary와 같다: 원화 환산 + CP는 계약 금액을 분기 말에 넣는다. 분기·연간은
     기간 합계끼리 나눈다 — 분모가 0이면 비율이 없으므로 0이 아니라 null로 돌려준다(화면 '—').
 
-    basis_month · kind(· plan_no)는 집계표와 같은 "어느 버전인가"다 — 기준월을
+    yyyymm(편성 기준연월) · version_type(· plan_version_code)는 집계표와 같은 "어느 버전인가"다 — 기준월을
     DB 최신 속보로 혼자 정하면 과거 버전의 인건비율을 낼 수 없다. 재료 읽기는
     집계표와 **같은 함수**(table_inputs)를 쓴다: 연구소 추리기·추가 행·환율 규칙이 갈리면
-    같은 화면의 집계표와 인건비율이 다른 분모를 쓴다."""
+    같은 화면의 집계표와 인건비율이 다른 분모를 쓴다.
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
     ix = PERIOD_IX.get(period)
     if ix is None:
         raise HTTPException(400, "period는 y(연간) | q1~q4 | m1~m12만 쓸 수 있다.")
 
-    inp = table_inputs(db, basis_year, version, False, basis_month, kind, plan_no)
+    inp = table_inputs(db, yyyymm, version, False, version_type, plan_version_code)
     if not inp.d:
         raise HTTPException(404, f"{inp.label} 데이터가 없다.")
-    basis_month = inp.basis_month
+    year, month = ym_year(inp.yyyymm), ym_month(inp.yyyymm)
     # 환율은 조회 기간에 드는 달만 본다 — 전체 12개월을 요구하면 아직 환율이 안 들어온 달 때문에
     # 지난 분기 비율도 못 내게 된다(table_inputs는 12개월을 보므로 여기서 따로 읽는다).
     rate_year, rate_month, rate_kind = (
-        (basis_year - 1, 12, "actual") if version == "prior" else (basis_year, basis_month, inp.api_version)
+        (year - 1, 12, "actual") if version == "prior" else inp.fx
     )
     labs = [
         lab
-        for lab in lab_views(db, f"{rate_year:04d}-{rate_month:02d}")
+        for lab in lab_views(db, rate_year * 100 + rate_month)
         if lab.is_active and (lab.part_code or "").upper() != "TOTAL"
     ]
     rate = rate_arrays(db, rate_year, rate_month, rate_kind, set(), ix)["USD"]
-    cp_total_q, cp_labor_q = cp_quarter_amounts(db, basis_year, f"{basis_year:04d}-{basis_month:02d}")
+    cp_total_q, cp_labor_q = cp_quarter_amounts(db, year, year * 100 + month)
 
     by_code: dict[str, dict] = {}
     for lab in labs:
-        # 파트가 여러 개인 연구소는 첫 파트 이름이 "SARC+ACL · CPU"라서 파트 꼬리를 떼야
-        # 연구소 줄 이름이 된다(/overseas/summary의 lab_rows와 같은 규칙).
+        # 연구소 줄 이름은 연구소명이다(파트 이름 "SARC+ACL · CPU"가 아니라 "SARC+ACL").
         acc = by_code.setdefault(
             lab.lab_code,
-            {"name": re.sub(r"\s*·.*$", "", lab.name), "sort": lab.sort_order, "tot": 0.0, "lab": 0.0},
+            {"name": lab.lab_name, "sort": lab.sort_order, "tot": 0.0, "lab": 0.0},
         )
         if lab.lab_code == "CP":
             # CP만 PL 대신 계약 금액을 분기 말에 넣는다(/overseas/summary와 같은 규칙).
@@ -306,12 +293,11 @@ def get_labor_ratio(
         rows.append(_row(code, a["name"], a["tot"], a["lab"]))
 
     return OverseasLaborRatio(
-        basis_year=basis_year,
-        basis_month=basis_month,
+        yyyymm=inp.yyyymm,
         period=period,
         version=version,
-        kind=inp.kind,
-        plan_no=inp.plan_no,
+        version_type=inp.version_type,
+        version_code=inp.version_code,
         version_label=inp.label,
         rows=rows,
         note=(
@@ -326,7 +312,7 @@ def _lab_groups(labs: dict, pks: list[str]) -> list[LabGroup]:
     """표의 연구소 줄 순서. 프런트 ovLabsFromApi와 같은 규칙으로 묶고 정렬해야 한다 —
     화면은 /overseas/labs 목록을 lab_code로 묶고 sort_order로 정렬해서 행을 그린다.
 
-    하위 줄 라벨은 파트 이름에서 뽑는다("SARC+ACL · GPU (ACL)" → "GPU (ACL)"). 프런트는
+    하위 줄 라벨은 파트명이다("GPU (ACL)"). 프런트는
     여기를 SARC:CPU · SARC:GPU로 **하드코딩**해 뒀는데, 그러면 파트 구성이 바뀔 때 화면이
     못 따라간다 — 서버는 기준정보를 보고 만든다.
     """
@@ -338,22 +324,18 @@ def _lab_groups(labs: dict, pks: list[str]) -> list[LabGroup]:
     for code, rows in by_code.items():
         first = rows[0]
         multi = len(rows) > 1
-        name = first.name.split(" · ")[0] if multi else first.name
-        parts = tuple(
-            (r.pk, r.name.split(" · ", 1)[1] if " · " in r.name else (r.part_code or r.pk))
-            for r in rows
-        ) if multi else ()
-        groups.append(LabGroup(code, name, first.country or "", tuple(r.pk for r in rows), parts))
+        name = first.lab_name
+        parts = tuple((r.pk, r.part_name or r.part_code or r.pk) for r in rows) if multi else ()
+        groups.append(LabGroup(code, name, tuple(r.pk for r in rows), parts))
     return groups
 
 
 @router.get("/overseas/lab-tables", response_model=LabTablesOut, dependencies=[Depends(scenario_pick)])
 def get_lab_tables(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> LabTablesOut:
     """집계 화면 탭 ①②③(연구소별 표 10장)을 **서버가 계산해서** 내려준다.
@@ -368,10 +350,13 @@ def get_lab_tables(
     CP 계약이 없는 해는 ①을 빼고 돌려준다 — 보정할 재료가 없는데 표를 내면 "보정했다"고 읽히는
     빈 표가 나간다. 화면은 받은 표만 서버 값으로 그리고, ① 탭에는 계약을 올리라는 안내를 띄운다.
 
-    basis_month · kind · plan_no는 "어느 버전의 표인가"다(④와 같다 — table_inputs 참고).
-        """
-    inp = table_inputs(db, basis_year, version, True, basis_month, kind, plan_no)
-    cp_total, cp_labor = cp_quarter_amounts(db, basis_year, f"{basis_year:04d}-{inp.basis_month:02d}")
+    yyyymm(편성 기준연월) · version_type · plan_version_code는 "어느 버전의 표인가"다(④와 같다 — table_inputs 참고).
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
+    inp = table_inputs(db, yyyymm, version, True, version_type, plan_version_code)
+    year, month = ym_year(inp.yyyymm), ym_month(inp.yyyymm)
+    cp_total, cp_labor = cp_quarter_amounts(db, year, year * 100 + month)
     tables = lab_tables(
         _lab_groups(inp.labs, inp.pks),
         inp.d,
@@ -380,11 +365,10 @@ def get_lab_tables(
         (cp_total, cp_labor) if (cp_total or cp_labor) else None,
     )
     return LabTablesOut(
-        basis_year=basis_year,
-        basis_month=inp.basis_month,
+        yyyymm=inp.yyyymm,
         version=version,
-        kind=inp.kind,
-        plan_no=inp.plan_no,
+        version_type=inp.version_type,
+        version_code=inp.version_code,
         version_label=inp.label,
         tables={k: LabTable(**v) for k, v in tables.items()},
     )
@@ -392,12 +376,11 @@ def get_lab_tables(
 
 @router.get("/overseas/aggregate-table", response_model=AggregateTable, dependencies=[Depends(scenario_pick)])
 def get_aggregate_table(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
     mode: str = "krw",
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> AggregateTable:
     """집계 화면 ① 전체 계정 표(손익계산서형 45행 × 17칸)를 **서버가 계산해서** 내려준다.
@@ -409,15 +392,17 @@ def get_aggregate_table(
     mode=krw면 월별 적용 환율로 환산한다(실적 구간은 말일/월평균 규칙을 따른다). usd면 저장
     단위(K$) 그대로다 — 환율을 안 거치므로 환율이 안 들어간 달도 값이 보인다.
 
-    basis_month · kind(속보|실적|경영계획) · plan_no는 "어느 버전의 표인가"다. 안 주면 지금
+    yyyymm(편성 기준연월) · version_type(속보|실적|경영계획) · plan_version_code는 "어느 버전의 표인가"다. 안 주면 지금
     편성 중인 속보로 떨어진다 — 화면이 과거 버전을 띄울 때는 반드시 같이 보내야 한다
     (안 보내면 어느 버전을 보고 있든 최신 속보 표가 그려진다 · table_inputs 참고).
-    """
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
     if mode not in ("usd", "krw"):
         raise HTTPException(400, "mode는 usd | krw만 쓸 수 있다.")
 
-    inp = table_inputs(db, basis_year, version, mode == "krw", basis_month, kind, plan_no)
-    month, pks, rate = inp.basis_month, inp.pks, inp.rate
+    inp = table_inputs(db, yyyymm, version, mode == "krw", version_type, plan_version_code)
+    pks, rate = inp.pks, inp.rate
     rows = pl_rows(pks, inp.d, inp.extras, mode, rate)
     unit = "K$" if mode == "usd" else "원"
     # 집계에서 추가한 파생 행(계산 행)은 **재료를 환산한 뒤** 계산한다(services/extra_rows.
@@ -426,18 +411,17 @@ def get_aggregate_table(
     derived_rows = [
         r
         for r in read_extra_rows(
-            db, yyyymm=inp.extras_yyyymm, version=inp.api_version, lab_pk=ALL_SCOPE,
+            db, yyyymm=inp.extras_yyyymm, version_type=inp.api_version, lab_pk=ALL_SCOPE,
             rate=rate if mode == "krw" else None,
         )
         if r.is_derived
     ]
     derived_cols = _derived_cols(db, inp, rows, mode, derived_rows)
     return AggregateTable(
-        basis_year=basis_year,
-        basis_month=month,
+        yyyymm=inp.yyyymm,
         version=version,
-        kind=inp.kind,
-        plan_no=inp.plan_no,
+        version_type=inp.version_type,
+        version_code=inp.version_code,
         version_label=inp.label,
         mode=mode,
         # 캡션에 버전을 적는다 — 과거 버전을 띄웠을 때 화면·엑셀만 보고도 어느 버전 표인지 알아야
@@ -503,7 +487,7 @@ def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: l
             select(ExtraCol).where(
                 ExtraCol.account_key == ACCOUNT_KEY,
                 ExtraCol.yyyymm == inp.extras_yyyymm,
-                ExtraCol.version == inp.api_version,
+                ExtraCol.version_type == inp.api_version,
                 ExtraCol.scope_key == ALL_SCOPE,
                 ExtraCol.is_derived.is_(True),
             )
@@ -538,11 +522,10 @@ def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: l
 
 @router.get("/overseas/labor-ratio-table", response_model=LaborRatioTable, dependencies=[Depends(scenario_pick)])
 def get_labor_ratio_table(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> LaborRatioTable:
     """집계 화면 **인건비율 팝업**(연구소 줄을 펼치면 인건비 · 개발비가 나오는 그 표).
@@ -551,17 +534,18 @@ def get_labor_ratio_table(
     얼마야"에 답하는 값)이고, 이쪽은 팝업 모양 그대로 달러(K$) · CP는 올라온 PL 그대로 · 17칸 ·
     파트까지다. 단위가 다른 건 팝업이 "환율과 상관없이 비율만 본다"는 화면이기 때문이다.
     환율을 안 쓰므로 적용 환율이 없는 달에도 비율은 나온다(with_rate=False).
-    """
-    inp = table_inputs(db, basis_year, version, False, basis_month, kind, plan_no)
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
+    inp = table_inputs(db, yyyymm, version, False, version_type, plan_version_code)
     if not inp.d:
         raise HTTPException(404, f"{inp.label} 데이터가 없다.")
     blocks = labor_ratio_groups(_lab_groups(inp.labs, inp.pks), inp.d, inp.extras)
     return LaborRatioTable(
-        basis_year=basis_year,
-        basis_month=inp.basis_month,
+        yyyymm=inp.yyyymm,
         version=version,
-        kind=inp.kind,
-        plan_no=inp.plan_no,
+        version_type=inp.version_type,
+        version_code=inp.version_code,
         version_label=inp.label,
         unit="K$",
         blocks=[LaborRatioBlock(**b) for b in blocks],
@@ -575,11 +559,10 @@ def get_labor_ratio_table(
 
 @router.get("/overseas/lab-monthly", response_model=LabMonthlyOut, dependencies=[Depends(scenario_pick)])
 def get_lab_monthly(
-    basis_year: int,
+    yyyymm: int | None = None,
     version: str = "cur",
-    basis_month: int | None = None,
-    kind: str = "forecast",
-    plan_no: str | None = None,
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> LabMonthlyOut:
     """연구소 **파트** 단위 월별 원화 개발비(매출) — 마감 2단계 전표 매핑이 쓴다.
@@ -588,21 +571,23 @@ def get_lab_monthly(
     갈린다.
 
     CP 분기 보정을 넣는다(계약 금액 ÷ 4를 3 · 6 · 9 · 12월에) — 마감 화면이 쓰던 krwq 모드와 같다.
-    """
-    inp = table_inputs(db, basis_year, version, True, basis_month, kind, plan_no)
+
+    plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+    지금 보는 차수다. 안 주면 ★ 기본 차수."""
+    inp = table_inputs(db, yyyymm, version, True, version_type, plan_version_code)
     if not inp.d:
         raise HTTPException(404, f"{inp.label} 데이터가 없다.")
-    cp_total, cp_labor = cp_quarter_amounts(db, basis_year, f"{basis_year:04d}-{inp.basis_month:02d}")
+    year, month = ym_year(inp.yyyymm), ym_month(inp.yyyymm)
+    cp_total, cp_labor = cp_quarter_amounts(db, year, year * 100 + month)
     rows, total = lab_monthly_krw(
         inp.labs, inp.pks, inp.d, inp.extras, inp.rate,
         (cp_total, cp_labor) if (cp_total or cp_labor) else None,
     )
     return LabMonthlyOut(
-        basis_year=basis_year,
-        basis_month=inp.basis_month,
+        yyyymm=inp.yyyymm,
         version=version,
-        kind=inp.kind,
-        plan_no=inp.plan_no,
+        version_type=inp.version_type,
+        version_code=inp.version_code,
         version_label=inp.label,
         unit="원",
         rows=[LabMonthlyRow(**r) for r in rows],

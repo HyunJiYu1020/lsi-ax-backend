@@ -128,7 +128,7 @@ def test_materials_match_the_aggregate_table(db):
     materials = months_by_category(db, ALL_SCOPE, "forecast", YYYYMM)
     if not materials.get("sal"):
         pytest.skip(f"{YYYYMM} 속보에 급여 데이터가 없다")
-    table = get_aggregate_table(BASIS_YEAR, "cur", "usd", BASIS_MONTH, "forecast", None, db)
+    table = get_aggregate_table(BASIS_YEAR * 100 + BASIS_MONTH, "cur", "usd", "forecast", None, db)
     row = next(r for r in table.rows if r.key == "sal")
     assert sum(materials["sal"]) == pytest.approx(row.values[16])
 
@@ -137,7 +137,7 @@ def test_materials_match_the_aggregate_table(db):
 def _add_derived(db, row_key: str, label: str, op: str, operands: list[str]):
     return upsert_extra_row(
         ExtraRowIn(
-            lab_pk=ALL_SCOPE, version="forecast", yyyymm=YYYYMM, row_key=row_key, label=label,
+            lab_pk=ALL_SCOPE, version_type="forecast", yyyymm=YYYYMM, row_key=row_key, label=label,
             anchor_key="labor", is_derived=True, formula={"op": op, "operands": operands},
         ),
         db=db,
@@ -154,8 +154,8 @@ def test_table_returns_derived_rows_in_its_own_unit(db):
     _add_derived(db, "der_t_money", "급여+상여", "sum_elementwise", ["sal", "bonus"])
     _add_derived(db, "der_t_ratio", "상여 비중", "div_elementwise", ["bonus", "sal"])
 
-    usd = get_aggregate_table(BASIS_YEAR, "cur", "usd", BASIS_MONTH, "forecast", None, db)
-    krw = get_aggregate_table(BASIS_YEAR, "cur", "krw", BASIS_MONTH, "forecast", None, db)
+    usd = get_aggregate_table(BASIS_YEAR * 100 + BASIS_MONTH, "cur", "usd", "forecast", None, db)
+    krw = get_aggregate_table(BASIS_YEAR * 100 + BASIS_MONTH, "cur", "krw", "forecast", None, db)
 
     u_money, k_money = _derived(usd, "der_t_money"), _derived(krw, "der_t_money")
     u_ratio, k_ratio = _derived(usd, "der_t_ratio"), _derived(krw, "der_t_ratio")
@@ -175,7 +175,7 @@ def test_table_returns_derived_rows_in_its_own_unit(db):
 def test_derived_rows_are_only_the_derived_ones(db):
     """원시 행(취합에서 올라온 값 행)은 이 칸에 섞이지 않는다 — 화면이 두 번 그린다."""
     _add_derived(db, "der_t_only", "급여+상여", "sum_elementwise", ["sal", "bonus"])
-    table = get_aggregate_table(BASIS_YEAR, "cur", "usd", BASIS_MONTH, "forecast", None, db)
+    table = get_aggregate_table(BASIS_YEAR * 100 + BASIS_MONTH, "cur", "usd", "forecast", None, db)
     assert table.derived_rows, "파생 행이 비어서 왔다"
     assert all(r.is_derived for r in table.derived_rows)
     assert all(r.lab_pk == ALL_SCOPE for r in table.derived_rows)

@@ -54,7 +54,7 @@ def check_labels(labels: dict[str, str]) -> dict[str, str]:
 
 
 def replace_cost_headers(
-    db: Session, lab_pk: str, version: str, yyyymm: int, labels: dict[str, str], source_file: str = ""
+    db: Session, lab_pk: str, version_type: str, yyyymm: int, labels: dict[str, str], source_file: str = ""
 ) -> int:
     """(연구소 · 버전 · 기준월) 하나의 머리글을 통째로 바꿔 넣는다. 넣은 열 수를 돌려준다.
 
@@ -64,7 +64,7 @@ def replace_cost_headers(
     db.execute(
         delete(OverseasCostHeader).where(
             OverseasCostHeader.lab_pk == lab_pk,
-            OverseasCostHeader.version == version,
+            OverseasCostHeader.version_type == version_type,
             OverseasCostHeader.yyyymm == yyyymm,
         )
     )
@@ -74,7 +74,7 @@ def replace_cost_headers(
         insert(OverseasCostHeader),
         [
             {
-                "lab_pk": lab_pk, "version": version, "yyyymm": yyyymm,
+                "lab_pk": lab_pk, "version_type": version_type, "yyyymm": yyyymm,
                 "col_key": col_key, "label": label, "source_file": source_file or "",
             }
             for col_key, label in sorted(clean.items(), key=lambda kv: col_sort_key(kv[0]))
@@ -84,21 +84,21 @@ def replace_cost_headers(
 
 
 def read_cost_headers(
-    db: Session, yyyymm: int, version: str | None = None, lab_pk: str | None = None
+    db: Session, yyyymm: int, version_type: str | None = None, lab_pk: str | None = None
 ) -> list[CostHeaderOut]:
     """연구소별로 묶은 머리글 한 벌 목록. 열이 하나도 없는 연구소는 아예 나오지 않는다 —
     "머리글이 없다"와 "빈 머리글이 있다"를 화면에서 구별할 수 있어야 한다."""
     stmt = select(OverseasCostHeader).where(OverseasCostHeader.yyyymm == yyyymm)
-    if version:
-        stmt = stmt.where(OverseasCostHeader.version == version)
+    if version_type:
+        stmt = stmt.where(OverseasCostHeader.version_type == version_type)
     if lab_pk:
         stmt = stmt.where(OverseasCostHeader.lab_pk == lab_pk)
     by_sheet: dict[tuple[str, str], CostHeaderOut] = {}
     for r in db.scalars(stmt.order_by(OverseasCostHeader.lab_pk, OverseasCostHeader.id)):
-        sheet = by_sheet.get((r.lab_pk, r.version))
+        sheet = by_sheet.get((r.lab_pk, r.version_type))
         if sheet is None:
-            sheet = by_sheet[(r.lab_pk, r.version)] = CostHeaderOut(
-                lab_pk=r.lab_pk, version=r.version, yyyymm=r.yyyymm, labels={}, source_file=r.source_file
+            sheet = by_sheet[(r.lab_pk, r.version_type)] = CostHeaderOut(
+                lab_pk=r.lab_pk, version_type=r.version_type, yyyymm=r.yyyymm, labels={}, source_file=r.source_file
             )
         sheet.labels[r.col_key] = r.label
     return [by_sheet[k] for k in sorted(by_sheet)]

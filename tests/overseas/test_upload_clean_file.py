@@ -32,8 +32,8 @@ def _screen_basis() -> str:
 
     화면은 **현재 달력 월**로 부팅한다(core.js verSeed · verNowM: 2026년 목업이라 그 해로 가둔다).
     서버의 최신 속보월(current_basis_month)이 아니다 — 11월에 10월 속보가 최신이어도 화면은 11월을
-    열고 전실행으로 10월 속보를 본다. 전에 여기서 current_basis_month를 쓰다가 그 둘이 갈리면서
-    한 달 어긋난 파일이 만들어졌다."""
+    열고 전실행으로 10월 속보를 본다. current_basis_month를 쓰면 그 둘이 갈릴 때 한 달 어긋난 파일이
+    만들어진다."""
     from datetime import date
 
     today = date.today()
