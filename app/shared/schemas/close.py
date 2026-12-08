@@ -25,6 +25,19 @@ class VoucherLine(BaseModel):
     fc_amount: float = 0
     krw_amount: float = 0
     ref_no: str = ""
+    assignment: str = ""  # ERP 지정(Assignment). 안 주면 빈 문자열
+    # ERP 전표 양식(v2)의 나머지 열. 분류 조건이 이 열로도 걸리므로 받아서 담는다 —
+    # 안 받으면 "User Name이 ~인 전표" 조건이 화면에서만 걸리고 서버는 못 본다.
+    samsung_doc_no: str = ""
+    business: str = ""
+    doc_type: str = ""
+    job_category: str = ""
+    local_currency: str = ""
+    user_name: str = ""
+    doc_date: str = ""  # "YYYY-MM-DD"
+    functional_area: str = ""
+    customer: str = ""
+    ver: str = ""
 
 
 class VoucherOut(VoucherLine):
@@ -40,8 +53,7 @@ class VoucherIngestIn(BaseModel):
     """전표 적재. 같은 (연월·전표번호·라인)이 다시 오면 전표는 덮어쓰고 매핑은 남긴다
     (공통 RULE: 전표 재수신 시 기존 매핑 유지, 신규만 매칭)."""
 
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     source_file: str = ""
     # True면 이 연월의 기존 전표 중 이번에 안 온 것을 지운다(전기 취소분 반영). 매핑은 지우지 않는다.
     replace: bool = True
@@ -60,9 +72,49 @@ class AccountSummaryRow(BaseModel):
     weak_count: int = 0
 
 
+class CriterionRule(BaseModel):
+    """조건 한 줄. **같은 조건(group) 안의 줄은 AND**, 조건끼리는 OR이다.
+
+    match_op 2종(equals · contains) × negate = 화면 연산자 4종(같음 · 같지 않음 · 포함 ·
+    포함하지 않음). 기준정보에서 고른 코드는 equals, 직접 입력하는 적요·거래처는 contains가 기본이다.
+
+    ref_* 는 "기준정보에서 무엇을 보고 값을 골랐는지"의 기록이고 매칭에는 쓰이지 않는다 —
+    기준정보가 나중에 바뀌어도 match_values는 그대로여서 지난 분류 기준이 흔들리지 않는다."""
+
+    voucher_field: str  # close_vouchers의 컬럼명 (cost_center · text · assignment …)
+    match_op: str = "equals"  # equals | contains
+    negate: bool = False
+    match_values: list[str] = []
+    ref_table: str = ""  # acct | dept | prod | osDrop | "" (직접 입력)
+    ref_filter_col: str = ""
+    ref_filter_text: str = ""
+    ref_filter_op: str = ""
+    ref_filter_negate: bool = False
+    note: str = ""
+
+
+class CriteriaGroup(BaseModel):
+    """조건 하나 = AND 묶음. group_no는 서버가 배열 순서로 매긴다(화면 순서가 곧 번호다)."""
+
+    rules: list[CriterionRule] = []
+
+
+class AccountCriteriaOut(BaseModel):
+    """계정 하나의 분류 조건 전체. 읽기·쓰기 모두 **계정 단위 통째로** 다룬다 —
+    조건 순서가 키라서 한 줄만 고치는 PATCH를 두면 group_no·seq가 어긋난다
+    (기준정보 표들이 '연도 전체 교체'로 저장하는 것과 같은 이유)."""
+
+    account_key: str
+    groups: list[CriteriaGroup] = []
+
+
+class AccountCriteriaIn(BaseModel):
+    account_key: str
+    groups: list[CriteriaGroup] = []
+
+
 class VoucherIngestResult(BaseModel):
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     received: int = 0
     deleted: int = 0
     # 기존 매핑이 그대로 살아남은 전표 수 / 새로 AI 매칭한 전표 수.
@@ -71,14 +123,9 @@ class VoucherIngestResult(BaseModel):
     unclassified: int = 0
     by_account: list[AccountSummaryRow] = []
     note: str = ""
-
-
-class DeptRule(BaseModel):
-    cost_center: str = ""
-    account_code: str
-    account_key: str
-    is_shared: bool = False
-    note: str = ""
+    # 원화 금액이 비어 와서 서버가 환율(그 전기월 실적 평균)로 환산한 줄 수 / 그 달 환율이 없어 환산 못 한 줄.
+    krw_converted: int = 0
+    krw_no_rate: list[str] = []
 
 
 class MatchRuleOut(BaseModel):
@@ -86,10 +133,12 @@ class MatchRuleOut(BaseModel):
     account_key: str
     match_field: str
     match_value: str
+    match_op: str = ""  # "" = 필드별 기본(text는 contains, 나머지 equals)
     scope_key: str = ""
     excluded: bool = False
     hit_count: int = 0
     note: str = ""
+    rejected: bool = False
     created_at: str = ""
 
 
@@ -97,15 +146,18 @@ class MatchRuleIn(BaseModel):
     """규칙 등록 = "앞으로 이렇게" 승인. 승인 없이 서버가 규칙을 만들지 않는다."""
 
     account_key: str = "overseas"
-    match_field: str  # vendor | text | cost_center | project
+    match_field: str  # vendor | text | cost_center | project | assignment
     match_value: str
+    match_op: str = ""  # "" | equals | contains | starts_with
     scope_key: str = ""
     excluded: bool = False
     hit_count: int = 0
     note: str = ""
+    # True면 "[닫기] — 이 제안은 규칙으로 만들지 않는다"를 저장한다. 규칙으로 쓰이지 않고, 같은
+    # 제안이 다음 조회에 다시 뜨지 않게만 한다(TC-085).
+    rejected: bool = False
     # True면 등록과 동시에 이 연월의 미매핑·AI 추천 전표에 규칙을 적용한다(담당자 수정은 건드리지 않는다).
-    apply_basis_year: int | None = None
-    apply_basis_month: int | None = None
+    apply_yyyymm: int | None = None
 
 
 class RuleSuggestion(BaseModel):
@@ -155,8 +207,7 @@ class OverseasMappingResult(BaseModel):
     """2단계 가공 · 해외연구소 작업대 한 벌. 상단 표(labs) · 전표별 추천(vouchers/maps) ·
     제외·이관 집계 · 규칙 제안까지 한 번에 내려 화면이 합산을 다시 하지 않게 한다."""
 
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     prev_label: str = ""  # "2026년 9월 속보" 같은 전실행 라벨 — 비교 기준 이름은 서버가 만든다
     labs: list[LabMappingRow] = []
     vouchers: list[VoucherOut] = []
@@ -191,8 +242,7 @@ class MapEdit(BaseModel):
 
 
 class MapEditIn(BaseModel):
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     account_key: str = "overseas"
     edits: list[MapEdit]
 
@@ -208,8 +258,7 @@ class StageOut(BaseModel):
     """계정 하나의 결산 상태. 해외연구소는 mapping_done이 '1차 완료'이고 account_done(실적
     시뮬레이션 [확정])과 따로 간다 — 1차 없이도 2차를 진행할 수 있다."""
 
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     account_key: str
     account_name: str = ""
     mapping_done: bool = False
@@ -224,8 +273,7 @@ class StageOut(BaseModel):
 
 
 class StageIn(BaseModel):
-    basis_year: int
-    basis_month: int
+    yyyymm: int
     account_key: str = "overseas"
     mapping_done: bool
     note: str = ""

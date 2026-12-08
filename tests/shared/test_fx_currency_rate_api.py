@@ -25,7 +25,7 @@ TEST_CUR = "XTS"
 def _seed_usd(db) -> None:
     """현지통화 적용 환율은 그 달 USD 값과 결합해서 나온다 — USD가 없으면 뭘 넣어도 결과가 비어서
     테스트가 "안 들어갔다"와 "USD가 없다"를 구분하지 못한다."""
-    db.add(FxRate(year_month=f"{TEST_YEAR}-06", currency_code="USD", kind="forecast", rate=1300.0))
+    db.add(FxRate(yyyymm=TEST_YEAR * 100 + 6, currency_code="USD", kind="forecast", rate=1300.0))
     db.flush()
 
 
@@ -47,14 +47,14 @@ def test_save_fx_rate_fills_coverage_and_reaches_applied_table(db):
     _seed_usd(db)
 
     cov = save_fx_rate(
-        FxRateIn(year_month=f"{TEST_YEAR}-06", currency_code=TEST_CUR.lower(), rate=95.3), db
+        FxRateIn(yyyymm=TEST_YEAR * 100 + 6, currency_code=TEST_CUR.lower(), rate=95.3), db
     )
 
     assert cov.registered is True
     assert cov.forecast_months == [6]
 
     # 적용 환율 표까지 다시 만들어졌는지 — 여기까지 와야 집계가 그 통화를 환산한다.
-    rows = applied_rows(db, TEST_YEAR, 6, "forecast", "avg")
+    rows = applied_rows(db, TEST_YEAR * 100 + 6, "forecast", "avg")
     by_month = {r.target_month: r.rate for r in rows if r.currency_code == TEST_CUR}
     assert by_month[6] == pytest.approx(round(1300.0 / 95.3, 2))
     # 속보는 "그 달 이하의 가장 최근 값"을 이후 달에도 쓴다 — 한 달만 넣어도 연말까지 채워진다.
@@ -65,11 +65,11 @@ def test_save_fx_rate_fills_coverage_and_reaches_applied_table(db):
 @pytest.mark.parametrize(
     "body",
     [
-        FxRateIn(year_month=f"{TEST_YEAR}-06", currency_code=TEST_CUR, rate=1.0, kind="월평균"),
-        FxRateIn(year_month=f"{TEST_YEAR}-06", currency_code="WONS", rate=1.0),
-        FxRateIn(year_month=f"{TEST_YEAR}-13", currency_code=TEST_CUR, rate=1.0),
+        FxRateIn(yyyymm=TEST_YEAR * 100 + 6, currency_code=TEST_CUR, rate=1.0, kind="월평균"),
+        FxRateIn(yyyymm=TEST_YEAR * 100 + 6, currency_code="WONS", rate=1.0),
+        FxRateIn(yyyymm=TEST_YEAR * 100 + 13, currency_code=TEST_CUR, rate=1.0),
         # 0은 "환율이 없다"와 "환율이 0이다"를 섞어버린다 — 적용 환율이 NULL과 0을 가르는 이유다.
-        FxRateIn(year_month=f"{TEST_YEAR}-06", currency_code=TEST_CUR, rate=0),
+        FxRateIn(yyyymm=TEST_YEAR * 100 + 6, currency_code=TEST_CUR, rate=0),
     ],
 )
 def test_save_fx_rate_rejects_bad_input(db, body):
@@ -84,32 +84,33 @@ def test_coverage_endpoint_uppercases_the_currency(db):
 
 
 def test_lab_currency_warning_appears_then_clears(db):
-    effective_from = f"{TEST_YEAR}-06"
+    effective_from = TEST_YEAR * 100 + 6
     warning = lab_currency_warning(db, TEST_CUR, effective_from)
     assert warning is not None
     assert TEST_CUR in warning and f"{TEST_CUR}/$" in warning  # 통화와 입력 단위를 같이 알려준다
 
     _seed_usd(db)
-    save_fx_rate(FxRateIn(year_month=effective_from, currency_code=TEST_CUR, rate=95.3), db)
+    save_fx_rate(FxRateIn(yyyymm=effective_from, currency_code=TEST_CUR, rate=95.3), db)
     assert lab_currency_warning(db, TEST_CUR, effective_from) is None
 
 
 def test_lab_currency_warning_when_forecast_starts_after_the_change(db):
-    """환율이 있긴 한데 적용 시점 이후 것뿐이면, 그 시점부터 연말까지가 환산되지 않는다 —
-    적용 환율은 '그 달 이하의 가장 최근 속보'를 쓰기 때문이다."""
-    db.add(FxRate(year_month=f"{TEST_YEAR}-09", currency_code=TEST_CUR, kind="forecast", rate=95.3))
+    """환율이 있긴 한데 적용 시점 달의 속보가 없으면, 그 시점부터 연말까지가 환산되지 않는다 —
+    속보 구간은 기준월 속보만 쓰고 이전·이후 달 속보로 대신 채우지 않기 때문이다."""
+    db.add(FxRate(yyyymm=TEST_YEAR * 100 + 9, currency_code=TEST_CUR, kind="forecast", rate=95.3))
     db.flush()
 
-    warning = lab_currency_warning(db, TEST_CUR, f"{TEST_YEAR}-06")
+    warning = lab_currency_warning(db, TEST_CUR, TEST_YEAR * 100 + 6)
     assert warning is not None
     assert "6~12월" in warning
 
 
-def test_upsert_lab_returns_the_fx_warning_in_its_response(db):
+def test_upsert_lab_returns_the_fx_warning_in_its_response(db, editing_month):
     """경고는 따로 조회해야 보이는 게 아니라 저장 응답에 실려 온다 — 따로 두면 호출하는 쪽이
     빼먹고, 빼먹은 티도 안 난다."""
+    editing_month(TEST_YEAR * 100 + 6)
     out = upsert_lab(
-        LabIn(lab_code="ZZT", name="테스트연구소", currency=TEST_CUR, effective_from=f"{TEST_YEAR}-06"),
+        LabIn(lab_code="ZZT", name="테스트연구소", currency=TEST_CUR),
         db,
     )
     assert out.currency == TEST_CUR  # 환율이 없어도 등록 자체는 성공한다
@@ -119,4 +120,4 @@ def test_upsert_lab_returns_the_fx_warning_in_its_response(db):
 def test_krw_lab_never_asks_for_a_rate(db):
     """원화 연구소에는 환율 입력을 요구하면 안 된다 — 원/원 환율이란 건 없어서 입력할 방법도 없고,
     요구하면 꺼지지 않는 경고가 된다(챗봇으로 '한국 연구소 추가'를 하면 바로 걸린다)."""
-    assert lab_currency_warning(db, "KRW", f"{TEST_YEAR}-06") is None
+    assert lab_currency_warning(db, "KRW", TEST_YEAR * 100 + 6) is None

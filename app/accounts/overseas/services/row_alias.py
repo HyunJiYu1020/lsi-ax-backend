@@ -1,7 +1,7 @@
 """업로드 행 이름 맞추기 (Travel Exp ↔ Travel Expense).
 
 판정 규칙은 app/shared/core/row_match.py에 있다. 여기는 "무엇과 비교할지"(후보 목록)와 "사람이
-답한 결과"(overseas_row_aliases)를 맡는다. 자동으로 합치지 않는다 — 후보만 돌려주고, 합칠지는
+답한 결과"(row_aliases)를 맡는다. 자동으로 합치지 않는다 — 후보만 돌려주고, 합칠지는
 화면이 사람에게 묻는다. 한 번 답한 이름은 다음 업로드부터 resolved로 바로 내려가서 다시 묻지 않는다.
 """
 
@@ -12,7 +12,7 @@ from app.accounts.overseas.cost_groups import CATEGORY_LABELS, CATEGORY_LABELS_E
 from app.shared.core import row_match
 from app.shared.models.common import CostEntry
 from app.shared.models.generic import RowAlias
-from app.accounts.overseas.services.extra_rows import check_version
+from app.accounts.overseas.services.extra_rows import check_version_type
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, ALL_SCOPE
 
 
@@ -27,7 +27,7 @@ def alias_rows(db: Session, norms: list[str]) -> dict[str, RowAlias]:
     }
 
 
-def match_candidates(db: Session, yyyymm: str, version: str | None) -> list[dict]:
+def match_candidates(db: Session, yyyymm: int, version_type: str | None) -> list[dict]:
     """비교 대상: ① 고정 비용항목(집계로 계산되는 그룹 행은 제외 — 거기에 값을 꽂을 수 없다),
     ② 그 달에 이미 쓰이는 추가 행(연구소 전체에서 모은 이름, 어느 연구소가 쓰는지까지)."""
     out: list[dict] = [
@@ -37,13 +37,13 @@ def match_candidates(db: Session, yyyymm: str, version: str | None) -> list[dict
     ]
 
     stmt = select(CostEntry).where(
-        CostEntry.account_code == ACCOUNT_KEY,
+        CostEntry.account_key == ACCOUNT_KEY,
         CostEntry.label.is_not(None),
         CostEntry.yyyymm == yyyymm,
         CostEntry.is_derived.is_(False),
     )
-    if version:
-        stmt = stmt.where(CostEntry.version == check_version(version))
+    if version_type:
+        stmt = stmt.where(CostEntry.version_type == check_version_type(version_type))
     by_norm: dict[str, dict] = {}
     for entry in db.scalars(stmt):
         label = (entry.label or "").strip()

@@ -1,7 +1,7 @@
 """해외연구소 편성 "증감사유 · 외주용역" 시트의 예시(더미) 데이터를 DB에 채운다.
 
-프로토타입 화면(frontend-html/shared/core.js의 ovSeedX)이 브라우저 메모리에만 만들던 예시를,
-같은 규칙·같은 문장 템플릿으로 서버에서 만들어 적재한다 — 브라우저 저장소를 비우거나 다른 PC에서
+예시는 화면(frontend-html/shared/core.js의 ovSeedX)과 같은 규칙·같은 문장 템플릿으로
+서버에서 만들어 적재한다 — 브라우저 저장소를 비우거나 다른 PC에서
 열어도 같은 화면이 나오게 하려는 것.
 
 금액은 비용 시트(cost_entries)에서 그대로 읽어 쓴다:
@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.cost_groups import GROUP_CALC
+from app.shared.core.periods import ym_month, ym_year
 from app.db.session import SessionLocal
 from app.accounts.overseas.models import OverseasLab, OverseasReasonRow, OverseasVendorRow, OverseasVendorRowDetail
 from app.shared.models.common import CostEntry, CostEntryDetail
@@ -156,12 +157,13 @@ def _hc_remark(diff: float) -> str:
 
 # ---------- 비용 시트(cost_entries) 읽기 ----------
 
-def _basis(db: Session) -> tuple[str, str]:
-    """(기준월 속보 yyyymm, 그 앞의 최신 실적 yyyymm). 화면의 "당월 속보 / 전실행"에 해당한다."""
+def _basis(db: Session) -> tuple[int, int]:
+    """(기준월 속보 yyyymm, 그 앞의 최신 실적 yyyymm). 화면의 "당월 속보 / 전실행"에 해당한다.
+    앞선 실적이 없으면 두 번째 값은 0이다."""
     forecast_yms = sorted(
         db.scalars(
             select(CostEntry.yyyymm)
-            .where(CostEntry.account_code == ACCOUNT_KEY, CostEntry.version == "forecast")
+            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == "forecast")
             .distinct()
         )
     )
@@ -172,12 +174,17 @@ def _basis(db: Session) -> tuple[str, str]:
         ym
         for ym in db.scalars(
             select(CostEntry.yyyymm)
-            .where(CostEntry.account_code == ACCOUNT_KEY, CostEntry.version == "actual")
+            .where(CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == "actual")
             .distinct()
         )
         if ym < cur_ym
     )
-    return cur_ym, (actual_yms[-1] if actual_yms else "")
+    return cur_ym, (actual_yms[-1] if actual_yms else 0)
+
+
+def _yy_mm(ym: int) -> str:
+    """202609 -> "2609". 시트 라벨("M2609A")과 파일명에 쓰는 두 자리 연도 + 월 표기."""
+    return f"{ym % 10000:04d}"
 
 
 def _lab_parts(db: Session) -> dict[str, list[str]]:
@@ -185,14 +192,14 @@ def _lab_parts(db: Session) -> dict[str, list[str]]:
     올라오므로 파트를 합쳐야 한다. "SARC:TOTAL"은 연구소가 따로 보내준 총계 행이라 더하면 두 번
     세는 셈이 되어 제외한다."""
     parts: dict[str, list[str]] = {}
-    for lab in db.scalars(select(OverseasLab).order_by(OverseasLab.sort_order, OverseasLab.pk)):
-        if lab.pk == "_ETC" or lab.part_code == "TOTAL":
+    for lab in db.scalars(select(OverseasLab).order_by(OverseasLab.pk)):
+        if lab.part_code == "TOTAL":
             continue
         parts.setdefault(lab.lab_code, []).append(lab.pk)
     return parts
 
 
-def _lab_months(db: Session, yyyymm: str, version: str, lab_parts: dict[str, list[str]]) -> dict[str, dict[str, list[float]]]:
+def _lab_months(db: Session, yyyymm: int, version_type: str, lab_parts: dict[str, list[str]]) -> dict[str, dict[str, list[float]]]:
     """연구소코드 -> 비용항목 -> 12개월 금액. 리프 항목을 먼저 모아 파트 합산한 뒤 집계 행을 전개한다."""
     if not yyyymm:
         return {lab: {} for lab in lab_parts}
@@ -201,7 +208,7 @@ def _lab_months(db: Session, yyyymm: str, version: str, lab_parts: dict[str, lis
         e
         for e in db.scalars(
             select(CostEntry).where(
-                CostEntry.account_code == ACCOUNT_KEY, CostEntry.version == version, CostEntry.yyyymm == yyyymm
+                CostEntry.account_key == ACCOUNT_KEY, CostEntry.version_type == version_type, CostEntry.yyyymm == yyyymm
             )
         )
         if e.scope_code in pk_to_lab
@@ -215,7 +222,7 @@ def _lab_months(db: Session, yyyymm: str, version: str, lab_parts: dict[str, lis
             select(CostEntryDetail).where(
                 CostEntryDetail.cost_entry_id.in_([e.id for e in entries]),
                 CostEntryDetail.period_type == "MONTH",
-                CostEntryDetail.year == int(yyyymm[:4]),
+                CostEntryDetail.year == ym_year(yyyymm),
             )
         ):
             months_by_entry.setdefault(d.cost_entry_id, {})[d.period] = float(d.amount)
@@ -264,9 +271,9 @@ def _plan_months(cur: dict[str, list[float]], lab: str) -> dict[str, list[float]
 
 # ---------- 증감사유 ----------
 
-def _reason_rows(lab: str, cur_ym: str, prev_ym: str, el: dict[str, dict[str, list[float]]]) -> list[dict]:
+def _reason_rows(lab: str, cur_ym: int, prev_ym: int, el: dict[str, dict[str, list[float]]]) -> list[dict]:
     """한 연구소의 증감사유 시트 행(44개 항목 × 연간·당월 2블록)을 만든다 — 화면 ovSeedX와 같은 규칙."""
-    month = int(cur_ym[4:6])
+    month = ym_month(cur_ym)
     rand = JsRandom("ovrsn|" + lab)
 
     def agg(version: str, key: str, annual: bool) -> float:
@@ -311,12 +318,12 @@ def _reason_rows(lab: str, cur_ym: str, prev_ym: str, el: dict[str, dict[str, li
             else:
                 cell["r_prev"] = _remark(key, cell["d_prev"], False, rand)
 
-    prev_label = f"M{prev_ym[2:]}A" if prev_ym else ""
-    cur_label = f"M{cur_ym[2:]}A"
-    source_file = f"OV_{lab}_{cur_ym[2:]}.xlsx"
+    prev_label = f"M{_yy_mm(prev_ym)}A" if prev_ym else ""
+    cur_label = f"M{_yy_mm(cur_ym)}A"
+    source_file = f"OV_{lab}_{_yy_mm(cur_ym)}.xlsx"
     return [
         {
-            "lab_code": lab, "version": "cur", "category_key": key, "block": block,
+            "lab_code": lab, "version_type": "cur", "category_key": key, "block": block,
             "mon_label": MONTH_NAMES[month - 1] if block == "m" else "",
             "plan_value": round(cell["plan"], 2), "prev_value": round(cell["prev"], 2), "cur_value": round(cell["cur"], 2),
             "diff_plan": round(cell["d_plan"], 2), "diff_prev": round(cell["d_prev"], 2),
@@ -330,7 +337,7 @@ def _reason_rows(lab: str, cur_ym: str, prev_ym: str, el: dict[str, dict[str, li
 
 # ---------- 외주용역 ----------
 
-def _vendor_rows(lab: str, cur_ym: str, outs: list[float]) -> list[dict]:
+def _vendor_rows(lab: str, cur_ym: int, outs: list[float]) -> list[dict]:
     """한 연구소의 외주용역 상세(업체·과제 30~40건)를 만든다 — 화면 ovSeedX와 같은 규칙."""
     rand = JsRandom("ovouts|" + lab)
     count = 30 + math.floor(rand() * 11)
@@ -359,10 +366,10 @@ def _vendor_rows(lab: str, cur_ym: str, outs: list[float]) -> list[dict]:
     if lab == "SSCR" and items:  # 대사 불일치 예시 1건(화면에 빨간 칸으로 보이는 3월)
         items[0]["m"][2] = _r1(items[0]["m"][2] + 5)
 
-    source_file = f"OV_{lab}_{cur_ym[2:]}.xlsx"
+    source_file = f"OV_{lab}_{_yy_mm(cur_ym)}.xlsx"
     return [
         {
-            "lab_code": lab, "version": "cur", "row_no": i + 1,
+            "lab_code": lab, "version_type": "cur", "row_no": i + 1,
             "category": x["cat"], "project": x["proj"], "company": x["comp"], "description": x["desc"],
             "source_file": source_file, "m": x["m"],
         }
@@ -399,7 +406,7 @@ def seed_overseas_sheets(db: Session) -> tuple[int, int]:
         stmt = pg_insert(OverseasReasonRow).values(reason_rows)
         db.execute(
             stmt.on_conflict_do_update(
-                index_elements=["lab_code", "version", "category_key", "block"],
+                index_elements=["lab_code", "version_type", "category_key", "block"],
                 set_={k: getattr(stmt.excluded, k) for k in set_cols},
             )
         )
@@ -408,7 +415,7 @@ def seed_overseas_sheets(db: Session) -> tuple[int, int]:
     if vendor_rows:
         db.execute(
             delete(OverseasVendorRow).where(
-                OverseasVendorRow.version == "cur",
+                OverseasVendorRow.version_type == "cur",
                 OverseasVendorRow.lab_code.in_({r["lab_code"] for r in vendor_rows}),
             )
         )
@@ -423,7 +430,7 @@ def seed_overseas_sheets(db: Session) -> tuple[int, int]:
         db.execute(
             insert(OverseasVendorRowDetail),
             [
-                {"vendor_row_id": new_id, "year": int(cur_ym[:4]), "month": month, "amount": amount}
+                {"vendor_row_id": new_id, "year": ym_year(cur_ym), "month": month, "amount": amount}
                 for new_id, r in zip(new_ids, vendor_rows)
                 for month, amount in enumerate(r["m"], start=1)
             ],

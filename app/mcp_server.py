@@ -1,4 +1,4 @@
-"""해외연구소 CRUD API(app/api/v1/endpoints/overseas.py)를 MCP 도구로 감싸는 로컬(stdio) 서버.
+"""해외연구소 CRUD API(app/accounts/overseas/endpoints/ · app/shared/endpoints/)를 MCP 도구로 감싸는 로컬(stdio) 서버.
 
 백엔드는 CRUD만 맡고, 이 서버는 그 HTTP API를 호출하는 얇은 어댑터다.
 실행: `uv run python -m app.mcp_server` (FastAPI 서버가 먼저 떠 있어야 한다).
@@ -13,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 
 from app.accounts.overseas.services.aggregate import ANCHORABLE, TOT_TREE
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS, COST_GROUP_DEFS, GROUP_CALC, resolve_leaves
+from app.accounts.overseas.services.cost_adjust import forecast_months
 
 API_BASE = os.environ.get("SLSI_API_BASE", "http://localhost:8000/api/v1")
 
@@ -22,7 +23,7 @@ mcp = MCPServer("slsi-overseas", instructions="S.LSI 해외연구소 예산 데�
 _client = httpx.AsyncClient(base_url=API_BASE, timeout=10.0)
 
 # overseas.html의 OV_EL과 1:1로 맞춰야 한다 — 늘어나면 여기도 같이 고칠 것.
-# hc(인력)만 단위가 명(名)이고 나머지는 전부 K$(천 달러)다.
+# hc(인력)만 단위가 명(名)이고 나머지는 전부 $다(저장 단위 — 화면은 이 값을 K$로 보여준다).
 COST_CATEGORY_KEYS = (
     "hc(인력, 단위 명) · sal(급여) · bonus(상여) · welf(복리후생) · edu(교육훈련비) · travel(출장비) · "
     "dep(감가상각비) · amort(무형자산상각) · rent(임차료) · repair(수선비) · ins(보험료) · "
@@ -36,7 +37,8 @@ COST_CATEGORY_KEYS = (
 ANCHOR_KEYS = (
     COST_CATEGORY_KEYS + " · hr(인원성경비, 그룹) · asset(자산성경비, 그룹) · direct(직접개발비, 그룹) · "
     "gen(일반운영비, 그룹) · mgr(통제성경비, 그룹) · itx(IT 관련 비용, 그룹) · eda(EDA Tool) · "
-    "emu(Emulator) · swl(SW/License구매) · svr(SVR/Storage임대) · itoth(IT 기타) · outs(외주용역비)"
+    "emu(Emulator) · swl(SW/License구매) · svr(SVR/Storage임대) · itoth(IT 기타) · outs(외주용역비) · "
+    "__none__(합산 제외 — 표시만 하고 어느 합계에도 안 들어감)"
 )
 
 # 추가 행을 붙여도 **개발비 총계에 안 잡히는** 자리. 이 키들은 집계표의 참고 행이라(cost_groups.py의
@@ -46,8 +48,8 @@ ANCHOR_KEYS = (
 _REF_ONLY_ANCHORS = tuple(sorted(k for k in ANCHORABLE if k not in TOT_TREE and k != "pct"))
 ANCHOR_REF_ONLY = " · ".join(f"{k}({CATEGORY_LABELS[k]})" for k in _REF_ONLY_ANCHORS)
 
-# 계정 한글명·집계 그룹 정의는 app/core/cost_groups.py가 단일 원본이다(API의 파생 행/열 계산식
-# 평가에서도 같은 정의가 필요해 공용 모듈로 옮겼다). chat.py가 CATEGORY_LABELS를 여기서 import해
+# 계정 한글명·집계 그룹 정의는 app/accounts/overseas/cost_groups.py가 단일 원본이다(API의 파생 행/열 계산식
+# 평가에서도 같은 정의가 필요하다). chat.py가 CATEGORY_LABELS를 여기서 import해
 # 쓰고 있어 이름을 그대로 재노출한다.
 _resolve_leaves = resolve_leaves
 
@@ -79,31 +81,30 @@ async def _delete(path: str, params: dict[str, Any]) -> Any:
 
 
 @mcp.tool()
-async def list_labs(as_of: str | None = None) -> Any:
+async def list_labs(as_of: int) -> Any:
     """해외연구소(연구소·파트) 기준정보 목록을 반환한다. 연구소가 늘어나면 이 목록도 같이 늘어난다.
 
-    as_of("YYYY-MM")를 주면 그 시점에 쓰던 기준정보를 돌려준다. 기준정보를 바꿔도 지난 버전은
-    바뀌기 전 값으로 계산되므로, "지난달 보고서에서 그 연구소 통화가 뭐였나"처럼 과거 기준을
-    물어보면 as_of를 넣어 조회해라. 안 주면 지금 값이다."""
-    return await _get("/overseas/labs", {"as_of": as_of} if as_of else None)
+    as_of(YYYYMM 6자리 정수, 예: 202609)는 필수다 — 기준정보는 달마다 값이 있어서, 그 달에 쓰던 기준정보를
+    돌려준다. 기준정보를 바꿔도 지난 달은 바뀌기 전 값으로 계산되므로, "지난달 보고서에서 그 연구소 통화가
+    뭐였나"면 그 달을 넣어라. 사용자가 달을 말하지 않았으면 사용자가 보고 있는 편성 월을
+    넣고, 그것도 모르면 몇 월 기준인지 물어라."""
+    return await _get("/overseas/labs", {"as_of": as_of})
 
 
 @mcp.tool(
     description=(
-        "연구소 하나를 추가하거나 수정한다 — 다른 연구소는 전혀 건드리지 않는다(새 lab_code면 추가, "
-        "이미 있으면 그 연구소만 수정). name·currency·is_active를 넣어라. lab_code가 이미 있는지 "
-        "모르겠으면 먼저 list_labs로 확인해라(있으면 수정, 없으면 추가로 동작하니 미리 몰라도 안전하다).\n"
+        "연구소 하나를 추가하거나 수정한다 — 다른 연구소는 전혀 건드리지 않는다. 수정은 list_labs로 찾은 "
+        "그 연구소의 lab_code를 넣고, 새 연구소는 lab_code를 비워라(서버가 이름과 상관없는 번호 LAB21로 만든다 — "
+        "연구소명은 나중에 바뀔 수 있어 코드를 이름에서 만들지 않는다). name·currency·is_active를 넣어라.\n"
         "(헷갈리기 쉬움) 사용자가 '연구소'를 추가·수정해달라고 하면 표의 행(upsert_extra_row)이 아니라 "
         "이 도구다 — '베트남 연구소 추가해줘. 통화는 VND'처럼 통화나 사용 여부를 같이 말하면 확실히 "
         "이 도구다. 통화만 바꿔달라고 해도 이 도구를 쓴다(이름은 list_labs로 확인해서 그대로 넣어라). "
-        "새 연구소인데 사용자가 코드를 말하지 않았으면 되묻지 말고 말한 이름에서 lab_code를 정해 "
-        "제안해라(단, list_labs로 같은 연구소가 이미 있는지는 반드시 먼저 확인해라). "
+        "새 연구소를 추가하기 전에는 list_labs로 같은 이름의 연구소가 이미 있는지 반드시 먼저 확인해라. "
         "그 연구소가 어떤 시트(비용·증감사유·외주용역)를 내는지 바꾸는 건 이 도구가 아니라 "
         "upsert_lab_sheet/delete_lab_sheet다.\n"
-        "기준정보 변경은 '변경한 버전부터' 적용되고 지난 버전은 바뀌지 않는다 — effective_from을 "
-        "비워 두면 지금 편성 중인 기준월부터 적용되고, 이미 마감한 과거 달은 바뀌기 전 값으로 "
-        "그대로 남는다(통화를 바꿔도 지난달 보고 숫자가 소급해서 달라지지 않는다). 사용자가 "
-        "'예전 것도 다 바꿔줘'라고 하면 그때만 effective_from에 더 이른 \"YYYY-MM\"을 넣어라.\n"
+        "기준정보는 지금 편성 기준월에만 저장된다(몇 월부터인지는 서버가 정한다). 지난 달은 조회 전용이라 "
+        "바뀌기 전 값으로 그대로 남는다(통화를 바꿔도 지난달 보고 숫자가 소급해서 달라지지 않는다). "
+        "사용자가 '예전 것도 다 바꿔줘'라고 해도 지난 달은 고칠 수 없다고 알려라.\n"
         "(통화를 넣거나 바꿀 때는 환율을 같이 챙겨라) 연구소 통화는 환율표와 따로 관리돼서, 환율이 "
         "없는 통화로 등록해도 아무것도 막히지 않는다 — 집계가 멈추는 게 아니라 조용히 환산을 "
         "건너뛴다. 그래서 통화를 처음 넣거나 바꾸는 요청이면 먼저 get_fx_currency_coverage로 그 "
@@ -113,12 +114,8 @@ async def list_labs(as_of: str | None = None) -> Any:
         "자체는 환율이 없어도 성공하니, 등록에 실패했다고 말하지 마라."
     )
 )
-async def upsert_lab(
-    lab_code: str, name: str, currency: str, is_active: bool = True, effective_from: str | None = None
-) -> Any:
+async def upsert_lab(name: str, currency: str, lab_code: str | None = None, is_active: bool = True) -> Any:
     body: dict[str, Any] = {"lab_code": lab_code, "name": name, "currency": currency, "is_active": is_active}
-    if effective_from:
-        body["effective_from"] = effective_from
     return await _put("/overseas/labs/one", body)
 
 
@@ -130,7 +127,7 @@ async def delete_lab(lab_code: str) -> Any:
 
 @mcp.tool()
 async def list_lab_sheets(lab_code: str | None = None) -> Any:
-    """연구소(lab_code)별 워크북 시트 구성(비용|증감분석|외주용역업체)을 조회한다.
+    """연구소(lab_code)별 워크북 시트 구성(비용|증감분석|외주용역비 내역)을 조회한다.
     대부분 3개 시트지만 SARC(+ACL)는 비용 시트만 있다. lab_code 생략 시 전체."""
     return await _get("/overseas/lab-sheets", {"lab_code": lab_code})
 
@@ -179,16 +176,16 @@ def _compute_stats(months: dict[str, float]) -> dict[str, Any]:
 
 
 def _summarize_cost_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """월별 12행을 (lab_pk, version, category_key, yyyymm) 묶음 1행으로 접어 통계를 계산한다. 이 한
+    """월별 12행을 (lab_pk, version_type, category_key, yyyymm) 묶음 1행으로 접어 통계를 계산한다. 이 한
     헤더(연구소×버전×계정×연월) 안에서 끝나는 통계는 여기서 다 계산해주고, 헤더를 넘나드는 비교(다른
     연구소·다른 연월과 비교 등)만 calculate 도구로 넘기면 된다."""
     groups: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for r in rows:
-        key = (r["lab_pk"], r["version"], r["category_key"], r["yyyymm"])
+        key = (r["lab_pk"], r["version_type"], r["category_key"], r["yyyymm"])
         g = groups.setdefault(
             key,
             {
-                "lab_pk": r["lab_pk"], "version": r["version"], "category_key": r["category_key"],
+                "lab_pk": r["lab_pk"], "version_type": r["version_type"], "category_key": r["category_key"],
                 "yyyymm": r["yyyymm"], "year": r["year"], "months": {},
             },
         )
@@ -197,14 +194,15 @@ def _summarize_cost_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for g in groups.values():
         g.update(_compute_stats(g["months"]))
         # 실제 실행되는 ORM 쿼리(overseas.py list_cost_entries)를 사람이 읽을 수 있는 SQL로 그대로
-        # 보여준다 — 근거 투명성 요청에 따른 것. 이 그룹의 구체적인 scope/category/yyyymm/version 값을
+        # 보여준다 — 근거 투명성 요청에 따른 것. 이 그룹의 구체적인 scope/category/yyyymm/version_type 값을
         # 그대로 꽂아 넣는다(바인드 변수 대신 리터럴로 보여줘야 "무슨 값으로 조회했는지"가 한눈에 보인다).
         g["query"] = (
             "SELECT ced.period, ced.amount\n"
             "FROM cost_entries ce JOIN cost_entry_details ced ON ced.cost_entry_id = ce.id\n"
-            f"WHERE ce.account_code = 'overseas' AND ce.scope_code = '{g['lab_pk']}'\n"
-            f"  AND ce.version = '{g['version']}' AND ce.category_code = '{g['category_key']}'\n"
-            f"  AND ce.yyyymm = '{g['yyyymm']}' AND ced.period_type = 'MONTH'\n"
+            "  JOIN cost_scenarios cs USING (account_key, yyyymm, version_type, scenario_code)\n"
+            f"WHERE ce.account_key = 'overseas' AND ce.scope_code = '{g['lab_pk']}'\n"
+            f"  AND ce.version_type = '{g['version_type']}' AND ce.category_code = '{g['category_key']}'\n"
+            f"  AND ce.yyyymm = {g['yyyymm']} AND cs.is_final AND ced.period_type = 'MONTH'\n"
             "ORDER BY ced.period;"
         )
         out.append(g)
@@ -213,8 +211,8 @@ def _summarize_cost_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @mcp.tool(
     description=(
-        "비용 데이터를 조회한다. version: forecast(속보)|actual(실적). "
-        'yyyymm: 이 비용 헤더가 편성된 기준 연월 "YYYYMM"(필수, 예: "202609"). '
+        "비용 데이터를 조회한다. version_type: forecast(속보)|actual(실적). "
+        'yyyymm: 이 비용 헤더가 편성된 기준 연월 YYYYMM 6자리 정수(필수, 예: 202609). '
         f'lab_pk 예: "SARC:CPU", "SSIR". category_key(전체 목록, 헷갈리지 말 것): {COST_CATEGORY_KEYS}. '
         "주의: forecast와 actual은 서로 다른 헤더라 같은 yyyymm이라도 따로 조회해야 한다 — forecast는 "
         "그 시점에 전망한 1~12월 전체, actual은 그때까지 마감 확정된 달만 있다. "
@@ -229,14 +227,14 @@ def _summarize_cost_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 )
 async def list_cost_entries(
-    yyyymm: str,
-    version: str,
+    yyyymm: int,
+    version_type: str,
     lab_pk: str | None = None,
     category_key: str | None = None,
 ) -> Any:
     rows = await _get(
         "/overseas/cost-entries",
-        {"yyyymm": yyyymm, "version": version, "lab_pk": lab_pk, "category_key": category_key},
+        {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk, "category_key": category_key},
     )
     return _summarize_cost_entries(rows)
 
@@ -253,11 +251,11 @@ async def list_cost_entries(
         "나눠라(직접 나누지 마라)."
     )
 )
-async def get_cost_group(group_key: str, yyyymm: str, version: str, lab_pk: str | None = None) -> Any:
+async def get_cost_group(group_key: str, yyyymm: int, version_type: str, lab_pk: str | None = None) -> Any:
     if group_key not in GROUP_CALC:
         return {"error": f"알 수 없는 group_key: {group_key!r} (유효값: {', '.join(GROUP_CALC)})"}
     leaves = set(_resolve_leaves(group_key))
-    rows = await _get("/overseas/cost-entries", {"yyyymm": yyyymm, "version": version, "lab_pk": lab_pk})
+    rows = await _get("/overseas/cost-entries", {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk})
     months: dict[str, float] = {}
     for r in rows:
         if r["category_key"] not in leaves:
@@ -265,17 +263,17 @@ async def get_cost_group(group_key: str, yyyymm: str, version: str, lab_pk: str 
         key = str(r["month"])
         months[key] = round(months.get(key, 0.0) + r["amount"], 2)
     result: dict[str, Any] = {
-        "lab_pk": lab_pk, "version": version, "group_key": group_key, "yyyymm": yyyymm, "months": months,
+        "lab_pk": lab_pk, "version_type": version_type, "group_key": group_key, "yyyymm": yyyymm, "months": months,
         "leaves_summed": sorted(leaves),
     }
     result.update(_compute_stats(months))
     return result
 
 
-async def _lab_series(yyyymm: str, version: str, lab_pk: str, category_key: str | None, group_key: str | None) -> dict[str, Any]:
+async def _lab_series(yyyymm: int, version_type: str, lab_pk: str, category_key: str | None, group_key: str | None) -> dict[str, Any]:
     if group_key:
         leaves = set(_resolve_leaves(group_key))
-        rows = await _get("/overseas/cost-entries", {"yyyymm": yyyymm, "version": version, "lab_pk": lab_pk})
+        rows = await _get("/overseas/cost-entries", {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk})
         months: dict[str, float] = {}
         for r in rows:
             if r["category_key"] not in leaves:
@@ -285,7 +283,7 @@ async def _lab_series(yyyymm: str, version: str, lab_pk: str, category_key: str 
     else:
         rows = await _get(
             "/overseas/cost-entries",
-            {"yyyymm": yyyymm, "version": version, "lab_pk": lab_pk, "category_key": category_key},
+            {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk, "category_key": category_key},
         )
         months = {str(r["month"]): r["amount"] for r in rows}
     result: dict[str, Any] = {"lab_pk": lab_pk, "months": months}
@@ -304,7 +302,7 @@ async def _lab_series(yyyymm: str, version: str, lab_pk: str, category_key: str 
         f"정확히 하나만 넣어라. group_key 유효값: {', '.join(GROUP_CALC)}. lab_pks를 생략하면 "
         "list_labs의 활성 연구소 전체를 대상으로 한다. 반환은 연구소당 1개씩 담긴 리스트고, 각 항목은 "
         "list_cost_entries와 같은 모양(months·sum·avg·max·min·mom_pct_change, 서버가 이미 계산한 값)"
-        "이다 — 숫자를 다시 더하거나 비교하지 말고 그대로 써라. 어떤 연구소에 그 yyyymm·version 데이터가 "
+        "이다 — 숫자를 다시 더하거나 비교하지 말고 그대로 써라. 어떤 연구소에 그 yyyymm·version_type 데이터가 "
         "아예 없으면 months가 빈 배열(sum=avg=0)로 돌아오는데, 이건 '그 연구소는 데이터가 없다'는 "
         "뜻이지 조회를 안 한 게 아니다 — 돌려받지 못한 연구소가 있을 수는 없으니(이 도구는 넣은 "
         "lab_pks 전부를 항상 다 조회해서 돌려준다), 반환된 리스트에 없는 연구소를 네가 따로 0으로 "
@@ -312,7 +310,7 @@ async def _lab_series(yyyymm: str, version: str, lab_pk: str, category_key: str 
     )
 )
 async def list_cost_across_labs(
-    yyyymm: str, version: str, category_key: str | None = None, group_key: str | None = None,
+    yyyymm: int, version_type: str, category_key: str | None = None, group_key: str | None = None,
     lab_pks: list[str] | None = None,
 ) -> Any:
     if bool(category_key) == bool(group_key):
@@ -320,7 +318,7 @@ async def list_cost_across_labs(
     if group_key and group_key not in GROUP_CALC:
         return {"error": f"알 수 없는 group_key: {group_key!r} (유효값: {', '.join(GROUP_CALC)})"}
     if not lab_pks:
-        labs = await _get("/overseas/labs")
+        labs = await _get("/overseas/labs", {"as_of": yyyymm})
         # 합계 행(part_code="TOTAL", 예: SARC:TOTAL)은 제외한다 — 파트(SARC:CPU·SARC:GPU)와 같이
         # 돌려주면 "연구소별 합계"를 낼 때 그 연구소가 두 번 세어진다(SARC가 CPU+GPU+TOTAL로 3중 집계).
         # 특정 연구소를 보려고 lab_pks를 직접 넣은 경우에는 넣은 그대로 조회한다.
@@ -328,26 +326,27 @@ async def list_cost_across_labs(
             lab["pk"] for lab in labs
             if lab.get("is_active", True) and (lab.get("part_code") or "").upper() != "TOTAL"
         ]
-    return await asyncio.gather(*(_lab_series(yyyymm, version, pk, category_key, group_key) for pk in lab_pks))
+    return await asyncio.gather(*(_lab_series(yyyymm, version_type, pk, category_key, group_key) for pk in lab_pks))
 
 
 @mcp.tool(
     description=(
         "비용 데이터 한 칸(연구소×버전×계정×연월×월)을 넣거나 덮어쓴다. amount 단위는 hc(인력)만 명(名)이고 "
-        f"나머지는 전부 K$(천 달러)다. category_key(전체 목록, 헷갈리지 말 것): {COST_CATEGORY_KEYS}. "
-        'yyyymm은 이 헤더의 편성 기준 연월 "YYYYMM"(예: "202609"). month는 보통 1~12(그 연도 1~12월)이지만, '
+        f"나머지는 전부 $다(저장 단위 — 화면은 K$로 보여준다. 사용자가 K$로 말했으면 서버가 ×1000해서 "
+        f"저장하니 네가 미리 곱하지 마라). category_key(전체 목록, 헷갈리지 말 것): {COST_CATEGORY_KEYS}. "
+        'yyyymm은 이 헤더의 편성 기준 연월 YYYYMM 6자리 정수(예: 202609). month는 보통 1~12(그 연도 1~12월)이지만, '
         "기간을 12개월 너머로 늘려 받는 경우엔 13부터 그다음 연도 1월(13=다음해 1월, 24=다음해 12월), "
         "25부터 또 그다음 연도로 — 12개씩 다음 해로 이어진다."
     )
 )
 async def upsert_cost_entry(
-    lab_pk: str, version: str, category_key: str, yyyymm: str, month: int, amount: float
+    lab_pk: str, version_type: str, category_key: str, yyyymm: int, month: int, amount: float
 ) -> Any:
     return await _put(
         "/overseas/cost-entries",
         {
             "lab_pk": lab_pk,
-            "version": version,
+            "version_type": version_type,
             "category_key": category_key,
             "yyyymm": yyyymm,
             "month": month,
@@ -357,43 +356,42 @@ async def upsert_cost_entry(
 
 
 @mcp.tool()
-async def list_uploads(version: str | None = None, lab_pk: str | None = None) -> Any:
-    """연구소별 파일 업로드 이력을 조회한다(최신순). version: cur(당월 속보)|prev(전실행)|prior(전년 실적)|
-    plan(경영계획) — list_cost_entries 등과 달리 forecast/actual이 아니라 화면이 보는 그대로의 코드를
-    쓴다(list_memo_cols와 동일). version을 생략하면 전체 버전을 다 가져온다."""
-    return await _get("/overseas/uploads", {"version": version, "lab_pk": lab_pk})
-
-
-@mcp.tool()
-async def record_upload(lab_pk: str, version: str, filename: str) -> Any:
-    """새 업로드 이력을 기록한다(이력은 추가만 되고 수정·삭제되지 않는다)."""
-    return await _post("/overseas/uploads", {"lab_pk": lab_pk, "version": version, "filename": filename})
-
-
-@mcp.tool()
-async def list_notes(
-    base_version: str | None = None, period: str | None = None, lab_scope: str | None = None
+async def list_variance_reasons(
+    yyyymm: int, base_version: str, version_type: str = "forecast", stage: str = "",
+    period: str = "y", lab_scope: str = "ALL", version_code: str = "",
 ) -> Any:
-    """증감분석 비고(사유)를 조회한다. base_version: prev|prior|plan. period: y(연간)|q1~q4|m1~m12.
-    lab_scope: "ALL" 또는 특정 연구소 pk."""
+    """해외연구소 증감분석에 담당자가 저장한 증감사유를 조회한다(화면의 '증감사유' 칸과 같은 값).
+    yyyymm: 편성 기준연월 YYYYMM 정수(예 202609) — '현재 화면' 정보의 'yyyymm' 값.
+    base_version: prev(전실행)|prior(전년)|plan(경영계획). version_type: forecast|actual|plan. stage: 실적이면 first|second, 속보·경영계획은 빈 값.
+    경영계획 버전의 사유는 version_type=plan, yyyymm=계획 연도*100+1(2027년 계획 → 202701), version_code=차수(P00 · P02)
+    자리에 있다 — 같은 연도라도 차수마다 따로 저장된다. 속보·실적은 version_code를 비운다.
+    period: y(연간)|q1~q4|m1~m12. lab_scope는 연구소 코드, category_key는 비용항목 키다 — 연구소별 요약 표의
+    사유는 그 연구소의 합계 줄이라 category_key="tot"이다."""
     return await _get(
-        "/overseas/notes", {"base_version": base_version, "period": period, "lab_scope": lab_scope}
+        "/overseas/variance-reasons",
+        {
+            "yyyymm": yyyymm, "base_version": base_version, "version_type": version_type,
+            "stage": stage, "period": period, "lab_scope": lab_scope, "version_code": version_code,
+        },
     )
 
 
 @mcp.tool()
-async def upsert_note(
-    base_version: str, period: str, lab_scope: str, category_key: str, note_text: str
+async def upsert_variance_reason(
+    yyyymm: int, base_version: str, category_key: str, reason_text: str,
+    version_type: str = "forecast", stage: str = "", period: str = "y", lab_scope: str = "ALL",
+    version_code: str = "",
 ) -> Any:
-    """증감분석 비고(사유) 한 칸을 넣거나 덮어쓴다."""
+    """해외연구소 증감분석의 증감사유 한 칸을 저장한다(화면에서 [증감사유 저장]을 누른 것과 같다).
+    자리는 list_variance_reasons와 같다 — 연구소별 요약 표의 사유면 lab_scope=연구소 코드, category_key="tot".
+    경영계획 버전이면 version_type=plan, yyyymm=계획 연도*100+1, version_code=차수(P00 · P02)로 준다."""
     return await _put(
-        "/overseas/notes",
+        "/overseas/variance-reasons",
         {
-            "base_version": base_version,
-            "period": period,
-            "lab_scope": lab_scope,
-            "category_key": category_key,
-            "note_text": note_text,
+            "yyyymm": yyyymm, "base_version": base_version, "version_type": version_type,
+            "version_code": version_code,
+            "stage": stage, "period": period, "lab_scope": lab_scope, "category_key": category_key,
+            "reason_text": reason_text, "commit": True,
         },
     )
 
@@ -429,12 +427,12 @@ async def list_reason_translations(q: str | None = None, limit: int = 200) -> An
         "출장비('Travel Exp')). 돌려주는 값에서 resolved가 있으면 사람이 전에 확정해 둔 답이고, "
         "suggestions는 후보일 뿐이다 — 후보를 보고 네가 대신 확정하지 마라. 반드시 사용자에게 "
         "\"같은 행인가요?\"를 묻고, 답을 들은 뒤에만 upsert_row_alias로 저장해라. "
-        "yyyymm은 \"YYYYMM\"(예: \"202609\"), version은 forecast|actual."
+        "yyyymm은 YYYYMM 6자리 정수(예: 202609), version_type은 forecast|actual."
     )
 )
-async def match_row_labels(labels: list[str], yyyymm: str, version: str | None = None) -> Any:
+async def match_row_labels(labels: list[str], yyyymm: int, version_type: str | None = None) -> Any:
     """업로드 행 이름 → 이미 있는 행 후보 찾기(합치지는 않는다)."""
-    return await _post("/overseas/row-match", {"labels": labels, "yyyymm": yyyymm, "version": version})
+    return await _post("/overseas/row-match", {"labels": labels, "yyyymm": yyyymm, "version_type": version_type})
 
 
 @mcp.tool()
@@ -468,17 +466,172 @@ async def delete_row_alias(alias_label: str) -> Any:
 
 @mcp.tool(
     description=(
+        "**이미 적재된** 추가 행의 금액을 다른 행으로 합쳐 옮긴다 — \"'Other'랑 'Misc' 행은 기타경비로 "
+        "합쳐줘\"처럼 이번 달에 이미 들어간 값까지 합쳐 달라는 요청에 쓴다.\n"
+        "upsert_row_alias와 **짝이지만 다르다**: 별칭은 앞으로 올라올 파일의 이름을 맞추고(다음 "
+        "업로드부터), 이 도구는 이미 들어간 금액을 옮긴다(이번 달). 둘 다 필요하면 "
+        "upsert_row_alias를 먼저 부르고 이 도구를 뒤에 불러라 — 별칭은 지울 수 있지만 합치기는 "
+        "되돌릴 수 없어서, 사용자가 \"앞으로만 적용해\"를 고를 수 있어야 한다.\n"
+        "**dry_run=true로 먼저 불러서 사용자에게 보여주고 확인을 받아라.** 합치면 원본 행이 지워져서 "
+        "'Other'가 얼마였는지 영구히 사라진다. 확인 뒤에만 dry_run=false로 다시 불러라.\n"
+        "yyyymm·version_type은 '현재 화면' 정보에 나온 값을 그대로 써라. 지나간 달은 서버가 거절한다 — "
+        "이미 보고된 숫자를 뒤에서 바꾸게 되기 때문이고, 그때는 '그 달 파일을 다시 업로드하세요'로 안내해라.\n"
+        "target_kind: category(고정 계정으로 합침 — target_key에 비용항목 키, 기타경비는 misc) | "
+        "extra_row(이미 있는 추가 행으로 합침 — target_label에 그 행의 정식 이름). 집계로 계산되는 "
+        "그룹 행(개발비(A)·일반운영비 등)에는 합칠 수 없다.\n"
+        "합치기는 **항상 모든 연구소**에 적용된다(연구소마다 자기 행을 자기 대상 행으로 합친다 — 연구소를 섞어 "
+        "더하지 않는다). 한 연구소만 합칠 수는 없다 — 사용자가 특정 연구소만 말했으면 미리보기를 보여 주며 "
+        "'모든 연구소에 적용된다'고 먼저 알리고 그래도 합칠지 물어라."
+    )
+)
+async def merge_rows(
+    yyyymm: int,
+    version_type: str,
+    source_labels: list[str],
+    target_kind: str,
+    target_key: str = "",
+    target_label: str = "",
+    dry_run: bool = True,
+) -> Any:
+    return await _post(
+        "/overseas/row-merge",
+        {
+            "yyyymm": yyyymm, "version_type": version_type, "source_labels": source_labels,
+            "target_kind": target_kind, "target_key": target_key, "target_label": target_label,
+            "dry_run": dry_run,
+        },
+    )
+
+
+# ---------- 업무 지침 (AI-18) ----------
+# "금액은 억원으로 써"처럼 담당자가 한 번 말하면 계속 적용돼야 하는 약속을 저장한다. 저장한 지침은
+# 서버가 매 요청의 시스템 프롬프트에 넣어 주므로(chat.py), 도구로 다시 읽지 않아도 이미 보인다 —
+# list_guidelines는 담당자가 "지금 걸린 지침 뭐야?"를 물을 때 쓴다.
+
+
+@mcp.tool(
+    description=(
+        "지금 걸려 있는 업무 지침 목록(담당자가 말로 등록해 둔 것). account_key를 주면 그 계정 "
+        "지침 + 전 계정 공통 지침을 같이 돌려준다. applies_to: all(어디서나) | chat(대화 답변) | "
+        "variance_reason(증감사유 초안) | translate(회신 번역)."
+    )
+)
+async def list_guidelines(account_key: str = "", applies_to: str = "all") -> Any:
+    return await _get("/guidelines", {"account_key": account_key, "applies_to": applies_to})
+
+
+@mcp.tool(
+    description=(
+        "업무 지침을 등록한다(\"사유는 3줄 이내로 써\" · \"금액은 억원으로 써\"). 다음 요청부터 "
+        "답변에 적용된다.\n"
+        "topic: 지침의 주제를 짧게(\"금액 단위\" · \"사유 길이\"). **같은 주제면 덮어쓴다** — "
+        "시스템 프롬프트의 '담당자가 등록해 둔 업무 지침'에 이미 있는 주제면 그 주제를 글자 그대로 "
+        "재사용해라. 새 주제를 지어내면 덮어쓰지 못하고 같은 주제 지침이 두 줄이 된다.\n"
+        "text: 지침 문장 그대로. 이 문장이 프롬프트에 들어간다.\n"
+        "account_key: 그 계정에만 걸 지침이면 계정 키(해외연구소는 \"overseas\"), 전 계정 공통이면 "
+        "비워 둔다 — 금액 단위·사유 길이처럼 보고서 전체의 약속은 비워 두는 게 맞다.\n"
+        "applies_to: all(어디서나) | chat(대화 답변만) | variance_reason(증감사유 초안만) | "
+        "translate(회신 번역만). 사유 작성 규칙은 variance_reason, 번역 용어는 translate로 나눠라 — "
+        "all로 두면 번역 지침이 집계표 질문 답변까지 바꾼다.\n"
+        "이미 같은 주제의 지침이 걸려 있으면 바로 부르지 말고 기존 문장을 보여주며 바꿀지 먼저 물어라.\n"
+        "confirm_new_topic: 기본값 false로 두고 부른다. 주제는 다른데 뜻이 겹치는 지침이 이미 있으면 "
+        "서버가 저장하지 않고 그 지침들을 돌려주니, 사용자에게 보여주며 '기존 걸 바꿀지 / 별개로 "
+        "둘지'를 물어라. 별개로 두겠다는 답을 받은 **뒤에만** true로 다시 불러라 — 묻지 않고 true로 "
+        "부르면 뜻이 겹치는 지침이 쌓여서 답변 단위·형식이 매번 달라진다."
+    )
+)
+async def upsert_guideline(
+    topic: str,
+    text: str,
+    account_key: str = "",
+    applies_to: str = "all",
+    confirm_new_topic: bool = False,
+) -> Any:
+    return await _put(
+        "/guidelines",
+        {
+            "topic": topic, "text": text, "account_key": account_key, "applies_to": applies_to,
+            "source": "chat", "confirm_new_topic": confirm_new_topic,
+        },
+    )
+
+
+@mcp.tool(
+    description=(
+        "등록해 둔 업무 지침을 지운다 — 다음 요청부터 적용되지 않는다. topic·account_key·"
+        "applies_to가 등록할 때와 같아야 지워진다(시스템 프롬프트에 보이는 주제를 그대로 써라)."
+    )
+)
+async def delete_guideline(topic: str, account_key: str = "", applies_to: str = "all") -> Any:
+    return await _delete(
+        "/guidelines", {"topic": topic, "account_key": account_key, "applies_to": applies_to}
+    )
+
+
+# ---------- 실적결산 전표 매칭 규칙 ----------
+# 담당자가 "앞으로 이렇게 판별해"라고 정한 규칙이다. 서버가 스스로 만들지 않는다 — 한 달만 예외로
+# 옮긴 전표도 반복처럼 보이기 때문이다(close_match_rules 주석).
+
+
+@mcp.tool(
+    description=(
+        "실적결산 전표 매칭 규칙 목록(담당자가 승인한 '앞으로 이렇게' 규칙). rejected=true인 행은 "
+        "규칙이 아니라 '이 제안은 거절했다'는 기록이라 매칭에 쓰이지 않는다."
+    )
+)
+async def list_match_rules(account_key: str = "overseas") -> Any:
+    return await _get("/close/match-rules", {"account_key": account_key})
+
+
+@mcp.tool(
+    description=(
+        "실적결산 전표 매칭 규칙을 등록한다 — \"CP는 Assignment가 'CP-'로 시작하는 걸로 판별해줘\" "
+        "같은 요청에 쓴다. 다음 매칭부터 적용된다.\n"
+        "match_field: vendor(거래처) | text(적요) | cost_center(코스트센터) | project(과제코드) | "
+        "assignment(ERP 지정 필드).\n"
+        "match_op: equals(같음) | contains(포함) | starts_with(~로 시작). 생략하면 필드 기본값"
+        "(text는 contains, 나머지는 equals)이다. \"'CP-'로 시작하는\"은 starts_with다 — equals로 "
+        "걸면 다음 과제번호에는 안 걸리고, contains로 걸면 'NON-CP-'까지 걸린다.\n"
+        "scope_key: 붙일 연구소 pk(list_labs의 값만 써라). excluded=true면 '이 조건은 해외연구소 "
+        "실적이 아니다'라는 제외 규칙이라 scope_key를 비워야 한다 — 둘 중 하나만 지정한다.\n"
+        "apply_yyyymm(적용할 결산 연월 YYYYMM 6자리 정수, 예: 202609)을 주면 그 달의 AI 추천에 바로 적용한다(담당자가 직접 "
+        "고친 전표는 건드리지 않는다). 안 주면 다음 매칭부터 적용된다.\n"
+        "규칙은 AI 추천을 이긴다 — 사용자가 말하지 않은 조건을 네가 만들어 넣지 마라."
+    )
+)
+async def upsert_match_rule(
+    match_field: str,
+    match_value: str,
+    match_op: str = "",
+    scope_key: str = "",
+    excluded: bool = False,
+    note: str = "",
+    account_key: str = "overseas",
+    apply_yyyymm: int | None = None,
+) -> Any:
+    return await _post(
+        "/close/match-rules",
+        {
+            "account_key": account_key, "match_field": match_field, "match_value": match_value,
+            "match_op": match_op, "scope_key": scope_key, "excluded": excluded, "note": note,
+            "apply_yyyymm": apply_yyyymm,
+        },
+    )
+
+
+@mcp.tool(
+    description=(
         "연구소가 편성 화면에서 직접 추가한 행(계정에 없는 비용 항목)을 조회한다. "
-        'yyyymm: v(12개월치 값, K$)가 속한 편성 기준 연월 "YYYYMM"(필수, 예: "202609"). '
-        "version: forecast(속보)|actual(실적) — '현재 화면' 정보에 나온 값을 그대로 써라."
+        'yyyymm: v(12개월치 값, $)가 속한 편성 기준 연월 YYYYMM 6자리 정수(필수, 예: 202609). '
+        "version_type: forecast(속보)|actual(실적) — '현재 화면' 정보에 나온 값을 그대로 써라."
     )
 )
 async def list_extra_rows(
-    yyyymm: str, version: str | None = None, lab_pk: str | None = None
+    yyyymm: int, version_type: str | None = None, lab_pk: str | None = None
 ) -> Any:
     rows = await _get(
         "/overseas/extra-rows",
-        {"yyyymm": yyyymm, "version": version, "lab_pk": lab_pk},
+        {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk},
     )
     # label_en은 커스텀 행에 영문명을 안 붙이면 항상 빈 문자열이라 LLM에 보여줄 필요가 없다.
     return [{k: v for k, v in row.items() if k != "label_en" or v} for row in rows]
@@ -496,22 +649,26 @@ async def list_extra_rows(
         "자동으로 따라 바뀐다(네가 숫자를 미리 계산해서 v에 박아 넣으면 그 숫자는 곧 낡아버리니 "
         "그렇게 하지 마라 — combine_series로 값을 구해서 v에 넣는 방식은 파생 행에는 쓰지 않는다). "
         'formula 모양: {"op":"div_elementwise","operands":["labor","hc"]} — operands는 계정 키 목록이고 '
-        "월별로(같은 달끼리) 계산한다. op: sum_elementwise(2개 이상을 더함) | div_elementwise"
-        "(정확히 2개, [분자, 분모]). operands에는 집계 그룹 키(labor=인건비, A=개발비 등)도 쓸 수 있고 "
+        "월별로(같은 달끼리) 계산한다. op: sum_elementwise(2개 이상을 더함) | sub_elementwise"
+        "(정확히 2개, [피감수, 감수] — 예: '인건비외' = [A, labor]) | mul_elementwise(정확히 2개, "
+        "[피승수, 승수]) | div_elementwise(정확히 2개, [분자, 분모]). "
+        "operands에는 집계 그룹 키(labor=인건비, A=개발비 등)도 쓸 수 있고 "
         "서버가 리프까지 알아서 전개한다. 파생 행은 '개발비(A)' 합계에 더해지지 않는다. "
-        "is_derived=True는 사용자가 지금 '집계' 탭을 보고 있을 때만 받아준다 — 다른 탭이면 거부되니"
-        "(단계를 네가 대신 바꾸지 마라) 거부 사유를 그대로 사용자에게 설명해라.\n"
+        "is_derived=True는 사용자가 지금 '집계' 탭을 보고 있을 때만 받아준다 — 다른 탭이면 거부되니 "
+        "거부 사유를 그대로 사용자에게 설명해라.\n"
         "저장하면 응답의 basis에 '인건비 1,000 ÷ 인력 10 = 100' 식의 근거가 월별·연간으로 들어온다 — "
         "사용자에게 이 행을 설명할 때 그 값을 근거로 그대로 보여줘라.\n"
         "(헷갈리기 쉬움) 이 도구는 표 안의 '행'을 만드는 것이다 — 사용자가 '연구소'를 추가·수정· "
         "삭제해달라고 한 거면 이 도구가 아니라 upsert_lab/delete_lab이다.\n"
+        "(행인지 열인지) 사용자가 '행'·'열'을 말하지 않고 '~추가해줘'라고만 했으면 단정하지 마라 — 어디 아래에 넣을지 묻는 질문에 \"열(칼럼)로 추가하려던 거면 '열로'라고 말해달라\"를 한 줄로 같이 붙여서 **한 번에** 물어라(행/열 따로, 자리 따로 두 번 묻지 마라). '열'·'칼럼'이라고 말했으면 이 도구가 아니라 upsert_extra_col이다.\n"
         "(이미 있는 행을 다른 항목 아래로 옮기기) 같은 row_key로 다시 부르되 **v를 아예 넣지 "
-        "마라** — 그러면 금액은 그대로 두고 이름·위치만 바뀐다. 금액을 다시 넣으면 안 된다: "
+        "마라** — 그러면 저장된 금액은 손대지 않은 채 행이 통째로 옮겨간다(금액도 그 행을 따라가서 "
+        "새 상위 항목의 합계에 잡힌다). 금액을 다시 넣으면 안 된다: "
         "화면이 $ 단위로 보고 있으면 서버가 받은 금액을 1000으로 나누기 때문에(해외-6), "
         "조회해서 받은 값을 그대로 되보내면 금액이 1000배 작아진다. 옮길 행의 row_key는 "
         "list_extra_rows로 찾아라.\n"
         "row_key는 처음 만들 때는 새 id를 하나 지어서 쓰면 된다. "
-        'yyyymm: "현재 화면" 정보의 편성 기준 연월 "YYYYMM"을 그대로 써라. '
+        'yyyymm: "현재 화면" 정보의 편성 기준 연월(YYYYMM 6자리 정수)을 그대로 써라. '
         f"anchor_key(원시 행에 필수): 그 행이 어느 항목 아래에 들어가는지 — 유효값: {ANCHOR_KEYS}. "
         "사용자가 '~계정 아래에'라고 말하면 그 키를 넣어라. **말하지 않았으면 비워 두지 말고 "
         "먼저 어디에 넣을지 물어라** — 비워서 호출하면 거부된다. 비어 있는 행은 표에서는 맨 "
@@ -527,14 +684,19 @@ async def list_extra_rows(
     )
 )
 async def upsert_extra_row(
-    lab_pk: str, version: str, row_key: str, label: str, yyyymm: str, v: list[float] | None = None,
+    lab_pk: str, version_type: str, row_key: str, label: str, yyyymm: int, v: list[float] | None = None,
     anchor_key: str | None = None, is_derived: bool = False, formula: dict[str, Any] | None = None,
 ) -> Any:
     return await _put(
         "/overseas/extra-rows",
         {
-            "lab_pk": lab_pk, "version": version, "row_key": row_key, "label": label, "yyyymm": yyyymm,
-            "v": v if v is not None else [], "anchor_key": anchor_key, "is_derived": is_derived, "formula": formula,
+            # v를 None 그대로 넘긴다(_put이 None인 키를 빼 준다) — []로 바꿔 보내면 서버가 "빈 배열을
+            # 보냈다"로 읽어서 "v는 12개월치여야 한다"로 막힌다. v 생략은 "저장된 금액은 손대지
+            # 않는다"는 뜻이고(금액은 행에 매달려 함께 옮겨간다), []로 바꾸면 '행 옮기기'가 죽는다.
+            "lab_pk": lab_pk, "version_type": version_type, "row_key": row_key, "label": label, "yyyymm": yyyymm,
+            "v": v, "anchor_key": anchor_key, "is_derived": is_derived, "formula": formula,
+            # 챗봇 경로임을 알린다 — 이름이 이미 있는 행과 겹치면 서버가 막는다(TC-016).
+            "source": "chat",
         },
     )
 
@@ -543,16 +705,16 @@ async def upsert_extra_row(
     description=(
         "추가 행을 삭제한다(그 행에 달린 메모도 같이 지워진다). 원시 행은 '취합' 탭에서만, 파생 행은 "
         "'집계' 탭에서만 지울 수 있다 — 지금 탭이 맞지 않으면 거부되니, 거부 사유를 그대로 사용자에게 "
-        "설명하고 해당 탭으로 이동한 뒤 다시 요청해달라고 해라(단계를 네가 대신 바꾸지 마라)."
+        "설명하고 해당 탭으로 이동한 뒤 다시 요청해달라고 해라."
     )
 )
 async def delete_extra_row(
-    lab_pk: str, version: str, row_key: str, yyyymm: str, step: str | None = None
+    lab_pk: str, version_type: str, row_key: str, yyyymm: int, step: str | None = None
 ) -> Any:
     # step(지금 보고 있는 탭)은 네가 채우지 않아도 된다 — 서버가 화면 정보에서 알아서 채운다.
     return await _delete(
         "/overseas/extra-rows",
-        {"lab_pk": lab_pk, "version": version, "row_key": row_key, "yyyymm": yyyymm, "step": step},
+        {"lab_pk": lab_pk, "version_type": version_type, "row_key": row_key, "yyyymm": yyyymm, "step": step},
     )
 
 
@@ -560,30 +722,29 @@ async def delete_extra_row(
     description=(
         "연구소가 편성 화면 그리드에 직접 추가한 열(행×월이 아니라 행×열 구조의 숫자 값. 화면의 "
         "'+ 열 추가' 버튼과 같은 기능)을 조회한다. label 자체가 열 식별자다(별도 id 없음). "
-        'yyyymm: "YYYYMM" 필수. version: forecast(속보)|actual(실적) — "현재 화면" 정보의 '
-        "version_api 값을 그대로 써라."
+        'yyyymm: YYYYMM 6자리 정수 필수. version_type: forecast(속보)|actual(실적) — "현재 화면" 정보의 '
+        "version_type 값을 그대로 써라."
     )
 )
-async def list_extra_cols(yyyymm: str, version: str | None = None, lab_pk: str | None = None) -> Any:
-    return await _get("/overseas/extra-cols", {"yyyymm": yyyymm, "version": version, "lab_pk": lab_pk})
+async def list_extra_cols(yyyymm: int, version_type: str | None = None, lab_pk: str | None = None) -> Any:
+    return await _get("/overseas/extra-cols", {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk})
 
 
 @mcp.tool(
     description=(
         "추가 열의 칸(행×열) 값을 조회한다. row_key가 그 칸이 속한 행(고정 계정 key 또는 "
-        "upsert_extra_row로 만든 추가 행의 row_key), label이 열 이름이다. yyyymm/version은 "
+        "upsert_extra_row로 만든 추가 행의 row_key), label이 열 이름이다. yyyymm/version_type은 "
         "list_extra_cols와 동일."
     )
 )
-async def list_cost_extras(yyyymm: str, version: str | None = None, lab_pk: str | None = None) -> Any:
-    return await _get("/overseas/cost-extras", {"yyyymm": yyyymm, "version": version, "lab_pk": lab_pk})
+async def list_cost_extras(yyyymm: int, version_type: str | None = None, lab_pk: str | None = None) -> Any:
+    return await _get("/overseas/cost-extras", {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk})
 
 
 @mcp.tool(
     description=(
         "그리드에 열 하나를 만들거나 고친다 — 화면의 '+ 열 추가' 버튼과 같은 결과를 만드는 도구다"
-        "(이걸로 만든 열만 그리드에 실제로 보인다 — upsert_memo_col은 메모 전용 열이라 그리드에는 "
-        "안 보이니, '표에 열을 추가해달라'는 요청에는 이 도구를 써라). 열도 두 종류다.\n"
+        "('표에 열을 추가해달라'·'칼럼 추가해줘'는 전부 이 도구다). 열도 두 종류다.\n"
         "① 원시 열(is_derived=False, 기본): 사람이 칸마다 값을 직접 넣는 열. 이 도구로 열만 만들고, "
         "칸 값은 upsert_cost_extra로 따로 넣는다.\n"
         "② 파생 열(is_derived=True): 월을 가로로 묶어 계산하는 열(예: '3분기 합계' = 7+8+9월). "
@@ -593,18 +754,22 @@ async def list_cost_extras(yyyymm: str, version: str | None = None, lab_pk: str 
         "파생 열에는 upsert_cost_extra로 칸 값을 직접 넣을 수 없다(거부된다). is_derived=True는 "
         "사용자가 '집계' 탭을 보고 있을 때만 받아준다.\n"
         "label이 열 이름이자 식별자라 이름 자체를 바꾸는 기능은 없다(바꾸려면 delete_extra_col로 옛 "
-        '이름을 지우고 새 이름으로 다시 추가). yyyymm: "현재 화면" 정보의 yyyymm_api 값을 그대로 써라.'
+        '이름을 지우고 새 이름으로 다시 추가). yyyymm: "현재 화면" 정보의 yyyymm_api 값을 그대로 써라.\n'
+        "fmt는 칸을 **그리는 방법**이다(값은 원문 그대로 저장된다): raw(그대로 · 기본) | "
+        "pct_ratio(소수를 백분율로, 0.825 → 82.5%) | pct_plain(이미 퍼센트로 적힌 숫자에 기호만, "
+        "82.5 → 82.5%). 사용자가 '사용률을 %로 보이게 해줘'처럼 **보이는 방식**을 말할 때만 바꿔라 — "
+        "저장된 값을 네가 ×100 해서 덮어쓰지 마라(원문이 사라진다). 글자 값은 형식과 무관하게 그대로다."
     )
 )
 async def upsert_extra_col(
-    lab_pk: str, version: str, yyyymm: str, label: str,
-    is_derived: bool = False, formula: dict[str, Any] | None = None,
+    lab_pk: str, version_type: str, yyyymm: int, label: str,
+    is_derived: bool = False, formula: dict[str, Any] | None = None, fmt: str = "raw",
 ) -> Any:
     return await _put(
         "/overseas/extra-cols",
         {
-            "lab_pk": lab_pk, "version": version, "yyyymm": yyyymm, "label": label,
-            "is_derived": is_derived, "formula": formula,
+            "lab_pk": lab_pk, "version_type": version_type, "yyyymm": yyyymm, "label": label,
+            "is_derived": is_derived, "formula": formula, "fmt": fmt,
         },
     )
 
@@ -616,15 +781,17 @@ async def upsert_extra_col(
         "upsert_extra_col로 열만 만드는 게 더 깔끔하다). "
         f"row_key: 값을 넣을 행(고정 계정 key — 유효값: {ANCHOR_KEYS} — 또는 custom row_key). "
         "생략하면 'hc'(인력) 행에 들어간다. 파생 열에는 쓸 수 없다(계산식 결과와 수동 입력이 섞이면 "
-        '어느 쪽이 참인지 알 수 없어져서 거부된다). yyyymm: "현재 화면" 정보의 yyyymm_api 값을 쓴다.'
+        '어느 쪽이 참인지 알 수 없어져서 거부된다). yyyymm: "현재 화면" 정보의 yyyymm_api 값을 쓴다. '
+        "value는 숫자와 글자를 다 받는다(추가 열은 금액·비율·메모가 섞이는 자유 칸이다) — 사용자가 "
+        "말한 값을 그대로 넣어라. 숫자로 읽히는 값은 숫자로, 나머지는 글자 원문으로 저장된다."
     )
 )
 async def upsert_cost_extra(
-    lab_pk: str, version: str, yyyymm: str, label: str, row_key: str = "hc", value: float = 0
+    lab_pk: str, version_type: str, yyyymm: int, label: str, row_key: str = "hc", value: float | str = 0
 ) -> Any:
     return await _put(
         "/overseas/cost-extras",
-        {"lab_pk": lab_pk, "version": version, "row_key": row_key, "yyyymm": yyyymm, "label": label, "value": value},
+        {"lab_pk": lab_pk, "version_type": version_type, "row_key": row_key, "yyyymm": yyyymm, "label": label, "value": value},
     )
 
 
@@ -632,61 +799,31 @@ async def upsert_cost_extra(
     description=(
         "추가 열을 삭제한다 — 그 열(label)이 달린 모든 행의 칸을 한꺼번에 지운다(열 자체가 없어진다). "
         "원시 열은 '취합' 탭에서만, 파생 열은 '집계' 탭에서만 지울 수 있다 — 지금 탭이 맞지 않으면 "
-        "거부되니 거부 사유를 그대로 사용자에게 설명해라(단계를 네가 대신 바꾸지 마라)."
+        "거부되니 거부 사유를 그대로 사용자에게 설명해라."
     )
 )
 async def delete_extra_col(
-    lab_pk: str, version: str, label: str, yyyymm: str, step: str | None = None
+    lab_pk: str, version_type: str, label: str, yyyymm: int, step: str | None = None
 ) -> Any:
     # step(지금 보고 있는 탭)은 네가 채우지 않아도 된다 — 서버가 화면 정보에서 알아서 채운다.
     return await _delete(
         "/overseas/extra-cols",
-        {"lab_pk": lab_pk, "version": version, "label": label, "yyyymm": yyyymm, "step": step},
+        {"lab_pk": lab_pk, "version_type": version_type, "label": label, "yyyymm": yyyymm, "step": step},
     )
 
 
 @mcp.tool()
-async def list_memo_cols(version: str | None = None, lab_pk: str | None = None) -> Any:
-    """편성 화면에 추가한 메모 전용 열 목록을 조회한다(집계·증감분석 계산에는 들어가지 않음).
-    version: cur(당월 속보)|prev(전실행)|prior(전년 실적)|plan(경영계획) — list_cost_entries 등과
-    달리 forecast/actual이 아니라 화면이 보는 그대로의 코드를 쓴다."""
-    return await _get("/overseas/memo-cols", {"version": version, "lab_pk": lab_pk})
-
-
-@mcp.tool()
-async def upsert_memo_col(lab_pk: str, version: str, col_key: str, label: str) -> Any:
-    """메모 열 하나를 넣거나 덮어쓴다. col_key는 처음 만들 때는 새 id를 하나 지어서 쓰면 된다.
-    version: cur|prev|prior|plan(list_memo_cols와 동일)."""
-    return await _put("/overseas/memo-cols", {"lab_pk": lab_pk, "version": version, "col_key": col_key, "label": label})
-
-
-@mcp.tool()
-async def delete_memo_col(lab_pk: str, version: str, col_key: str) -> Any:
-    """메모 열을 삭제한다(그 열의 메모 셀도 같이 지워진다). version: cur|prev|prior|plan."""
-    return await _delete("/overseas/memo-cols", {"lab_pk": lab_pk, "version": version, "col_key": col_key})
-
-
-@mcp.tool()
-async def list_memos(version: str | None = None, lab_pk: str | None = None) -> Any:
-    """메모 셀(행×열 교차점의 자유 텍스트)을 조회한다. row_key는 고정 계정 key 또는 추가 행의 row_key.
-    version: cur|prev|prior|plan(list_memo_cols와 동일)."""
-    return await _get("/overseas/memos", {"version": version, "lab_pk": lab_pk})
-
-
-@mcp.tool()
-async def upsert_memo(lab_pk: str, version: str, row_key: str, col_key: str, text: str) -> Any:
-    """메모 셀 하나를 넣거나 덮어쓴다. version: cur|prev|prior|plan(list_memo_cols와 동일)."""
-    return await _put(
-        "/overseas/memos", {"lab_pk": lab_pk, "version": version, "row_key": row_key, "col_key": col_key, "text": text}
-    )
-
-
-@mcp.tool()
-async def list_vendor_rows(lab_code: str | None = None, version: str = "cur") -> Any:
+async def list_vendor_rows(
+    lab_code: str | None = None, version_type: str = "forecast", version_code: str | None = None
+) -> Any:
     """외주용역 상세(업체·과제별 월 금액)를 조회한다. 연구소 단위 시트라 lab_code는 파트 없는
     연구소 코드("SARC")를 쓴다. m은 1~12월 금액 배열이고, 비용 시트의 외주용역비(outs)와 합계가
-    맞아야 한다(화면의 대사). version: cur|prev|prior|plan."""
-    return await _get("/overseas/vendor-rows", {"lab_code": lab_code, "version": version})
+    맞아야 한다(화면의 대사). version_type: forecast(속보) | actual(실적) | plan(경영계획).
+    경영계획 외주용역은 yyyymm=계획 연도*100+1, version_code=차수(P00 · P02)로 담겨 있다 — version_code를 주면
+    그 차수만 읽는다. 각 행의 yyyymm · version_code로 어느 버전 것인지 밝혀라."""
+    return await _get(
+        "/overseas/vendor-rows", {"lab_code": lab_code, "version_type": version_type, "version_code": version_code}
+    )
 
 
 @mcp.tool()
@@ -717,22 +854,52 @@ async def delete_sheet_row(lab_pk: str, version: str, sheet_key: str, row_key: s
 
 
 @mcp.tool()
-async def get_step() -> Any:
-    """해외연구소 편성 현재 진행 단계(1=취합, 2=집계, 3=증감분석)를 조회한다."""
-    return await _get("/overseas/step")
-
-
-@mcp.tool()
-async def update_step(step: int) -> Any:
-    """해외연구소 편성 진행 단계를 변경한다(1=취합, 2=집계, 3=증감분석)."""
-    return await _put("/overseas/step", {"step": step})
-
-
-@mcp.tool()
 async def list_common_codes(group_code: str | None = None, is_active: bool | None = None) -> Any:
     """전사 공통코드를 조회한다. group_code 예: ACCOUNT_STATUS, VERSION_STATUS, OVERSEAS_CATEGORY,
     OVERSEAS_SHEET_TYPE, OVERSEAS_FX_RULE. group_code 생략 시 전체."""
     return await _get("/common-codes", {"group_code": group_code, "is_active": is_active})
+
+
+@mcp.tool()
+async def save_overseas_category(
+    code: str,
+    name: str | None = None,
+    description: str | None = None,
+    parent_code: str | None = None,
+    to_top: bool = False,
+    is_active: bool | None = None,
+    is_new: bool = False,
+) -> Any:
+    """해외연구소 비용 계정 하나를 고치거나 새로 만든다 — [업로드 양식 관리] 화면과 같은 저장이다.
+    준 값만 바꾸고 나머지는 지금 값 그대로 둔다. 상위 계정(parent_code)을 바꾸면 **지금 편성 중인 달부터**
+    모든 연구소에 적용되고 지난달 계층 · 소계는 그대로다. 상위를 바꾼 계정은 새 상위의 맨 아래 하위로 간다.
+    to_top=true면 최상위(개발비 합계 밖 참고 행)로 뺀다. 새 계정(is_new=true)은 name · parent_code가 필요하다.
+    상위는 소계(하위가 있는 계정)만 된다. 리프 밑 · 자기 하위 밑 · 인력(hc) · 개발비(A) 이동 · 빈 소계가 생기는
+    이동은 서버가 막고 이유를 돌려준다. 삭제는 없다 — is_active=false로 사용 중지한다."""
+    rows = await _get("/overseas/categories")
+    by = {r["code"]: r for r in rows}
+    cur = by.get(code)
+    if is_new:
+        base = {"code": code, "name": name or "", "description": description, "parent_code": parent_code,
+                "is_active": True if is_active is None else is_active, "sort_order": 0, "is_new": True}
+    elif cur is None:
+        raise ValueError(f"없는 비용 계정 코드입니다: {code} — 새로 만들려면 is_new=true")
+    else:
+        base = {k: cur[k] for k in ("code", "name", "description", "parent_code", "sort_order", "is_active")}
+        base["is_new"] = False
+        for k, v in (("name", name), ("description", description), ("is_active", is_active)):
+            if v is not None:
+                base[k] = v
+        if to_top:
+            base["parent_code"] = None
+        elif parent_code is not None:
+            base["parent_code"] = parent_code
+    if is_new or base["parent_code"] != (cur or {}).get("parent_code"):
+        sibs = [r["sort_order"] for r in rows if r["parent_code"] == base["parent_code"] and r["code"] != code]
+        base["sort_order"] = (max(sibs) + 1) if sibs else (by.get(base["parent_code"] or "", {}).get("sort_order", 0) + 1)
+    r = await _client.put("/overseas/categories", json=[base])
+    r.raise_for_status()
+    return next((x for x in r.json() if x["code"] == code), r.json())
 
 
 @mcp.tool()
@@ -745,7 +912,8 @@ async def upsert_common_code(
     is_active: bool = True,
     description: str | None = None,
 ) -> Any:
-    """공통코드 하나를 넣거나 덮어쓴다."""
+    """공통코드 하나를 넣거나 덮어쓴다. 해외연구소 비용 계정(OVERSEAS_CATEGORY)은 여기서 못 고친다 —
+    save_overseas_category를 쓴다(상위 계정 · 순서가 달별 이력이라 검사 · 적용 시점이 따로 있다)."""
     return await _put(
         "/common-codes",
         {
@@ -768,14 +936,15 @@ async def delete_common_code(group_code: str, code: str) -> Any:
 
 @mcp.tool(
     description=(
-        "특정 기준(basis_year·basis_month·basis_kind·rule)의 월별(1~12) 적용 환율을 조회한다. "
-        "rule: avg(월평균 환율 적용, 기본값) | last(말일 환율 적용). basis_kind: forecast(속보)|actual(실적)."
+        "특정 기준(yyyymm·version_type·rule)의 월별(1~12) 적용 환율을 조회한다. yyyymm은 편성 기준연월 "
+        "YYYYMM 정수(예 202609)다. "
+        "rule: avg(월평균 환율 적용, 기본값) | last(말일 환율 적용). version_type: forecast(속보)|actual(실적)."
     )
 )
-async def get_applied_fx_rates(basis_year: int, basis_month: int, basis_kind: str = "forecast", rule: str = "avg") -> Any:
+async def get_applied_fx_rates(yyyymm: int, version_type: str = "forecast", rule: str = "avg") -> Any:
     return await _get(
         "/fx/applied",
-        {"basis_year": basis_year, "basis_month": basis_month, "basis_kind": basis_kind, "rule": rule},
+        {"yyyymm": yyyymm, "version_type": version_type, "rule": rule},
     )
 
 
@@ -783,7 +952,7 @@ async def get_applied_fx_rates(basis_year: int, basis_month: int, basis_kind: st
     description=(
         "해외연구소 실적 구간 환산 기준(말일 vs 월평균)의 현재 상태를 조회한다. 'default'는 예외가 "
         "없는 모든 달이 쓰는 기본값(avg|last)이고, 'overrides'는 그 달만 기본값과 다르게 쓰기로 한 "
-        "월 단위 예외 목록(year_month·rule)이다 — 어떤 달의 실제 기준은 '그 달 예외가 있으면 그 rule, "
+        "월 단위 예외 목록(yyyymm·rule, yyyymm은 YYYYMM 정수)이다 — 어떤 달의 실제 기준은 '그 달 예외가 있으면 그 rule, "
         "없으면 default'다. '지금 무슨 기준이야?', '9월엔 뭘로 봤어?' 같은 질문에 이 도구로 답해라."
     )
 )
@@ -793,29 +962,41 @@ async def get_overseas_fx_rule() -> Any:
 
 @mcp.tool(
     description=(
-        "특정 기준(basis_year·basis_month·basis_kind·rule)의 적용 환율을 실적·속보 환율 원본에서 다시 "
+        "해외연구소 실적 구간 환산 기준(말일 vs 월평균)을 **한 달**만 조회한다. '10월 적용 환율 기준이 뭐야?', "
+        "'12월은 평균이야 말일이야?' 같은 질문에 이 도구로 바로 답해라. yyyymm은 YYYYMM 정수(예: 202610). "
+        "응답의 rule은 avg(월평균)|last(말일), is_override는 그 달 예외인지(아니면 기본값을 따른다), note는 "
+        "사람이 읽는 한 줄이다. 기준 전체(기본값과 예외 목록)가 필요하면 get_overseas_fx_rule을 써라."
+    )
+)
+async def get_overseas_fx_rule_at(yyyymm: int) -> Any:
+    return await _get("/fx/overseas-rule/at", {"yyyymm": yyyymm})
+
+
+@mcp.tool(
+    description=(
+        "특정 기준(yyyymm·version_type·rule)의 적용 환율을 실적·속보 환율 원본에서 다시 "
         "계산해본다 — 저장하지 않는다(dry-run). '말일 대신 월평균 환율을 쓰면 어떻게 되는지 보여줘' "
         "처럼 실제로 바꾸기 전에 먼저 숫자를 보여줄 때 반드시 이 도구부터 써라(바로 "
         "recompute_applied_fx_rates로 저장하지 마라 — 사용자가 전후 숫자를 보고 승인할 기회가 "
         "없어진다). rule: avg(월평균) | last(말일)."
     )
 )
-async def get_fx_rate_preview(basis_year: int, basis_month: int, basis_kind: str = "forecast", rule: str = "avg") -> Any:
+async def get_fx_rate_preview(yyyymm: int, version_type: str = "forecast", rule: str = "avg") -> Any:
     return await _post(
         "/fx/applied/recompute",
-        {"basis_year": basis_year, "basis_month": basis_month, "basis_kind": basis_kind, "rule": rule, "dry_run": True},
+        {"yyyymm": yyyymm, "version_type": version_type, "rule": rule, "dry_run": True},
     )
 
 
 @mcp.tool(
     description=(
-        "특정 기준(basis_year·basis_month·basis_kind·rule)의 적용 환율을 실적·속보 환율 원본에서 다시 "
+        "특정 기준(yyyymm·version_type·rule)의 적용 환율을 실적·속보 환율 원본에서 다시 "
         "계산해 저장하고, 해외연구소 화면이 그 기준을 실제로 쓰도록 설정도 같이 저장한다. 어느 쪽이든 "
         "새로고침해도 유지되는 진짜 저장이다(미리보기가 아니다) — 차이는 '다음 달'에만 있다:\n"
-        "- set_as_default=False('이번 한 번만'): basis_month월에만 이 rule을 쓰는 예외를 넣는다. "
+        "- set_as_default=False('이번 한 번만'): yyyymm의 그 달에만 이 rule을 쓰는 예외를 넣는다. "
         "기본값은 그대로라 다음 달부터는 원래 쓰던 기준이 그대로 적용된다.\n"
         "- set_as_default=True('앞으로 계속'): 기본값 자체를 이 rule로 바꾼다 — 다음 달부터도 "
-        "자동으로 이 기준이 적용된다. basis_month보다 이전 달들은 바뀌기 전 기준으로 고정되므로 "
+        "자동으로 이 기준이 적용된다. 지금 편성 기준월보다 이전 달들은 바뀌기 전 기준으로 고정되므로 "
         "이미 마감된 과거 숫자는 소급해서 바뀌지 않는다.\n"
         "사용자가 '이번만'인지 '앞으로 계속'인지로 이 값을 결정해라. 어느 쪽인지 불분명하면 호출하지 "
         "말고 먼저 확인해라 — 한번 승인받았다고 영구 전환까지 동의한 건 아니다. 지금 기준이 뭔지, "
@@ -824,31 +1005,25 @@ async def get_fx_rate_preview(basis_year: int, basis_month: int, basis_kind: str
     )
 )
 async def recompute_applied_fx_rates(
-    basis_year: int, basis_month: int, basis_kind: str = "forecast", rule: str = "avg", set_as_default: bool = False
+    yyyymm: int, version_type: str = "forecast", rule: str = "avg", set_as_default: bool = False
 ) -> Any:
     result = await _post(
         "/fx/applied/recompute",
-        {"basis_year": basis_year, "basis_month": basis_month, "basis_kind": basis_kind, "rule": rule},
+        {"yyyymm": yyyymm, "version_type": version_type, "rule": rule},
     )
-    basis_ym = f"{basis_year:04d}-{basis_month:02d}"
     if set_as_default:
-        await _put("/fx/overseas-rule/default", {"rule": rule, "effective_from": basis_ym})
+        await _put("/fx/overseas-rule/default", {"rule": rule})
     else:
-        await _put("/fx/overseas-rule/override", {"year_month": basis_ym, "rule": rule})
+        await _put("/fx/overseas-rule/override", {"yyyymm": yyyymm, "rule": rule})
     return result
 
 
 @mcp.tool(
     description=(
         "19개 비용계정 전체의 편성 진행 상태를 조회한다(대시보드 카드와 같은 내용) — '어느 계정이 아직 "
-        "미제출이야?'·'지금 몇 개 계정이 작성완료야?'·'감가상각비 지금 몇 단계야?' 같은 질문에 쓴다.\n"
+        "미제출이야?'·'지금 몇 개 계정이 작성완료야?' 같은 질문에 쓴다.\n"
         "각 계정마다: key(계정 코드) · name(계정명) · status(상태 코드)와 status_label(그 한글명 — "
-        "답변에는 코드가 아니라 이 라벨을 써라) · memo(비고) · steps(그 계정의 편성 단계 목록) · "
-        "current_step_order(지금 머문 단계, 1-based)가 들어 있다.\n"
-        "(중요) steps가 빈 배열인 계정은 전용 편성 화면이 아직 없는 '준비 중' 계정이고 "
-        "current_step_order도 null이다 — '단계 정보가 없다'거나 오류라고 답하지 말고 '아직 전용 화면이 "
-        "준비되지 않은 계정'이라고 설명해라. 지금 단계가 정해진 계정은 해외연구소·감가상각비·"
-        "위탁용역비·생소비 네 개뿐이다.\n"
+        "답변에는 코드가 아니라 이 라벨을 써라) · owner(편성 주체) · memo(비고)가 들어 있다.\n"
         "status_label을 세어서 답할 때는 네가 직접 세지 말고 개수가 많으면 calculate(op='count')를 써라."
     )
 )
@@ -875,19 +1050,6 @@ async def update_account(key: str, status: str | None = None, memo: str | None =
 
 @mcp.tool(
     description=(
-        "계정의 편성 진행 단계를 옮긴다(예: 감가상각비를 3단계로). 그 계정에 실제로 정의된 단계만 "
-        "받는다 — 범위를 넘으면 400에 가능한 단계 목록이 같이 오니, 재시도하지 말고 그 목록을 "
-        "사용자에게 그대로 보여주고 확인해라. 단계 번호·이름은 list_accounts의 steps로 확인할 수 있다.\n"
-        "해외연구소(key='overseas')는 update_step 도구와 같은 값을 가리키므로 어느 쪽을 써도 결과가 "
-        "같다. 사용자가 단계를 옮겨달라고 분명히 말한 경우에만 불러라 — 단계를 네가 대신 바꾸지 마라."
-    )
-)
-async def update_account_step(key: str, step: int) -> Any:
-    return await _put(f"/accounts/{key}/step", {"step": step})
-
-
-@mcp.tool(
-    description=(
         "환율 원본(기준정보 › 환율 화면에 올라온 값)을 조회한다 — '9월 실적 환율 얼마야?'·'USD 속보 "
         "환율 보여줘'·'경영계획 환율 올라왔어?' 같은 질문에 쓴다. 네 종류가 같이 돌아온다:\n"
         "- actual: 연월별 실적 환율. avg(월평균)와 eom(말일)이 따로 들어 있다(서로 다른 파일로 "
@@ -896,17 +1058,19 @@ async def update_account_step(key: str, step: int) -> Any:
         "- plan: 연도별 경영계획 환율(통화당 1~12월 배열).\n"
         "이건 '원본 입력값'이다 — 해외연구소 화면이 실제로 쓰는 '적용 환율'(기준시점에 따라 실적·속보를 "
         "조합한 값)은 get_applied_fx_rates로 따로 조회해라. 둘을 섞어 답하지 마라.\n"
-        "year_month를 주면 그 연월만(실적·속보), year를 주면 그 연도만 걸러서 돌려준다 — 생략하면 "
+        "actual·forecast의 키는 연월 YYYYMM(\"202609\"), plan의 키는 연도다. "
+        "yyyymm(YYYYMM 정수)을 주면 그 연월만(실적·속보), year를 주면 그 연도만 걸러서 돌려준다 — 생략하면 "
         "전체라서 양이 많으니 되도록 좁혀서 불러라."
     )
 )
-async def list_fx_rates(year_month: str | None = None, year: str | None = None) -> Any:
+async def list_fx_rates(yyyymm: int | None = None, year: str | None = None) -> Any:
     state = await _get("/fx/state")
-    if year_month:
+    if yyyymm:
+        key = str(yyyymm)
         state = {
-            "actual": {k: v for k, v in state.get("actual", {}).items() if k == year_month},
-            "forecast": {k: v for k, v in state.get("forecast", {}).items() if k == year_month},
-            "plan": {k: v for k, v in state.get("plan", {}).items() if k == year_month[:4]},
+            "actual": {k: v for k, v in state.get("actual", {}).items() if k == key},
+            "forecast": {k: v for k, v in state.get("forecast", {}).items() if k == key},
+            "plan": {k: v for k, v in state.get("plan", {}).items() if k == key[:4]},
         }
     elif year:
         state = {
@@ -922,18 +1086,18 @@ async def list_fx_rates(year_month: str | None = None, year: str | None = None) 
         "그 해 CP 계약(기준정보 › CP 계약)을 조회한다 — '올해 CP 계약 얼마야?'·'CP 분기 정산 "
         "얼마 들어가?' 같은 질문에 쓴다. POC(프로젝트)별 계약액과 연 합계, 그리고 분기 하나치"
         "(연 계약액 ÷ 4 — 3 · 6 · 9 · 12월에 들어간다)가 같이 온다.\n"
-        "as_of(\"YYYY-MM\")는 **현재 화면 정보의 'cp_as_of' 값을 그대로 써라**(네가 계산하지 마라). "
+        "as_of(YYYYMM 정수)는 **현재 화면 정보의 'cp_as_of' 값을 그대로 써라**(네가 계산하지 마라). "
         "계약은 버전 시점별로 보관되기 때문이다 — 9월에 계약액을 바꿔도 8월 이하 버전은 바뀌기 전 "
         "금액으로 분기 정산액이 계산된다. 엉뚱한 시점을 넣으면 사용자가 보고 있는 화면과 다른 "
         "계약을 말하게 된다.\n"
         "registered=false는 '계약액이 0원'이 아니라 '그 시점에 계약이 등록되지 않았다'는 뜻이다 — "
         "0원이라고 답하지 말고 '등록되지 않았다(그래서 CP 정산 칸이 빈칸이고 합계에서 빠진다)'고 "
         "설명해라.\n"
-        "금액은 **$ 단위**다(K$가 아니다) — 5,200,000이면 5.2M$다. 집계 표의 CP 정산 칸은 같은 "
-        "금액을 K$로(÷1000) 보여주므로, 집계 숫자와 비교해 말할 때 단위를 섞지 마라."
+        "금액은 **$ 단위**다 — 5,200,000이면 5.2M$다(비용 데이터 저장 단위와 같다). 집계 표의 CP "
+        "정산 칸은 같은 금액을 K$로(÷1000) 보여주므로, 집계 숫자와 비교해 말할 때 단위를 섞지 마라."
     )
 )
-async def get_cp_contract(year: int, as_of: str) -> Any:
+async def get_cp_contract(year: int, as_of: int) -> Any:
     return await _get("/overseas/cp-contract", {"year": year, "as_of": as_of})
 
 
@@ -949,15 +1113,14 @@ async def get_cp_contract(year: int, as_of: str) -> Any:
         "밝히고 어느 POC를 바꾸려는 건지 확인해라 — 실제로는 특정 POC의 계약이 바뀐 경우가 많고, "
         "그때 비중대로 나누면 안 바뀐 POC의 계약액까지 같이 움직인다. POC가 1개뿐이면 그냥 진행해도 "
         "된다. 먼저 get_cp_contract로 POC가 몇 개인지 확인해라.\n"
-        "(금액 단위, 틀리기 쉬움) CP 계약은 **$ 단위 그대로** 저장한다 — K$가 아니다. 5.2M$는 "
-        "5200이 아니라 **5200000**이다. 집계 표가 K$로 보여주는 건 서버가 1000으로 나눠서 "
+        "(금액 단위) CP 계약은 **$ 단위 그대로** 저장한다 — 비용 데이터도 같은 $ 단위다. 5.2M$는 "
+        "5200이 아니라 **5200000**이다. 집계 표가 K$로 보여주는 건 화면이 1000으로 나눠서 "
         "그런 것이고, 여기 넣는 값은 계약서에 적힌 $ 금액 그대로다. 이 값은 화면 표시 단위"
         "(해외-6의 usd_unit)와도 무관하다 — 화면이 K$ 모드든 $ 모드든 계약서 금액을 그대로 "
         "넣어라. 지금 금액이 얼마인지 모르겠으면 get_cp_contract로 먼저 확인해라(그 응답도 "
         "$ 단위라 자릿수를 맞춰 보면 바로 안다).\n"
-        "effective_from(\"YYYY-MM\")은 생략해라 — 그러면 지금 편성 중인 기준월부터 적용되고, 이미 "
-        "마감한 지난 버전의 분기 정산액은 바뀌지 않는다. 사용자가 '예전 것도 바꿔줘'라고 할 때만 "
-        "더 이른 달을 넣어라.\n"
+        "지금 편성 기준월에만 저장되고(몇 월부터인지는 서버가 정한다), 이미 마감한 지난 버전의 분기 "
+        "정산액은 바뀌지 않는다. 지난 달 계약은 고칠 수 없다(조회 전용).\n"
         "응답에는 before/after와 note(전후 요약)가 들어 있다. 사용자에게는 note를 그대로 옮기지 말고 "
         "'얼마에서 얼마로, 분기 정산은 얼마에서 얼마로, 언제 버전부터'를 네 말로 풀어서 전해라."
     )
@@ -968,16 +1131,90 @@ async def update_cp_contract_amount(
     poc_proj: str | None = None,
     poc_total: float | None = None,
     poc_type: str | None = None,
-    effective_from: str | None = None,
 ) -> Any:
     body: dict[str, Any] = {"year": year}
     for key, value in (
         ("year_total", year_total), ("poc_proj", poc_proj), ("poc_total", poc_total),
-        ("poc_type", poc_type), ("effective_from", effective_from),
+        ("poc_type", poc_type),
     ):
         if value is not None:
             body[key] = value
     return await _put("/overseas/cp-contract-amount", body)
+
+
+def _norm(s: str) -> str:
+    return "".join(str(s or "").split()).lower()
+
+
+@mcp.tool(
+    description=(
+        "취합 화면의 비용 표 금액을 바꿔 달라는 요청에 쓴다 — 'CP 인건비 3월 120으로 바꿔줘', "
+        "'SARC CPU 출장비 1~3월 50씩'. **저장하지 않는다**: 지금 고른 시나리오 표를 [수정] 모드로 켜고 "
+        "그 달의 조정 칸을 채워 둘 뿐이고(조정 = 말한 금액 − 원본, 화면이 계산), 사용자가 창에서 [저장]을 눌러야 "
+        "반영된다. 원본은 고치지 않는다. 실적이 들어온 달은 조정할 수 없다(속보 M월이면 M~12월, 실적 M월이면 M+1~12월만).\n"
+        "- lab_pk: 연구소(파트까지, 예: 'CP' · 'SARC:CPU'). 비우면 지금 보고 있는 연구소다.\n"
+        "- row: 바꿀 줄 — 계정 키(sal) · 계정 이름(인건비) · 추가 행 이름 어느 것이든 된다. "
+        "소계 · 비율 줄은 고칠 수 없다(하위 항목을 물어라).\n"
+        "- months: 바꿀 달(1~12) 목록. amounts: 같은 길이의 금액 목록, 한 개면 모든 달에 같은 값.\n"
+        "- amounts는 그 달의 **최종 금액**이다. **사용자가 말한 숫자 그대로** 넣어라(화면 단위 — K$ 화면이면 K$, 인력은 명). "
+        "1000을 곱하거나 나누지 마라.\n"
+        "yyyymm · version_type · scenario_code는 넣지 마라 — 서버가 지금 화면에서 채운다. 시나리오를 "
+        "고르지 않고 원본을 보고 있으면 실패하니, 그때는 위 시나리오 칩에서 시나리오를 고르라고 안내해라.\n"
+        "답변에는 어느 시나리오의 어느 칸을 채웠는지와 '[저장]을 눌러야 반영된다'를 꼭 말해라."
+    )
+)
+async def stage_scenario_edit(
+    row: str,
+    months: list[int],
+    amounts: list[float],
+    lab_pk: str | None = None,
+    yyyymm: int | None = None,
+    version_type: str | None = None,
+    scenario_code: str | None = None,
+) -> Any:
+    if not scenario_code:
+        raise ValueError("시나리오를 고르지 않았다(원본은 고치지 않는다). 위 시나리오 칩에서 시나리오를 고른 뒤 다시 요청하라고 안내해라.")
+    if not lab_pk:
+        raise ValueError("연구소를 정하지 못했다. 어느 연구소(파트)인지 사용자에게 물어라.")
+    if not months or any(not isinstance(m, int) or not 1 <= m <= 12 for m in months):
+        raise ValueError("months는 1~12월 숫자 목록이어야 한다.")
+    if yyyymm and version_type:
+        ok = {m + 1 for m in forecast_months(yyyymm, version_type)}
+        if any(m not in ok for m in months):
+            rng = f"{min(ok)}~12월" if ok else "없음"
+            raise ValueError(f"실적이 들어온 달은 시나리오에서 바꿀 수 없다(조정은 전망 달 {rng}에만). 사용자에게 그렇게 안내해라.")
+    if len(amounts) == 1:
+        amounts = amounts * len(months)
+    if len(amounts) != len(months):
+        raise ValueError("amounts는 months와 같은 길이이거나 한 개여야 한다.")
+    table = await _get(
+        "/overseas/cost-scenarios/table",
+        {"yyyymm": yyyymm, "version_type": version_type, "scenario_code": scenario_code, "lab_pk": lab_pk},
+    )
+    want = _norm(row)
+    hits = [r for r in table["rows"] if _norm(r["key"]) == want or _norm(r["label"]) == want]
+    if not hits:
+        names = " · ".join(r["label"] for r in table["rows"] if r["editable"])
+        raise ValueError(f"'{row}' 줄이 {lab_pk} 표에 없다. 고칠 수 있는 줄: {names}")
+    # 같은 이름이 소계와 입력 줄에 다 있으면 입력 줄을 고친다.
+    r = next((h for h in hits if h["editable"]), hits[0])
+    if not r["editable"]:
+        leaves = " · ".join(CATEGORY_LABELS.get(k, k) for k in resolve_leaves(r["key"])) if r["key"] in GROUP_CALC else ""
+        raise ValueError(
+            f"'{r['label']}'는 소계 · 비율 줄이라 고칠 수 없다 — 어느 하위 항목에 넣을지 물어라"
+            + (f"(하위 항목: {leaves})." if leaves else ".")
+        )
+    return {
+        "lab_pk": lab_pk,
+        "scenario_code": scenario_code,
+        "scenario_name": table["scenario_name"],
+        "key": r["key"],
+        "label": r["label"],
+        "months": months,
+        "amounts": amounts,
+        "saved": False,
+        "note": "수정 모드의 조정 칸에 채워 두기만 했다(조정 = 금액 − 원본) — 사용자가 [저장]을 눌러야 시나리오에 반영된다.",
+    }
 
 
 @mcp.tool(
@@ -1010,6 +1247,7 @@ async def get_fx_currency_coverage(currency: str, year: int) -> Any:
         "원/루피(약 14)를 받아서 그대로 넣으면 환산 금액이 7배 가까이 틀어지고, 숫자가 서기 때문에 "
         "아무도 모른다. 사용자가 단위를 밝히지 않고 숫자만 말했고 그 값이 단위에 비해 터무니없으면 "
         "저장하지 말고 어느 기준인지 되물어라.\n"
+        "yyyymm은 넣을 연월 YYYYMM 6자리 정수(202609)다. "
         "kind: forecast(속보=실행, 기본값) | actual_avg(실적 월평균) | actual_eom(실적 말일) | "
         "plan(경영). 새 연구소·새 통화를 등록하면서 넣는 건 보통 지금 편성 중인 기준월의 "
         "forecast다 — 속보는 '그 달 이하의 가장 최근 값'을 이후 달에도 그대로 쓰기 때문에, 기준월 "
@@ -1019,18 +1257,19 @@ async def get_fx_currency_coverage(currency: str, year: int) -> Any:
         "사용자에게 알려라."
     )
 )
-async def upsert_fx_rate(year_month: str, currency: str, rate: float, kind: str = "forecast") -> Any:
+async def upsert_fx_rate(yyyymm: int, currency: str, rate: float, kind: str = "forecast") -> Any:
     return await _put(
-        "/fx/rate", {"year_month": year_month, "currency_code": currency, "kind": kind, "rate": rate}
+        "/fx/rate", {"yyyymm": yyyymm, "currency_code": currency, "kind": kind, "rate": rate}
     )
 
 
 @mcp.tool(
     description=(
         "속보·실적 버전의 진행 상태(기준정보 › 경영계획 연간 달력)를 조회한다 — '9월 실적 마감됐어?'·"
-        "'올해 어디까지 확정됐어?' 같은 질문에 쓴다. kind: forecast(속보) | actual(실적), "
-        "status: drafting(작성중) | done(완료)이고 completed면 confirmed_at(확정일)이 들어 있다.\n"
-        "(아주 중요) 이 목록에 없는 (연,월,kind)는 '아직 열지 않은 = 예정'이라는 뜻이다 — 행이 없는 게 "
+        "'올해 어디까지 확정됐어?' 같은 질문에 쓴다. version_type: forecast(속보) | actual(실적), "
+        "status: drafting(작성중) | done(완료)이고 completed면 confirmed_at(확정일)이 들어 있다. "
+        "yyyymm은 그 버전의 연월 YYYYMM 6자리 정수(202609)다. year를 주면 그 연도 열두 달만 온다.\n"
+        "(아주 중요) 이 목록에 없는 (yyyymm,version_type)는 '아직 열지 않은 = 예정'이라는 뜻이다 — 행이 없는 게 "
         "정상이니 '데이터가 없다'거나 '오류'라고 답하지 말고 '아직 시작 안 됐다(예정)'로 설명해라."
     )
 )
@@ -1040,27 +1279,28 @@ async def list_versions(year: int | None = None) -> Any:
 
 @mcp.tool(
     description=(
-        "그 연월의 속보·실적 버전을 새로 연다(작성중 상태로 만든다). kind: forecast(속보) | "
-        "actual(실적). 이미 열려 있으면 400 에러가 나니, 모르겠으면 먼저 list_versions로 확인해라 "
+        "그 연월의 속보·실적 버전을 새로 연다(작성중 상태로 만든다). yyyymm: 연월 YYYYMM 6자리 정수(예: 202609). "
+        "version_type: forecast(속보) | actual(실적). 이미 열려 있으면 400 에러가 나니, 모르겠으면 먼저 list_versions로 확인해라 "
         "— 에러가 나면 재시도하지 말고 이미 열려 있다고 사용자에게 설명해라.\n"
         "'완료/확정'으로 바꾸는 건 이 도구가 아니라 update_version_status다."
     )
 )
-async def open_version(year: int, month: int, kind: str) -> Any:
-    return await _post("/versions", {"year": year, "month": month, "kind": kind})
+async def open_version(yyyymm: int, version_type: str) -> Any:
+    return await _post("/versions", {"yyyymm": yyyymm, "version_type": version_type})
 
 
 @mcp.tool(
     description=(
         "열려 있는 버전을 작성중 ↔ 완료로 바꾼다. status: done(완료 — 확정일이 오늘로 찍힌다) | "
-        "drafting(완료 취소 — 확정일이 지워진다). kind: forecast(속보) | actual(실적).\n"
+        "drafting(완료 취소 — 확정일이 지워진다). yyyymm: 연월 YYYYMM 6자리 정수(예: 202609). "
+        "version_type: forecast(속보) | actual(실적).\n"
         "아직 열지 않은 연월이면 404가 난다 — 그때는 open_version으로 먼저 열어야 한다고 설명해라. "
         "완료 처리는 '그 달 숫자를 확정한다'는 뜻이라, 사용자가 분명히 완료·확정해달라고 한 경우에만 "
         "status='done'으로 불러라."
     )
 )
-async def update_version_status(year: int, month: int, kind: str, status: str) -> Any:
-    return await _put(f"/versions/{year}/{month}/{kind}", {"status": status})
+async def update_version_status(yyyymm: int, version_type: str, status: str) -> Any:
+    return await _put(f"/versions/{yyyymm}/{version_type}", {"status": status})
 
 
 @mcp.tool(
@@ -1071,23 +1311,23 @@ async def update_version_status(year: int, month: int, kind: str, status: str) -
         "아니라는 뜻이니 금액을 말할 때 그 사실을 같이 전해라."
     )
 )
-async def list_version_accounts(year: int, month: int, kind: str) -> Any:
-    """버전×계정의 계정 확정 상태 목록. kind: forecast|actual."""
-    return await _get(f"/versions/{year}/{month}/{kind}/accounts", {})
+async def list_version_accounts(yyyymm: int, version_type: str) -> Any:
+    """버전×계정의 계정 확정 상태 목록. yyyymm: 연월 YYYYMM(202609), version_type: forecast|actual."""
+    return await _get(f"/versions/{yyyymm}/{version_type}/accounts", {})
 
 
 @mcp.tool(
     description=(
         "한 계정의 '계정 확정'을 처리하거나 취소한다. status: done(확정 — 확정 시각이 찍힌다) | "
-        "drafting(확정 취소 — 확정 시각과 note가 지워진다). account_code는 계정 코드(overseas 등).\n"
+        "drafting(확정 취소 — 확정 시각과 note가 지워진다). account_key는 계정 코드(overseas 등).\n"
         "해외연구소는 화면에서 확정 전에 환율 누락·미업로드를 검사한다 — 네가 이 도구로 바로 확정하면 "
         "그 검사를 건너뛴다. 그래서 사용자가 분명히 확정해달라고 한 경우에만 부르고, 미업로드가 있는 "
         "걸 알고 있다면 note에 '미업로드 N개 포함 확정'처럼 남겨라."
     )
 )
-async def update_version_account(year: int, month: int, kind: str, account_code: str, status: str, note: str = "") -> Any:
-    """계정 확정 / 확정 취소."""
-    return await _put(f"/versions/{year}/{month}/{kind}/accounts/{account_code}", {"status": status, "note": note})
+async def update_version_account(yyyymm: int, version_type: str, account_key: str, status: str, note: str = "") -> Any:
+    """계정 확정 / 확정 취소. yyyymm: 연월 YYYYMM(202609)."""
+    return await _put(f"/versions/{yyyymm}/{version_type}/accounts/{account_key}", {"status": status, "note": note})
 
 
 @mcp.tool()
@@ -1136,8 +1376,9 @@ async def list_anomaly_rule_history(limit: int = 50) -> Any:
 @mcp.tool(
     description=(
         "저장된 값에 이상 감지 기준을 걸어 본다(아무것도 저장하지 않는다). lab_pk는 연구소 pk 또는 "
-        "'ALL', version은 forecast|actual, yyyymm은 \"YYYYMM\". 급변을 보려면 비교할 전실행도 "
-        "같이 줘라(base_yyyymm·base_version) — 없으면 급변·단위(배수) 검사를 건너뛰고 skipped에 "
+        "'ALL', version_type은 forecast|actual, yyyymm은 \"YYYYMM\". 급변·단위(배수)의 비교 상대인 전실행은 "
+        "서버가 정한다(속보는 전월 실적, 실적은 같은 달 속보) — 실제로 비교한 버전은 응답의 base_label에 "
+        "온다. 전실행에 값이 없으면 다른 버전으로 대신하지 않고 그 검사를 건너뛰며 skipped에 "
         "그 사실이 담겨 온다. 그때 findings가 비었다고 '이상 없음'이라고 답하지 마라.\n"
         "overrides로 이번 조회에만 다른 기준을 쓸 수 있다(예: {\"jump\": {\"pct\": 50}}) — "
         "'이번만 50%로 봐줘'가 이 경로다. 반영을 막는 기능이 아니라 알리는 기능이다."
@@ -1145,18 +1386,15 @@ async def list_anomaly_rule_history(limit: int = 50) -> Any:
 )
 async def scan_anomalies(
     lab_pk: str,
-    version: str,
-    yyyymm: str,
-    base_yyyymm: str | None = None,
-    base_version: str | None = None,
+    version_type: str,
+    yyyymm: int,
     overrides: dict[str, Any] | None = None,
 ) -> Any:
     """이상 감지 검사(저장된 값 기준)."""
     return await _post(
         "/overseas/anomaly-scan",
         {
-            "lab_pk": lab_pk, "version": version, "yyyymm": yyyymm,
-            "base_yyyymm": base_yyyymm, "base_version": base_version, "overrides": overrides,
+            "lab_pk": lab_pk, "version_type": version_type, "yyyymm": yyyymm, "overrides": overrides,
         },
     )
 
@@ -1198,19 +1436,19 @@ async def list_plan_versions(year: int | None = None) -> Any:
         "(경영계획) 값이 여기 있다 — list_cost_entries는 forecast/actual만 다루므로 경영계획 값을 "
         "물어보면 이 도구를 써야 한다.\n"
         "account_key는 계정 코드(해외연구소는 'overseas'), scope_key는 그 계정 안의 행 식별자"
-        "(해외연구소는 연구소 pk, 예: 'SARC:CPU'), category_key는 비용항목 키다. plan_no를 생략하면 "
+        "(해외연구소는 연구소 pk, 예: 'SARC:CPU'), category_key는 비용항목 키다. version_code(차수 P00·P01…)를 생략하면 "
         "그 연도의 모든 차수가 섞여 돌아오니, 보통 list_plan_versions로 차수를 확인한 뒤 지정해라.\n"
         "결과는 (항목 × 월)당 1행이고 amount는 그 달 금액이다 — 합계·평균은 서버가 넣어주지 않으니 "
         "직접 더하지 말고 calculate 도구에 숫자를 넘겨 계산해라."
     )
 )
 async def list_plan_entries(
-    year: int | None = None, plan_no: str | None = None, account_key: str | None = None,
+    year: int | None = None, version_code: str | None = None, account_key: str | None = None,
     scope_key: str | None = None, category_key: str | None = None,
 ) -> Any:
     return await _get(
         "/management-plan/entries",
-        {"year": year, "plan_no": plan_no, "account_key": account_key, "scope_key": scope_key,
+        {"year": year, "version_code": version_code, "account_key": account_key, "scope_key": scope_key,
          "category_key": category_key},
     )
 
@@ -1228,32 +1466,127 @@ _DISPLAY_UNITS = {
     "dollar": "dollar", "$": "dollar", "usd": "dollar", "d": "dollar",
     "kdollar": "kdollar", "k$": "kdollar", "k": "kdollar", "kusd": "kdollar", "thousand": "kdollar",
 }
+# 원화 칸의 표시 단위. 달러 칸(위)과 **다른 축**이다 — 해외연구소 표는 달러 칸과 원화 칸이 같이 있어서
+# 한쪽을 바꾼다고 다른 쪽이 바뀌면 안 된다. 화면 상단 [원 · 백만원 · 억원] 토글과 같은 값을 쓴다.
+_KRW_UNITS = {
+    "won": 1, "원": 1, "1": 1,
+    "million": 1_000_000, "백만원": 1_000_000, "백만": 1_000_000, "mn": 1_000_000,
+    "eok": 100_000_000, "억원": 100_000_000, "억": 100_000_000,
+}
+_KRW_UNIT_NAMES = {1: "원", 1_000_000: "백만원", 100_000_000: "억원"}
 
 
 @mcp.tool(
     description=(
-        "해외연구소 화면의 달러 금액 표시 단위를 바꾼다 — 화면 표시만 바꾸는 도구다. 저장된 데이터는 "
-        "건드리지 않는다(DB는 그대로 K$이고, 화면이 1000을 곱해서 보여주는 것뿐이다). "
-        "unit: dollar($ 단위) | kdollar(K$ 단위, 원래 값). 'K$ 말고 $로 보여줘'·'달러 단위로 "
-        "받을래'·'천 달러 말고 달러로'처럼 단위 표시를 바꿔달라는 요청에 이 도구를 써라.\n"
+        "적용 환율 화면에 **그 통화를 늘 보이게 하거나 뺀다** — '앞으로 TWD도 기본으로 보여줘'·"
+        "'JPY는 이제 안 봐도 돼' 같은 요청에 쓴다. 화면의 [통화 추가] 드롭다운·📌 고정과 같은 결과다.\n"
+        "show=true면 추가, false면 뺀다. currency는 3자리 통화 코드(TWD·JPY…)다.\n"
+        "**보는 사람 화면에만 적용되고 다음 접속에도 남는다** — 다른 담당자 화면은 안 바뀐다. "
+        "환율 값이나 환산 결과는 건드리지 않는다(무엇을 보여줄지만 고른다).\n"
+        "그 통화에 환율이 아직 없으면 줄은 생기지만 칸이 빈다 — get_fx_currency_coverage로 먼저 "
+        "확인하고, 없으면 환율부터 넣자고 안내해라(해외-14 규칙과 같은 이유)."
+    )
+)
+async def pin_fx_currency(currency: str, show: bool = True) -> Any:
+    code = str(currency or "").strip().upper()
+    if not (len(code) == 3 and code.isalpha()):
+        raise ValueError("currency는 3자리 통화 코드여야 한다(예: TWD).")
+    return {
+        "currency": code,
+        "show": bool(show),
+        "scope": "적용 환율 화면의 기본 표시 통화(보는 사람 화면에만)",
+        "persists": True,
+        "note": "환율 값은 바뀌지 않는다 — 무엇을 보여줄지만 고른다",
+    }
+
+
+@mcp.tool(
+    description=(
+        "증감분석 화면에서 **작은 변동을 숨긴다** — '증감률 10% 이상만 보여줘'·'1억 넘는 것만' 같은 "
+        "요청에 쓴다. 화면 표와 [엑셀로 받기]에 같은 기준이 걸린다.\n"
+        "pct: 증감률(%) 기준. amount: 증감액(원) 기준. 둘 다 주면 **둘 다 넘는 것만** 남는다.\n"
+        "기준은 연간 증감으로 본다 — 월별로 보면 어느 한 달만 튀어도 남아서 '주요 변동'이 아니게 된다. "
+        "합계 행은 기준과 상관없이 항상 보인다(합계가 사라지면 표를 읽을 수 없다).\n"
+        "pct=0·amount=0으로 부르면 필터를 끄고 전부 다시 보여준다.\n"
+        "화면에서 **숨기는 것뿐이고 저장된 값은 그대로다** — 답변에 그 점을 같이 알려줘라. "
+        "사유 작성 대상을 고르는 기준(check_variance_reasons의 threshold_pct)과는 다른 설정이다."
+    )
+)
+async def set_variance_filter(pct: float = 0, amount: float = 0) -> Any:
+    if pct < 0 or amount < 0:
+        raise ValueError("pct·amount는 0 이상이어야 한다(0이면 그 기준은 안 쓴다).")
+    on = bool(pct or amount)
+    return {
+        "pct": pct, "amount": amount, "enabled": on,
+        "scope": "증감분석 화면의 연구소별 증감 요약 표 + 엑셀 다운로드",
+        "basis": "연간 증감",
+        "note": "화면에서 숨기는 것뿐이고 저장된 값은 바뀌지 않는다" if on else "필터를 껐다 — 전부 보인다",
+    }
+
+
+@mcp.tool(
+    description=(
+        "비용 표와 증감분석 계정별 상세에서 **행 하나를 보기에서 뺀다** — '복리후생 숨겨줘'·'출장비는 "
+        "빼고 보여줘'·'다시 보여줘' 같은 요청에 쓴다.\n"
+        "rows: 계정 이름이나 키를 배열로 준다(예: [\"복리후생\"] · [\"welf\",\"travel\"]). "
+        f"키 목록: {COST_CATEGORY_KEYS}\n"
+        "show: false(기본)면 숨기고, true면 다시 보여준다. 전부 다시 보이게 하려면 숨겼던 행을 "
+        "rows에 담아 show=true로 불러라.\n"
+        "합계 행(개발비·인건비처럼 하위 행을 더한 행)은 숨기지 않는다 — 하위 행이 남은 채 합계만 "
+        "사라지면 표를 읽을 수 없다. 그런 행을 지목하면 화면은 그대로 둔다.\n"
+        "화면에서 **숨기는 것뿐이고 저장된 값도 합계도 그대로다** — 답변에 그 점을 같이 알려줘라. "
+        "행을 **지우는** 도구(delete_extra_row)와 혼동하지 마라: 그건 연구소가 직접 추가한 행 전용이고 "
+        "금액이 사라진다. 사용자가 '숨겨'·'빼고 보여줘'라고 하면 이 도구다."
+    )
+)
+async def set_row_visibility(rows: list[str], show: bool = False) -> Any:
+    if not rows:
+        raise ValueError("rows에 계정 이름이나 키를 하나 이상 담아라(예: [\"복리후생\"]).")
+    return {
+        "rows": rows,
+        "show": bool(show),
+        "scope": "해외연구소 비용 표 + 증감분석 계정별 상세(보는 사람 화면에만)",
+        "note": "화면에서 빼는 것뿐이고 저장된 값도 합계도 바뀌지 않는다",
+    }
+
+
+@mcp.tool(
+    description=(
+        "화면의 금액 표시 단위를 바꾼다 — 화면 표시만 바꾸는 도구다. 저장된 데이터는 건드리지 않는다.\n"
+        "**달러 칸과 원화 칸은 서로 다른 축이다**(해외연구소 표에는 둘이 같이 있다). 사용자가 말한 "
+        "쪽만 바꿔라:\n"
+        "- unit: dollar($ 단위, 저장값 그대로) | kdollar(K$ 단위, 화면 기본) — 'K$ 말고 $로 보여줘'·'천 달러 말고 달러로'\n"
+        "- krw_unit: 원 | 백만원 | 억원 — '단위는 백만원으로 바꿔줘'·'억원으로 보여줘'\n"
+        "둘 다 생략하면 아무것도 안 바뀐다. 원화 단위만 바꿀 때는 unit을 넣지 마라(달러 칸이 같이 바뀐다).\n"
+        "엑셀로 받을 때는 이 설정과 무관하게 원래 금액이 내려간다 — 표시 단위는 화면에만 적용된다.\n"
         "이 호출 자체가 화면 표를 즉시 그 단위로 다시 그린다 — 환산한 숫자를 챗창에 나열하지 마라. "
-        "답변에는 (1) 화면 표시만 바뀌었고 저장된 값은 그대로라는 점, (2) 새로고침하면 K$로 "
+        "답변에는 (1) 화면 표시만 바뀌었고 저장된 값은 그대로라는 점, (2) 새로고침하면 K$ 표시로 "
         "돌아간다는 점을 꼭 같이 알려줘라.\n"
         "단위를 바꿔달라는 요청에 upsert_* 같은 쓰기 도구로 저장된 숫자를 1000배 해서 덮어쓰지 마라 "
         "— 그건 되돌리기 어려운 데이터 손상이다."
     )
 )
-async def set_display_unit(unit: str = "dollar") -> Any:
-    resolved = _DISPLAY_UNITS.get(str(unit or "").strip().lower())
-    if resolved is None:
-        raise ValueError("unit은 dollar($ 단위) 또는 kdollar(K$ 단위)만 쓸 수 있다.")
-    return {
-        "display_unit": resolved,
-        "scope": "해외연구소 화면의 달러 금액 칸",
-        "factor": 1000 if resolved == "dollar" else 1,
-        "stored_unit": "K$ (저장된 데이터는 바뀌지 않음)",
-        "resets_on_reload": True,
-    }
+async def set_display_unit(unit: str | None = None, krw_unit: str | None = None) -> Any:
+    out: dict[str, Any] = {"resets_on_reload": True, "download_unit": "원래 금액(표시 단위와 무관)"}
+    if unit:
+        resolved = _DISPLAY_UNITS.get(str(unit).strip().lower())
+        if resolved is None:
+            raise ValueError("unit은 dollar($ 단위) 또는 kdollar(K$ 단위)만 쓸 수 있다.")
+        out["display_unit"] = resolved
+        out["dollar_scope"] = "해외연구소 화면의 달러 금액 칸"
+        # 저장값이 $라서 $ 모드는 그대로 보여주고(배수 1), K$ 모드가 1000으로 나눈다.
+        out["factor"] = 1 if resolved == "dollar" else 0.001
+        out["stored_unit"] = "$ (저장된 데이터는 바뀌지 않음)"
+    if krw_unit:
+        won = _KRW_UNITS.get(str(krw_unit).strip().lower())
+        if won is None:
+            raise ValueError("krw_unit은 원 | 백만원 | 억원만 쓸 수 있다.")
+        out["krw_unit"] = won
+        out["krw_unit_name"] = _KRW_UNIT_NAMES[won]
+        out["krw_scope"] = "화면 전체의 원화 금액 칸"
+    if len(out) == 2:
+        raise ValueError("unit(달러 칸) 또는 krw_unit(원화 칸) 중 하나는 지정해야 한다.")
+    return out
 
 
 @mcp.tool(
@@ -1291,10 +1624,10 @@ async def list_vendor_by_project(
     description=(
         "인건비 증감을 인원 효과 · 단가 효과로 나눈 금액을 조회한다 — '인원 때문이야 단가 때문이야?', "
         "'SARC 인원 효과 얼마야?'처럼 금액을 말로 듣고 싶어 할 때 쓴다(화면에 펼쳐주기만 하면 될 때는 "
-        "set_labor_split을 써라; 둘을 같이 써도 된다).\n"
+        "화면에는 그 줄이 없으니 숫자는 말로 답해라).\n"
         "base_version: prev(전실행, 기본값) | prior(전년 실적). period: y(연간, 기본값)|q1~q4|m1~m12. "
         "lab_scope: 'ALL'(전체 연구소, 기본값) 또는 연구소 코드('SARC'면 파트 합계) 또는 pk('SARC:CPU'). "
-        "basis_year(필수)에는 '현재 화면' 정보의 'year' 키 값을 그대로 넣어라.\n"
+        "yyyymm은 편성 기준연월 YYYYMM 정수(예 202609)다.\n"
         "반환값은 전부 원 단위고 인원만 명이다: hc_effect(인원 효과) · rate_effect(단가 효과) · "
         "unsplit(인력을 안 낸 연구소 몫) · fx_outside(세 값의 합 = 화면 인건비 행의 환차外 금액) · "
         "per_head_base/per_head_cur(인당 인건비, 원/명) · labs(연구소별 같은 항목).\n"
@@ -1303,21 +1636,21 @@ async def list_vendor_by_project(
         "결과를 그대로 써라.\n"
         "경영계획 대비(plan)는 환율 기준이 없어 나눌 수 없다. 전년 실적(prior) 데이터가 없는 환경에서는 "
         "404가 나는데, 그때는 지어내지 말고 '그 비교 기준은 저장된 데이터가 없다'고 답해라.\n"
-        "basis_month·kind에는 '현재 화면' 정보의 'fx_basis_month'·'fx_basis_kind' 값을 그대로 넣어라 — "
+        "yyyymm·version_type에는 '현재 화면' 정보의 'fx_yyyymm'·'fx_version_type' 값을 그대로 넣어라 — "
         "사용자가 과거 버전(예: 26.08 실적)을 보고 있을 때 이걸 빼면 지금 편성 중인 속보의 분해가 "
-        "돌아와서, 화면에 보이는 숫자와 다른 금액을 말하게 된다. 응답의 basis_month·kind·base_label로 "
+        "돌아와서, 화면에 보이는 숫자와 다른 금액을 말하게 된다. 응답의 yyyymm·version_type·base_label로 "
         "어느 버전의 분해를 받았는지 확인하고, 화면과 다르면 그 사실을 밝혀라."
     )
 )
 async def get_labor_split(
-    basis_year: int, base_version: str = "prev", period: str = "y", lab_scope: str = "ALL",
-    basis_month: int | None = None, kind: str = "forecast",
+    yyyymm: int | None = None, base_version: str = "prev", period: str = "y", lab_scope: str = "ALL",
+    version_type: str = "forecast",
 ) -> Any:
     return await _get(
         "/overseas/labor-split",
         {
-            "basis_year": basis_year, "base_version": base_version, "period": period,
-            "lab_scope": lab_scope, "basis_month": basis_month, "kind": kind,
+            "yyyymm": yyyymm, "base_version": base_version, "period": period,
+            "lab_scope": lab_scope, "version_type": version_type,
         },
     )
 
@@ -1327,8 +1660,8 @@ async def get_labor_split(
         "연구소별 인건비율(인건비 ÷ 개발비(매출))을 조회한다 — '인건비율 얼마야?', 'SARC 인건비율', "
         "'인건비 비중 높은 연구소'처럼 비율을 물을 때 쓴다. 집계 화면의 인건비율 팝업과 같은 값이다.\n"
         "version: cur(보고 있는 버전, 기본값) | prev(전실행) | prior(전년 실적) | plan(경영계획). "
-        "period: y(연간, 기본값)|q1~q4|m1~m12. basis_month·kind에는 '현재 화면' 정보의 "
-        "'fx_basis_month'·'fx_basis_kind' 값을 그대로 넣어라(빼면 지금 편성 중인 속보 기준이 온다).\n"
+        "period: y(연간, 기본값)|q1~q4|m1~m12. yyyymm(편성 기준연월 YYYYMM 정수)·version_type에는 '현재 화면' 정보의 "
+        "'fx_yyyymm'·'fx_version_type' 값을 그대로 넣어라(빼면 지금 편성 중인 속보 기준이 온다).\n"
         "기준은 원화 환산 + CP는 계약 금액을 분기 말(3·6·9·12월)에 넣은 값이고, 분기·연간은 월별 "
         "비율을 평균 내지 않고 **기간 합계끼리** 나눈 값이다 — list_cost_entries로 받은 금액을 네가 "
         "직접 나눠서 답하지 마라(환산·CP 정산이 빠져 화면과 어긋난다).\n"
@@ -1337,48 +1670,18 @@ async def get_labor_split(
     )
 )
 async def get_labor_ratio(
-    basis_year: int, version: str = "cur", period: str = "y",
-    basis_month: int | None = None, kind: str = "forecast",
+    yyyymm: int | None = None, version: str = "cur", period: str = "y",
+    version_type: str = "forecast",
 ) -> Any:
     return await _get(
         "/overseas/labor-ratio",
         {
-            "basis_year": basis_year, "version": version, "period": period,
-            "basis_month": basis_month, "kind": kind,
+            "yyyymm": yyyymm, "version": version, "period": period,
+            "version_type": version_type,
         },
     )
 
 
-@mcp.tool(
-    description=(
-        "해외연구소 '계정별 증감분석' 화면에서 인건비 증감을 인원 효과 · 단가 효과로 나눈 줄을 "
-        "펼치거나 접는다 — 화면 표시만 바꾸는 도구다(저장된 데이터는 건드리지 않는다). "
-        "open: True(펼치기, 기본값) | False(접기).\n"
-        "'인건비 쪼개줘'·'인건비 왜 늘었는지 인원이랑 단가로 나눠줘'·'인원 때문인지 단가 때문인지 "
-        "보여줘'처럼 인건비 증감의 원인을 인원/단가로 갈라서 보고 싶다는 요청에 이 도구를 써라.\n"
-        "이 호출 자체가 계정별 상세 표를 펼치고 인건비 아래에 네 줄(인원 효과 · 단가 효과 · 인력 "
-        "미제출 연구소 몫 · 참고용 인당 인건비 증감률)을 즉시 그려준다 — 그러니 금액을 네가 계산해서 "
-        "챗창에 나열하지 마라(화면 숫자와 어긋날 수 있다). 답변에는 (1) 화면 계정별 상세의 인건비 "
-        "아래에 펼쳤다는 것, (2) 인원 효과 + 단가 효과(+ 인력 미제출 몫)를 더하면 그 위 인건비 행의 "
-        "환차外 금액과 같다는 것, (3) 환율 때문에 변한 몫은 환차 열에 따로 있어서 이 분해에는 안 "
-        "들어간다는 것을 설명해라.\n"
-        "이 분해는 해외연구소 계정별 증감분석 화면에만 있다 — 다른 계정 화면에는 없다."
-    )
-)
-async def set_labor_split(open: bool = True) -> Any:
-    return {
-        "labor_split_open": bool(open),
-        "scope": "해외연구소 계정별 증감분석 > 계정별 상세 > 인건비 행",
-        "rows": [
-            "환차外 · 인원 효과 = (당월 인원 − 비교 인원) × 비교 단가",
-            "환차外 · 단가 효과 = 당월 인원 × (당월 단가 − 비교 단가)",
-            "환차外 · 인력 미제출 연구소 (CP처럼 인력을 안 낸 곳 몫, 0이면 줄이 안 생김)",
-            "(참고) 인당 인건비 증감률 (합계에 들어가지 않음)",
-        ],
-        "ties_to": "위 세 줄의 합 = 인건비 행의 환차外 금액",
-        "fx_excluded": "환율이 움직여서 변한 몫은 환차(현지→$ · $→원) 열에 따로 있어 이 분해에는 포함되지 않는다",
-        "resets_on_reload": False,
-    }
 
 
 @mcp.tool(
@@ -1387,8 +1690,10 @@ async def set_labor_split(open: bool = True) -> Any:
         "증감률 등)은 모델이 직접 더하거나 나누지 말고 반드시 이 도구를 써라 — 숫자가 몇 개든 모델이 "
         "직접 계산하면 오차가 날 수 있다. op: sum(합계) | avg(평균) | max(최댓값) | min(최솟값) | "
         "count(개수) | pct_change(증감률 %, numbers는 [이전값, 이후값] 두 개여야 함) | "
+        "sub(빼기, numbers는 [피감수, 감수] 두 개여야 함 — 예: '인건비외' = [총계, 인건비]) | "
+        "mul(곱하기, numbers 2개 이상의 곱) | "
         "div(나누기, numbers는 [분자, 분모] 두 개여야 함 — 예: '인당 개발비' 연간 하나만 필요하면 "
-        "[개발비 합계, 인력 합계]). 월별로 12개를 한 번에 나눠야 하면 이 도구 대신 combine_series를 써라."
+        "[개발비 합계, 인력 합계]). 월별로 12개를 한 번에 계산해야 하면 이 도구 대신 combine_series를 써라."
     )
 )
 async def calculate(numbers: list[float], op: str) -> Any:
@@ -1411,6 +1716,17 @@ async def calculate(numbers: list[float], op: str) -> Any:
         if before == 0:
             return {"error": "이전값이 0이라 증감률을 계산할 수 없다"}
         return {"result": round((after - before) / abs(before) * 100, 2)}
+    if op == "sub":
+        if len(numbers) != 2:
+            return {"error": "sub는 numbers가 [피감수, 감수] 두 개여야 한다"}
+        return {"result": round(numbers[0] - numbers[1], 4)}
+    if op == "mul":
+        if len(numbers) < 2:
+            return {"error": "mul은 numbers가 2개 이상이어야 한다"}
+        product = 1.0
+        for v in numbers:
+            product *= v
+        return {"result": round(product, 4)}
     if op == "div":
         if len(numbers) != 2:
             return {"error": "div는 numbers가 [분자, 분모] 두 개여야 한다"}
@@ -1418,7 +1734,7 @@ async def calculate(numbers: list[float], op: str) -> Any:
         if den == 0:
             return {"error": "분모가 0이라 나눌 수 없다"}
         return {"result": round(num / den, 4)}
-    return {"error": f"알 수 없는 op: {op} (sum|avg|max|min|count|pct_change|div 중 하나)"}
+    return {"error": f"알 수 없는 op: {op} (sum|avg|max|min|count|pct_change|sub|mul|div 중 하나)"}
 
 
 @mcp.tool(
@@ -1426,8 +1742,10 @@ async def calculate(numbers: list[float], op: str) -> Any:
         "길이가 같은 12개월 숫자 배열(각 list_cost_entries 결과의 'months'를 월(1~12) 순서로 늘어놓은 "
         "것) 여러 개를 월별로(같은 달끼리) 묶어 계산한다. 그리드의 집계 행(예: '개발비(A)' = 여러 "
         "계정의 월별 합)이나 비율 행(예: '인당 개발비' = 개발비 ÷ 인력, 월별로 나눠야 함)을 만들 때 "
-        "쓴다 — calculate는 숫자를 한 줄로 뭉쳐서 계산해 월별 구분이 안 되고, 나누기도 없다. "
+        "쓴다 — calculate는 숫자를 한 줄로 뭉쳐서 계산해 월별 구분이 안 된다. "
         "op: sum_elementwise(series 2개 이상을 같은 달끼리 더함) | "
+        "sub_elementwise(series가 정확히 2개 — series[0] − series[1]) | "
+        "mul_elementwise(series가 정확히 2개 — series[0] × series[1]) | "
         "div_elementwise(series가 정확히 2개 — series[0] ÷ series[1]을 같은 달끼리 나눔). "
         "결과 배열을 upsert_extra_row의 v에 그대로 넣으면 된다."
     )
@@ -1443,12 +1761,23 @@ async def combine_series(series: list[list[float]], op: str) -> Any:
         if len(series) < 2:
             return {"error": "sum_elementwise는 series가 2개 이상이어야 한다"}
         return {"result": [round(sum(s[i] for s in series), 4) for i in range(n)]}
+    if op == "sub_elementwise":
+        if len(series) != 2:
+            return {"error": "sub_elementwise는 series가 정확히 2개([피감수 배열, 감수 배열])여야 한다"}
+        return {"result": [round(a - b, 4) for a, b in zip(*series)]}
+    if op == "mul_elementwise":
+        if len(series) != 2:
+            return {"error": "mul_elementwise는 series가 정확히 2개([피승수 배열, 승수 배열])여야 한다"}
+        return {"result": [round(a * b, 4) for a, b in zip(*series)]}
     if op == "div_elementwise":
         if len(series) != 2:
             return {"error": "div_elementwise는 series가 정확히 2개([분자 배열, 분모 배열])여야 한다"}
         num, den = series
         return {"result": [round(a / b, 4) if b != 0 else None for a, b in zip(num, den)]}
-    return {"error": f"알 수 없는 op: {op} (sum_elementwise|div_elementwise 중 하나)"}
+    return {
+        "error": f"알 수 없는 op: {op} "
+        "(sum_elementwise|sub_elementwise|mul_elementwise|div_elementwise 중 하나)"
+    }
 
 
 @mcp.tool(
@@ -1458,13 +1787,15 @@ async def combine_series(series: list[list[float]], op: str) -> Any:
         "(절대 하지 마라) list_cost_entries·list_cost_across_labs로 두 버전 금액을 받아서 네가 빼는 "
         "방식으로 증감을 답하지 마라 — 그 차이에는 환율이 움직여서 변한 몫(환차)이 섞여 있어서 "
         "사용자가 보는 화면 표와 다른 숫자가 나온다. 이 도구는 그 둘을 갈라서 준다.\n"
-        "basis_year(필수)·basis_month에는 '현재 화면' 정보의 'year'·'month' 키 값을 넣어라. "
-        "kind: forecast(속보, 기본값) | actual(실적). base_version: prev(전실행, 기본값) | prior(전년) | "
+        "yyyymm(편성 기준연월 YYYYMM 정수, 예 202609)에는 '현재 화면' 정보의 'yyyymm' 키 값을 넣어라. "
+        "version_type: forecast(속보, 기본값) | actual(실적). base_version: prev(전실행, 기본값) | prior(전년) | "
         "plan(경영계획). period: y(연간, 기본값)|q1~q4|m1~m12. lab_scope: 'ALL'(전체, 기본값) | 연구소 "
-        "코드('SARC'면 파트 합계) | pk('SARC:CPU'). plan_no: 경영계획 차수(생략하면 ★ 기본 차수).\n"
+        "코드('SARC'면 파트 합계) | pk('SARC:CPU'). plan_version_code: 경영계획 대비에 쓸 차수(생략하면 ★ 기본 차수).\n"
         "행마다 오는 값(금액은 전부 원, hc는 명, pct는 %): base(비교 기준) · cur(지금 버전) · diff(증감) · "
         "diff_pct(증감률 %, 기준이 0이면 null) · fx(환차 계) · fx_local(환차 현지→$) · fx_usd(환차 $→원) · "
-        "fx_outside(환차外 = 금액 자체의 증감). 행마다 diff = fx + fx_outside가 성립한다.\n"
+        "fx_outside(화면 이름 '환차外(현지→$ 환차 포함)' = 증감 − 환차 계) · fx_outside_usd_basis(화면 이름 '환차外' = "
+        "증감 − $→원, 현지→$ 효과가 들어 있다). 답할 때 두 값을 화면 이름 그대로 불러라. 행마다 diff = fx + fx_outside가 성립한다. 환차는 $→원을 먼저 뗀다"
+        "($→원 = 당월 $ × 원/$ 변화, 현지→$ = 현지환율 변화분 × 비교 원/$).\n"
         "답할 때 반드시 환차와 환차外를 갈라서 말해라 — '환율 때문에 얼마, 실제 비용 증가로 얼마'가 "
         "이 질문의 핵심이다. USD가 아닌 통화를 쓰는 연구소만 fx_local이 0이 아니고, USD 연구소는 "
         "현지→$ 단계가 없어 항상 0이다. base_label은 '25.12 실적'처럼 실제 비교 대상이니 그 말을 써라 "
@@ -1476,19 +1807,18 @@ async def combine_series(series: list[list[float]], op: str) -> Any:
     )
 )
 async def get_variance(
-    basis_year: int,
-    basis_month: int | None = None,
-    kind: str = "forecast",
+    yyyymm: int | None = None,
+    version_type: str = "forecast",
     base_version: str = "prev",
     period: str = "y",
     lab_scope: str = "ALL",
-    plan_no: str | None = None,
+    plan_version_code: str | None = None,
 ) -> Any:
     return await _get(
         "/overseas/variance",
         {
-            "basis_year": basis_year, "basis_month": basis_month, "kind": kind,
-            "base_version": base_version, "period": period, "lab_scope": lab_scope, "plan_no": plan_no,
+            "yyyymm": yyyymm, "version_type": version_type,
+            "base_version": base_version, "period": period, "lab_scope": lab_scope, "plan_version_code": plan_version_code,
         },
     )
 
@@ -1498,23 +1828,24 @@ async def get_variance(
         "증감분석 화면의 비교 기준 세 칸이 실제로 무엇과 비교하는지 조회한다 — '전실행이 뭐랑 "
         "비교하는 거야?'·'경영계획 몇 차 기준이야?'처럼 비교 대상 자체를 묻는 질문에 쓴다.\n"
         "비교 기준은 이름만으로 뜻이 통하지 않는다: 전실행은 직전 버전이라 1월 속보에서는 전년 12월 "
-        "실적이고(연도를 넘어간다), 실적 버전에서는 같은 달 속보다. 전년은 전년 12월 실적인데 그게 "
-        "없으면 최근 실적/속보로 물러난다. 네가 '기준월 - 1'로 추측하지 말고 반드시 이 도구로 확인해라.\n"
-        "basis_year(필수)·basis_month에는 '현재 화면' 정보의 'year'·'month' 값을 넣어라. "
-        "kind: forecast(기본값) | actual | plan.\n"
+        "실적이고(연도를 넘어간다), 실적 버전에서는 같은 달 속보다. 전년은 전년 12월 실적이다. 그 버전에 "
+        "데이터가 없으면 다른 버전으로 대신하지 않는다(그 기준으로는 증감을 낼 수 없다). 네가 '기준월 - 1'로 추측하지 말고 반드시 이 도구로 확인해라.\n"
+        "yyyymm(편성 기준연월 YYYYMM 정수, 예 202609)에는 '현재 화면' 정보의 'yyyymm' 값을 넣어라. "
+        "version_type: forecast(기본값) | actual | plan. plan_version_code: 속보·실적이면 경영계획 대비에 쓸 차수, "
+        "version_type=plan이면 지금 보고 있는 차수(생략하면 ★ 기본 차수).\n"
         "bases 배열의 각 항목: key(prev|prior|plan) · label(전실행|전년|경영계획) · resolved_label(실제 "
-        "비교 대상, 예 '25.12 실적') · has_data(그 버전에 데이터가 있는지) · fallback_note(원래 기준이 "
-        "없어 대체했을 때의 안내 문장). plan_revisions는 경영계획 차수 목록이고 ★(is_final)이 기본값이다.\n"
+        "비교 대상, 예 '25.12 실적') · has_data(그 버전에 데이터가 있는지) · fallback_note(데이터가 "
+        "없어 증감을 낼 수 없을 때의 안내 문장). plan_revisions는 경영계획 차수 목록이고 ★(is_final)이 기본값이다.\n"
         "사용자에게 말할 때는 resolved_label을 그대로 써라. has_data가 false면 그 기준으로는 증감을 "
         "낼 수 없다는 뜻이니, fallback_note를 풀어서 설명하고 숫자를 지어내지 마라."
     )
 )
 async def get_variance_basis(
-    basis_year: int, basis_month: int | None = None, kind: str = "forecast", plan_no: str | None = None
+    yyyymm: int | None = None, version_type: str = "forecast", plan_version_code: str | None = None
 ) -> Any:
     return await _get(
         "/overseas/variance-basis",
-        {"basis_year": basis_year, "basis_month": basis_month, "kind": kind, "plan_no": plan_no},
+        {"yyyymm": yyyymm, "version_type": version_type, "plan_version_code": plan_version_code},
     )
 
 
@@ -1522,7 +1853,12 @@ async def get_variance_basis(
     description=(
         "증감률이 큰데 증감사유가 비어 있거나, 사유를 저장한 뒤 금액이 바뀌어 재확인이 필요한 항목을 "
         "조회한다 — '확정해도 돼?'·'사유 안 쓴 데 있어?'처럼 확정 전 점검을 묻는 질문에 쓴다.\n"
-        "threshold_pct(기본 10)보다 증감률 절댓값이 큰 항목만 본다. missing은 사유가 아예 없는 항목, "
+        "경영계획 버전이면 version_type=plan, yyyymm=계획 연도*100+1(202701), version_code=차수(P00 · P02)로 준다.\n"
+        "기준이 둘이고 **둘 다 넘을 때만** 걸린다: threshold_pct(증감률 %, 기본 10)와 "
+        "threshold_amount(증감액, 원 단위, 기본 0 = 금액으로는 안 걸러냄). '1억 이상 변동만 사유 "
+        "써줘'는 threshold_amount=100000000으로 좁히는 요청이다. 금액만으로 보고 싶다면(비율이 "
+        "작아도 금액이 크면 걸리게) threshold_pct=0을 같이 넣어라.\n"
+        "missing은 사유가 아예 없는 항목, "
         "stale은 사유는 있지만 저장 뒤 금액이 바뀐 항목(화면에 '재확인 필요'로 뜬다)이다.\n"
         "집계 행(개발비(매출)·개발비(A) 등)과 인력·(%) 행은 목록에서 빠진다 — 하위 계정의 합이라 "
         "사유를 따로 쓰지 않는다.\n"
@@ -1532,20 +1868,21 @@ async def get_variance_basis(
     )
 )
 async def check_variance_reasons(
-    basis_year: int,
-    basis_month: int | None = None,
-    kind: str = "forecast",
+    yyyymm: int | None = None,
+    version_type: str = "forecast",
     base_version: str = "prev",
     period: str = "y",
     lab_scope: str = "ALL",
     threshold_pct: float = 10.0,
+    threshold_amount: float = 0.0,
+    version_code: str = "",
 ) -> Any:
     return await _get(
         "/overseas/variance-reason-check",
         {
-            "basis_year": basis_year, "basis_month": basis_month, "kind": kind,
+            "yyyymm": yyyymm, "version_type": version_type, "version_code": version_code,
             "base_version": base_version, "period": period, "lab_scope": lab_scope,
-            "threshold_pct": threshold_pct,
+            "threshold_pct": threshold_pct, "threshold_amount": threshold_amount,
         },
     )
 
@@ -1565,18 +1902,17 @@ async def check_variance_reasons(
         "(반드시 지켜라) 처음 붙일 때는 carry_over=False로 두고, 사용자에게 '이 표를 다음 버전에도 "
         "유지할까요?'라고 물어라. 승인하면 같은 driver_key로 carry_over=True로 다시 호출해라. "
         "묻지 않고 True로 저장하면, 그 달만 보려던 분해가 매달 따라붙는다.\n"
-        "basis_year·basis_month·kind에는 '현재 화면' 정보의 값을 그대로 넣어라 — 다른 버전에 붙으면 "
+        "yyyymm(편성 기준연월 YYYYMM 정수)·version_type에는 '현재 화면' 정보의 'yyyymm'·version_type 값을 그대로 넣어라 — 다른 버전에 붙으면 "
         "사용자 화면에는 아무것도 안 생긴 것처럼 보인다."
     )
 )
 async def upsert_variance_driver(
-    basis_year: int,
+    yyyymm: int,
     driver_key: str,
     title: str,
     target_key: str,
     factors: list[dict[str, Any]],
-    basis_month: int | None = None,
-    kind: str = "forecast",
+    version_type: str = "forecast",
     lab_scope: str = "ALL",
     requested_text: str = "",
     carry_over: bool = False,
@@ -1584,7 +1920,7 @@ async def upsert_variance_driver(
     return await _put(
         "/overseas/variance-drivers",
         {
-            "basis_year": basis_year, "basis_month": basis_month, "kind": kind, "lab_scope": lab_scope,
+            "yyyymm": yyyymm, "version_type": version_type, "lab_scope": lab_scope,
             "driver_key": driver_key, "title": title, "target_key": target_key, "factors": factors,
             "requested_text": requested_text, "carry_over": carry_over,
         },
@@ -1603,9 +1939,8 @@ async def upsert_variance_driver(
     )
 )
 async def list_variance_drivers(
-    basis_year: int,
-    basis_month: int | None = None,
-    kind: str = "forecast",
+    yyyymm: int | None = None,
+    version_type: str = "forecast",
     lab_scope: str = "ALL",
     base_version: str = "prev",
     period: str = "y",
@@ -1613,7 +1948,7 @@ async def list_variance_drivers(
     return await _get(
         "/overseas/variance-drivers",
         {
-            "basis_year": basis_year, "basis_month": basis_month, "kind": kind, "lab_scope": lab_scope,
+            "yyyymm": yyyymm, "version_type": version_type, "lab_scope": lab_scope,
             "base_version": base_version, "period": period,
         },
     )
@@ -1623,19 +1958,21 @@ async def list_variance_drivers(
     description=(
         "실적 1차 분석(ERP 약식) 표를 조회한다 — 연구소 총액만 있고 계정 상세·외주용역은 없다"
         "(ERP가 그것까지 주지 않는다. 계정별로 보려면 2차(PL) 쪽인 get_variance를 써라).\n"
-        "행마다: currency(현지통화) · local_amount(현지통화 총액) · usd_amount(K$) · krw_amount(원) · "
+        "행마다: currency(현지통화) · local_amount(현지통화 총액) · usd_amount($) · krw_amount(원) · "
         "base_krw(비교 기준, 원) · diff · fx_local(환차 현지→$) · fx_usd(환차 $→원) · fx_outside · "
+        "fx_outside(환차外(현지→$ 환차 포함) = 증감 − 환차 계) · fx_outside_usd_basis(환차外 = 증감 − $→원) · "
         "reason_text(1차 사유). 1차 사유는 2차 사유와 별도로 저장된다.\n"
         "stage.close_first_done이 false면 실적결산 1차가 아직 안 끝나서 가져올 ERP 값이 없다는 뜻이다. "
         "stage.first_locked가 true면 [1차 고정] 상태라 값·사유를 고칠 수 없다 — 그때 수정 요청이 오면 "
         "먼저 고정을 해제해야 한다고 설명해라(네가 임의로 해제하지 마라).\n"
-        "합계의 현지통화 칸은 통화가 섞여 뜻이 없어 비어 있다 — 0으로 읽거나 합산해서 말하지 마라."
+        "합계의 현지통화 칸은 통화가 섞여 뜻이 없어 비어 있다 — 0으로 읽거나 합산해서 말하지 마라.\n"
+        "yyyymm: 실적 대상 연월 YYYYMM 6자리 정수(예: 202609)."
     )
 )
-async def get_actual_first(basis_year: int, basis_month: int, base_version: str = "prev") -> Any:
+async def get_actual_first(yyyymm: int, base_version: str = "prev") -> Any:
     return await _get(
         "/overseas/actual-first",
-        {"basis_year": basis_year, "basis_month": basis_month, "base_version": base_version},
+        {"yyyymm": yyyymm, "base_version": base_version},
     )
 
 
@@ -1646,19 +1983,28 @@ async def get_actual_first(basis_year: int, basis_month: int, base_version: str 
         "1차는 ERP 약식이고 2차는 PL이라 금액이 다른 게 정상이다. 환산은 양쪽 모두 그 달 실적 환율을 "
         "써서 환율 차이가 아니라 금액 차이만 남긴다.\n"
         "has_first=false면 1차 데이터가 없어(실적결산 1차 미완료) 변동을 낼 수 없다 — 그때는 0이라고 "
-        "답하지 말고 1차가 없다고 그대로 말해라."
+        "답하지 말고 1차가 없다고 그대로 말해라.\n"
+        "yyyymm: 실적 대상 연월 YYYYMM 6자리 정수(예: 202609)."
     )
 )
-async def get_actual_stage_shift(basis_year: int, basis_month: int) -> Any:
-    return await _get(
-        "/overseas/actual-stage-shift", {"basis_year": basis_year, "basis_month": basis_month}
-    )
+async def get_actual_stage_shift(yyyymm: int) -> Any:
+    return await _get("/overseas/actual-stage-shift", {"yyyymm": yyyymm})
 
 
 @mcp.tool()
-async def list_errors(status_code: int | None = None, path: str | None = None, limit: int = 100) -> Any:
-    """API 서버에서 발생한 처리되지 않은 예외(500) 로그를 최신순으로 조회한다."""
-    return await _get("/errors", {"status_code": status_code, "path": path, "limit": limit})
+async def list_errors(
+    status_code: int | None = None,
+    path: str | None = None,
+    log_level: str | None = None,
+    limit: int = 100,
+) -> Any:
+    """API 서버 로그를 최신순으로 조회한다. 미처리 500(log_level="ERROR")과 서버가 의도적으로
+    거절한 4xx(log_level="WARNING")가 같이 쌓이므로, 한쪽만 보려면 log_level로 거른다.
+    "저장이 안 된다"는 문의에는 WARNING을 먼저 봐라 — 거절 이유(error_message)와 보낸
+    값(params)이 같이 남아 있다."""
+    return await _get(
+        "/errors", {"status_code": status_code, "path": path, "log_level": log_level, "limit": limit}
+    )
 
 
 def main() -> None:

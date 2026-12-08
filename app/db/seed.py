@@ -5,93 +5,126 @@
 재실행해도 안전하도록(이미 있으면 건너뜀) 작성했다.
 """
 
+from datetime import date
+
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.shared.core.enums import AccountStatus, CodeGroup, OverseasSheetType, VersionStatus
+from app.shared.core.enums import (
+    AccountStatus,
+    CodeGroup,
+    OverseasHrMetricType,
+    OverseasSheetType,
+    VersionAccountState,
+    VersionStatus,
+)
+from app.db.seed_reference import seed_reference
 from app.db.session import SessionLocal
-from app.accounts.overseas.models import OverseasLab, OverseasLabSheet
-from app.shared.models.account import Account, AccountProgress, AccountStep
+from app.accounts.overseas.models import (
+    REF_EPOCH,
+    OverseasCategoryRevision,
+    OverseasLab,
+    OverseasLabRevision,
+    OverseasLabSheet,
+)
+from app.shared.models.account import Account
+from app.shared.models.plan import ManagementPlanVersion
+from app.shared.models.version import Version
+from app.shared.models.reference import RefCostElement, RefDeptCode
 from app.shared.models.system import CommonCode, CommonCodeGroup
 
-# 해외연구소 파트 14개 + 가상 행 _ETC (pk, lab_code, part_code, name, country, sort_order, currency)
+# 해외연구소 파트 14개 (pk, lab_code, part_code, name, sort_order, currency)
 # — 프론트 OV_LABS와 동일.
 # sort_order는 lab_code 단위 표시 순서(같은 lab_code의 파트들은 같은 값) — 탭·집계표가 이 순서로 나온다.
 #
-# currency(현지통화)를 여기 적어 두는 이유: 예전에는 시드가 통화를 아예 안 넣어서 컬럼 기본값 USD로
-# 깔리고, 통화는 마이그레이션(b3f4c91a7d2e)이 국가별 매핑으로 한 번 백필하는 것에만 의존했다.
-# 그러면 "마이그레이션을 다 돌린 뒤 새로 시드한" DB는 모든 연구소가 USD가 되어 현지통화 연구소의
-# 환차 분해(현지→$ 단계)가 통째로 사라진다. 통화는 환산의 입력이라 시드가 직접 책임져야 한다.
+# currency(현지통화)를 여기 적어 두는 이유: 환산은 연구소의 현지통화로만 한다 — 시드가 통화를 안 넣으면
+# 모든 연구소가 USD가 되어 현지통화 연구소의 환차 분해(현지→$ 단계)가 통째로 사라진다.
 #
-# 대만(TDC)만 국가 기본값(TWD)이 아니라 USD다 — TDC는 $로 결산하는 연구소라 프런트에서도 국가별
-# 기본값을 덮어쓴다(core.js ovLabsSeed의 `r.c==="TDC"?"USD":...`). 국가로 유추하지 말 것.
-OVERSEAS_LABS: list[tuple[str, str, str | None, str, str, int, str]] = [
-    ("SARC:CPU", "SARC", "CPU", "SARC+ACL · CPU", "미국", 10, "USD"),
-    ("SARC:GPU", "SARC", "GPU", "SARC+ACL · GPU (ACL)", "미국", 10, "USD"),
-    # CPU+GPU 합산과 별개로 연구소에서 받는 공식 총계 원본값. part_code="TOTAL"은 프론트
-    # ovLabsFromApi가 L.parts 그룹핑에서 제외하므로 OV_ALLPK(전체 집계)에는 안 섞인다 —
-    # "총계" 탭 전용 조회(ovCostView의 totPk)로만 쓰인다.
-    ("SARC:TOTAL", "SARC", "TOTAL", "SARC+ACL · 총계", "미국", 10, "USD"),
-    ("DSRA", "DSRA", None, "DSRA", "미국", 20, "USD"),
-    ("SIRC", "SIRC", None, "SIRC", "이스라엘", 30, "ILS"),
-    ("SSIR", "SSIR", None, "SSIR", "인도", 40, "INR"),
-    ("SCSC", "SCSC", None, "SCSC", "영국", 50, "GBP"),
-    ("SSCR", "SSCR", None, "SSCR", "중국", 60, "CNY"),
-    ("TDC", "TDC", None, "TDC", "대만", 70, "USD"),  # 대만이지만 $ 결산 — 위 주석 참고
-    ("DSRJ", "DSRJ", None, "DSRJ", "일본", 80, "JPY"),
-    ("SRPOL", "SRPOL", None, "SRPOL", "폴란드", 90, "PLN"),
-    ("SRR", "SRR", None, "SRR", "러시아", 100, "RUB"),
-    ("CP", "CP", None, "CP", "이스라엘", 110, "ILS"),
-    ("SRCX", "SRCX", None, "SRCX", "중국", 120, "CNY"),
-    # 실제 연구소가 아니라 "원화 기타"처럼 특정 연구소에 속하지 않는 계정 전체 단위 값을
-    # 담기 위한 가상 행. cost_entries 등 공용 테이블의 scope_code를 그대로 재사용하기 위함.
-    ("_ETC", "_ETC", None, "(계정 공통) 원화 기타", "-", 999, "USD"),
+# TDC는 대만 연구소지만 $로 결산해서 USD다.
+OVERSEAS_LABS: list[tuple[str, str, str | None, str, int, str]] = [
+    ("SARC:CPU", "SARC", "CPU", "SARC+ACL · CPU", 10, "USD"),
+    ("SARC:GPU", "SARC", "GPU", "SARC+ACL · GPU (ACL)", 10, "USD"),
+    # 총계 — CPU + GPU 합으로만 저장한다(services/total_sheet.py). part_code="TOTAL"은 집계 · 합산에서 빼고
+    # (두 번 세지 않게), 화면은 "총계" 탭에서만 읽는다.
+    ("SARC:TOTAL", "SARC", "TOTAL", "SARC+ACL · 총계", 10, "USD"),
+    ("DSRA", "DSRA", None, "DSRA", 20, "USD"),
+    ("SIRC", "SIRC", None, "SIRC", 30, "ILS"),
+    ("SSIR", "SSIR", None, "SSIR", 40, "INR"),
+    ("SCSC", "SCSC", None, "SCSC", 50, "GBP"),
+    ("SSCR", "SSCR", None, "SSCR", 60, "CNY"),
+    ("TDC", "TDC", None, "TDC", 70, "USD"),  # 대만이지만 $ 결산 — 위 주석 참고
+    ("DSRJ", "DSRJ", None, "DSRJ", 80, "JPY"),
+    ("SRPOL", "SRPOL", None, "SRPOL", 90, "PLN"),
+    ("SRR", "SRR", None, "SRR", 100, "RUB"),
+    ("CP", "CP", None, "CP", 110, "ILS"),
+    ("SRCX", "SRCX", None, "SRCX", 120, "CNY"),
 ]
 
-# 연구소(lab_code)별 워크북 시트 구성. SARC+ACL만 비용 시트 하나고, 나머지는 비용·증감분석·
-# 외주용역업체 3개 — 연구소가 늘어나거나 시트 구성이 바뀌면 이 목록만 고치면 된다(코드 변경 없음).
+# 연구소(lab_code)별 워크북 시트 구성 — 12개 연구소가 모두 비용·증감분석·외주용역비 내역 3장을
+# 보낸다. 연구소가 늘어나거나 시트 구성이 바뀌면 이 목록만 고치면 된다(코드 변경 없음).
+# 실제로 보내는 시트와 다르게 등록하면 화면 업로드 현황표가 그 시트를 영구 "미"로 보여준다. 비용 시트만 파트별로 여러
+# 장(CPU · GPU (ACL) · 총계)이고, 증감분석·외주용역은 연구소 한 장이다.
 _STD_SHEETS = [(OverseasSheetType.COST, 10), (OverseasSheetType.VARIANCE, 20), (OverseasSheetType.VENDOR, 30)]
 OVERSEAS_LAB_SHEETS: list[tuple[str, OverseasSheetType, int]] = [
     (lab_code, sheet_type, order)
-    for lab_code in ("DSRA", "SIRC", "SSIR", "SCSC", "SSCR", "TDC", "DSRJ", "SRPOL", "SRR", "CP", "SRCX")
+    for lab_code in ("SARC", "DSRA", "SIRC", "SSIR", "SCSC", "SSCR", "TDC", "DSRJ", "SRPOL", "SRR", "CP", "SRCX")
     for sheet_type, order in _STD_SHEETS
-] + [("SARC", OverseasSheetType.COST, 10)]
+]
 
-# (key, name, color, data_type) — 프론트 accSeed()의 19개 계정과 동일
-# data_type은 "지금 당장 테이블이 있다"는 뜻이 아니라 "이 계정이 어떤 모양의 데이터를 다룰지"에
-# 대한 설계 메모다. 실제 전용 화면이 생길 때 이 타입에 맞는 전용 테이블을 만든다.
+# (key, name, close_scope_kind, close_mapping_form) — 프론트 accSeed()의 19개 계정과 동일.
+# color·data_type은 두지 않는다(참조 0건 · data_type은 cost_entry_details.data_type과 이름 충돌).
+# close_scope_kind는 실적결산 2단계의 매핑 단위이고, 빈 문자열이면 전표매핑을 하지 않는 계정이다 —
+# 1단계 분류 조건(close_account_criteria)이 가리키는 계정도 이 값으로 가려낸다.
 ACCOUNTS: list[tuple[str, str, str, str]] = [
-    ("dep", "감가상각비", "#4C6FFF", "line_items"),
-    ("labor", "인건비", "#2DA8FF", "monthly_total"),
-    ("outsource", "위탁용역비", "#19B5A2", "line_items"),
-    ("consum", "생소비", "#5FCFBE", "line_items"),
-    ("patent", "특허료", "#8EA3FF", "monthly_total"),
-    ("fixtech", "정액기술료", "#6E7FD8", "monthly_total"),
-    ("ratetech", "정률기술료", "#A98BF0", "monthly_total"),
-    ("overseas", "해외연구소", "#E9A53A", "matrix"),
-    ("sample", "견본비", "#F08A7A", "monthly_total"),
-    ("cae", "CAE", "#E8C25C", "monthly_total"),
-    ("ermask", "ER/MASK", "#C084E8", "monthly_total"),
-    ("fixfee", "고정성 수수료", "#5C9DE0", "monthly_total"),
-    ("market", "시장조사비", "#3FB37F", "monthly_total"),
-    ("cert", "인증비", "#D9844A", "monthly_total"),
-    ("edu", "교육훈련비", "#7DB8F2", "monthly_total"),
-    ("claim", "Claim비", "#E06C8C", "monthly_total"),
-    ("headcount", "인원성경비", "#62A87C", "monthly_total"),
-    ("supplies", "소모품비", "#B9A04A", "monthly_total"),
-    ("repair", "수선유지비", "#8C98AF", "monthly_total"),
+    ("dep", "감가상각비", "dept", "부서별 (자산 귀속 부서)"),
+    ("labor", "인건비", "", ""),
+    ("outsource", "위탁용역비", "ctr", "과제별 (과제 · 업체)"),
+    ("consum", "생소비", "dept", "부서별"),
+    ("patent", "특허료", "", ""),
+    ("fixtech", "정액기술료", "", ""),
+    ("ratetech", "정률기술료", "", ""),
+    ("overseas", "해외연구소", "lab", "연구소별 (과제코드 → 연구소)"),
+    ("sample", "견본비", "", ""),
+    ("cae", "CAE", "ctr", "계약별 (CAE 계약)"),
+    ("ermask", "ER/MASK", "", ""),
+    ("fixfee", "고정성 수수료", "", ""),
+    ("market", "시장조사비", "ctr", "계약별 (부서 · 계약)"),
+    ("cert", "인증비", "", ""),
+    ("edu", "교육훈련비", "", ""),
+    ("claim", "Claim비", "", ""),
+    ("headcount", "인원성경비", "", ""),
+    ("supplies", "소모품비", "dept", "부서별"),
+    ("repair", "수선유지비", "", ""),
 ]
 
 # common_codes.group_code가 참조하는 그룹 레지스트리. (group_code, name, description)
 CODE_GROUPS: list[tuple[str, str, str]] = [
     (CodeGroup.ACCOUNT_STATUS.value, "계정 진행 상태", "accounts.status에 저장되는 편성 진행 상태 코드"),
     (CodeGroup.OVERSEAS_SHEET_TYPE.value, "해외연구소 시트 종류", "overseas_lab_sheets.sheet_key에 저장되는 워크북 시트 종류"),
-    (CodeGroup.OVERSEAS_CATEGORY.value, "해외연구소 비용항목", "cost_entries.category_code(account_code=overseas)에 저장되는 고정 비용항목 코드. 사용자 추가(커스텀) 행은 이 목록 밖의 값을 쓸 수 있다"),
+    (CodeGroup.OVERSEAS_CATEGORY.value, "해외연구소 비용항목", "cost_entries.category_code(account_key=overseas)에 저장되는 고정 비용항목 코드. 사용자 추가(커스텀) 행은 이 목록 밖의 값을 쓸 수 있다"),
+    (
+        CodeGroup.OVERSEAS_CATEGORY_ALIAS.value, "해외연구소 비용항목 별칭",
+        "연구소 워크북이 쓰는 행 표기 중 공통코드 이름(name·description)과 다른 것. parent_code가 "
+        "가리키는 비용항목으로 매칭된다. 양식에는 'Education & Trainning Exp'처럼 철자가 굳은 자리가 "
+        "있어서, 비용항목 이름을 고치면 지금까지 읽히던 파일이 '계정 목록에 없는 행'으로 떨어진다 — "
+        "그 표기를 여기 둬서 화면 하드코딩 없이 DB가 들고 있게 한다.",
+    ),
     (CodeGroup.VERSION_STATUS.value, "버전 진행 상태", "versions.status에 저장되는 속보·실적 버전 진행 상태 코드"),
+    (
+        CodeGroup.VERSION_ACCOUNT_STATUS.value, "버전×계정 확정 상태",
+        "version_account_status.status에 저장되는 계정별 확정 상태 코드. 버전 전체의 확정"
+        "(VERSION_STATUS)과는 다른 층이다 — 계정 담당자가 각자 확정하고, 전부 완료되면 버전을 확정한다.",
+    ),
     (
         CodeGroup.OVERSEAS_FX_RULE.value, "해외연구소 환산 환율 기준",
         "해외연구소 화면이 실적 구간(마감된 달) 환산에 말일(last)·월평균(avg) 중 뭘 쓸지. code='default' "
         "행의 name이 예외가 없는 모든 달에 적용되는 기본값이고, 특정 달만 다르게 쓸 때는 "
         "overseas_fx_rule_overrides에 그 연월 행을 넣는다.",
+    ),
+    (
+        CodeGroup.OVERSEAS_LAB_HR_METRIC.value, "해외연구소 연구소 인사지표 구분",
+        "overseas_lab_hr_metrics.category에 저장되는 구분(임금인상률 | 인력). 연구소 기준정보 화면의 토글이 "
+        "이 목록으로 갈린다.",
     ),
 ]
 
@@ -99,7 +132,7 @@ CODE_GROUPS: list[tuple[str, str, str]] = [
 OVERSEAS_SHEET_TYPE_CODES: list[tuple[OverseasSheetType, str, int]] = [
     (OverseasSheetType.COST, "비용", 10),
     (OverseasSheetType.VARIANCE, "증감분석", 20),
-    (OverseasSheetType.VENDOR, "외주용역업체", 30),
+    (OverseasSheetType.VENDOR, "외주용역비 내역", 30),
 ]
 
 # common_codes(group_code=OVERSEAS_CATEGORY)의 code 값. (code, name(한글), description(영문),
@@ -151,7 +184,9 @@ OVERSEAS_CATEGORY_CODES: list[tuple[str, str, str, str | None, int]] = [
     ("swl", "SW/License구매", "SW/License Purchase", "itx", 390),
     ("svr", "SVR/Storage임대", "Rent for SVR/Storage", "itx", 400),
     ("itoth", "기타(IT)", "Other IT Expenses", "itx", 410),
-    ("outs", "외주용역비", "Outsourcing Expense(Only for R&D)", None, 420),
+    # 외주용역비는 소계다 — 연구소가 적는 줄은 업체 목록(외주용역 시트 Total과 대조), 밑에 다른 계정을 옮겨 넣을 수 있다.
+    ("outx", "외주용역비", "Outsourcing Expense(Only for R&D)", None, 420),
+    ("outs", "외주용역(업체 목록)", "Outsourcing Expense - Vendor List", "outx", 425),
 ]
 
 # versions.status가 가리키는 공통코드. (code, name, sort_order) — not_started(예정)는 실제로는
@@ -160,6 +195,35 @@ VERSION_STATUS_CODES: list[tuple[VersionStatus, str, int]] = [
     (VersionStatus.NOT_STARTED, "예정", 1),
     (VersionStatus.DRAFTING, "작성중", 2),
     (VersionStatus.DONE, "완료", 3),
+]
+
+# 연구소 워크북이 쓰는 행 표기 중 비용항목 이름과 **다른** 것만 둔다. (code, parent_code, 표기)
+# 같은 표기는 넣을 필요가 없다 — 매칭이 공통코드의 name·description을 먼저 보기 때문이다.
+# 'Trainning' · 'Commision'은 양식의 철자 오타인데 그대로 굳어서, 고치면 파일이 안 읽힌다.
+OVERSEAS_CATEGORY_ALIASES: list[tuple[str, str, str]] = [
+    ("sal_ko", "sal", "(급여)"),
+    ("bonus_ko", "bonus", "(상여)"),
+    ("welf_ko", "welf", "(복리후생)"),
+    ("edu_en", "edu", "Education & Trainning Exp"),
+    ("comm_en", "comm", "Commision & Service Exp"),
+    ("itoth_ko", "itoth", "기타"),
+    # 인력 행은 양식에 괄호 설명까지 붙어 온다 — 공통코드 이름("인력")과 달라서 별칭이 필요하다.
+    ("hc_ko", "hc", "인력(정규직, 주재파견 제외)"),
+    ("hc_en", "hc", "Headcount(F/T only, w/o dispatcher)"),
+]
+
+# version_account_status.status가 가리키는 공통코드. (code, name, sort_order)
+# not_started는 저장되지 않는 값이지만(행이 없으면 미착수) 조회 응답과 화면 라벨이 쓴다.
+# common_codes(group_code=OVERSEAS_LAB_HR_METRIC)의 code 값. (code, name, sort_order)
+OVERSEAS_LAB_HR_METRIC_CODES: list[tuple[OverseasHrMetricType, str, int]] = [
+    (OverseasHrMetricType.WAGE_RATE, "임금인상률", 10),
+    (OverseasHrMetricType.HEADCOUNT, "인력", 20),
+]
+
+VERSION_ACCOUNT_STATUS_CODES: list[tuple[VersionAccountState, str, int]] = [
+    (VersionAccountState.NOT_STARTED, "미착수", 1),
+    (VersionAccountState.DRAFTING, "작성 중", 2),
+    (VersionAccountState.DONE, "완료", 3),
 ]
 
 # accounts.status가 가리키는 공통코드. (code, name, sort_order) — 프론트 ALL_ST와 동일 순서.
@@ -172,72 +236,32 @@ ACCOUNT_STATUS_CODES: list[tuple[AccountStatus, str, int]] = [
     (AccountStatus.REJECTED, "반려", 6),
 ]
 
-# 실제 전용 편성 화면(다단계 프로세스)이 이미 구현된 4개 계정만 단계를 심는다.
-# 나머지 15개는 아직 "준비 중" 스텁이라 정의된 프로세스가 없고, 그래서 account_progress도 없다
-# (account_progress는 account_steps에 실제로 있는 단계만 가리킬 수 있도록 FK로 강제돼 있음).
-STEPS: dict[str, list[tuple[str, str]]] = {
-    "overseas": [
-        ("취합", "연구소 데이터 업로드"),
-        ("집계", "집계표"),
-        ("증감분석", "증감분석"),
-    ],
-    "dep": [
-        ("취합", "기초자료 업로드"),
-        ("가공", "기준정보 맵핑 · 상각 스케줄"),
-        ("검증", "데이터 검증 · 수정"),
-        ("확정", "최종 편성안 확정"),
-        ("분석", "증감분석"),
-    ],
-    "outsource": [
-        ("업로드", "편성안 업로드"),
-        ("사유", "변경 사유 확인"),
-        ("가공", "기준정보 맵핑"),
-        ("검토", "검증 · 편성안 확정"),
-        ("편성", "최종 편성값"),
-        ("분석", "분석 · 취합 · 업로드"),
-    ],
-    "consum": [
-        ("업로드", "편성안 업로드"),
-        ("가공", "기준정보 맵핑"),
-        ("사유", "부서별 증감 사유"),
-        ("검토", "검증 · 편성안 확정"),
-        ("편성", "최종 편성값"),
-        ("분석", "분석 · 취합 · 업로드"),
-    ],
-}
-
-
 def seed(db: Session) -> None:
     existing = {a.key: a for a in db.query(Account).all()}
 
-    for key, name, color, data_type in ACCOUNTS:
+    for key, name, scope_kind, mapping_form in ACCOUNTS:
         if key in existing:
             continue
-        acct = Account(key=key, name=name, color=color, data_type=data_type, status=AccountStatus.DRAFTING.value)
+        acct = Account(
+            key=key, name=name, close_scope_kind=scope_kind, close_mapping_form=mapping_form,
+            status=AccountStatus.DRAFTING.value,
+        )
         db.add(acct)
         db.flush()  # acct.id 채우기
         existing[key] = acct
 
-    for key, steps in STEPS.items():
-        acct = existing[key]
-        has_steps = db.query(AccountStep).filter_by(account_id=acct.id).first() is not None
-        if has_steps:
-            continue
-        for order, (tag, title) in enumerate(steps, start=1):
-            db.add(AccountStep(account_id=acct.id, step_order=order, tag=tag, title=title))
-        db.flush()
-        has_progress = db.query(AccountProgress).filter_by(account_id=acct.id).first() is not None
-        if not has_progress:
-            db.add(AccountProgress(account_id=acct.id, current_step_order=1))
-
     existing_labs = {lab.pk for lab in db.query(OverseasLab).all()}
-    for pk, lab_code, part_code, name, country, sort_order, currency in OVERSEAS_LABS:
+    for pk, lab_code, part_code, name, sort_order, currency in OVERSEAS_LABS:
         if pk in existing_labs:
             continue
+        db.add(OverseasLab(pk=pk, lab_code=lab_code, part_code=part_code))
+        # 속성은 이력 테이블에만 있다 — 시드 연구소는 "처음부터"(0) 있던 것으로 둔다.
+        # 위 표의 이름은 화면 이름("SARC+ACL · CPU") 그대로 적고, 여기서 연구소명 · 파트명으로 나눈다.
+        lab_name, _, part_name = name.partition(" · ") if part_code else (name, "", "")
         db.add(
-            OverseasLab(
-                pk=pk, lab_code=lab_code, part_code=part_code, name=name, country=country,
-                sort_order=sort_order, currency=currency,
+            OverseasLabRevision(
+                lab_pk=pk, yyyymm=REF_EPOCH, lab_name=lab_name, name=part_name or lab_name,
+                sort_order=sort_order, currency=currency, is_active=True, memo="", is_deleted=False,
             )
         )
 
@@ -260,8 +284,10 @@ def seed(db: Session) -> None:
             CommonCode.group_code.in_(
                 [
                     CodeGroup.ACCOUNT_STATUS.value, CodeGroup.OVERSEAS_SHEET_TYPE.value,
-                    CodeGroup.OVERSEAS_CATEGORY.value, CodeGroup.VERSION_STATUS.value,
-                    CodeGroup.OVERSEAS_FX_RULE.value,
+                    CodeGroup.OVERSEAS_CATEGORY.value, CodeGroup.OVERSEAS_CATEGORY_ALIAS.value,
+                    CodeGroup.VERSION_STATUS.value,
+                    CodeGroup.VERSION_ACCOUNT_STATUS.value, CodeGroup.OVERSEAS_FX_RULE.value,
+                    CodeGroup.OVERSEAS_LAB_HR_METRIC.value,
                 ]
             )
         ).all()
@@ -279,23 +305,49 @@ def seed(db: Session) -> None:
         db.add(
             CommonCode(group_code=CodeGroup.OVERSEAS_SHEET_TYPE.value, code=code.value, name=name, sort_order=sort_order)
         )
+    # 계정 계층(상위 · 순서)은 달별 이력(overseas_category_revisions)에 "처음부터"(yyyymm=0) 값으로 넣는다.
+    # 이력이 이미 있는 코드는 건드리지 않는다 — 담당자가 [업로드 양식 관리]에서 옮긴 계층을 되돌리면 안 된다.
+    has_rev = set(db.scalars(select(OverseasCategoryRevision.code).distinct()))
     for code, name, description, parent_code, sort_order in OVERSEAS_CATEGORY_CODES:
-        existing_row = existing_code_rows.get((CodeGroup.OVERSEAS_CATEGORY.value, code))
-        if existing_row is not None:
-            existing_row.parent_code = parent_code
-            existing_row.sort_order = sort_order
-            continue
-        db.add(
-            CommonCode(
-                group_code=CodeGroup.OVERSEAS_CATEGORY.value, code=code, name=name,
-                description=description, parent_code=parent_code, sort_order=sort_order,
+        if (CodeGroup.OVERSEAS_CATEGORY.value, code) not in existing_code_rows:
+            db.add(
+                CommonCode(
+                    group_code=CodeGroup.OVERSEAS_CATEGORY.value, code=code, name=name,
+                    description=description, parent_code=None, sort_order=sort_order,
+                )
             )
-        )
+        if code not in has_rev:
+            db.add(OverseasCategoryRevision(code=code, yyyymm=REF_EPOCH, parent_code=parent_code, sort_order=sort_order))
     for code, name, sort_order in VERSION_STATUS_CODES:
         if (CodeGroup.VERSION_STATUS.value, code.value) in existing_codes:
             continue
         db.add(
             CommonCode(group_code=CodeGroup.VERSION_STATUS.value, code=code.value, name=name, sort_order=sort_order)
+        )
+    for i, (code, parent_code, label) in enumerate(OVERSEAS_CATEGORY_ALIASES, start=1):
+        if (CodeGroup.OVERSEAS_CATEGORY_ALIAS.value, code) in existing_codes:
+            continue
+        db.add(
+            CommonCode(
+                group_code=CodeGroup.OVERSEAS_CATEGORY_ALIAS.value, code=code,
+                name=label, parent_code=parent_code, sort_order=i * 10,
+            )
+        )
+    for code, name, sort_order in VERSION_ACCOUNT_STATUS_CODES:
+        if (CodeGroup.VERSION_ACCOUNT_STATUS.value, code.value) in existing_codes:
+            continue
+        db.add(
+            CommonCode(
+                group_code=CodeGroup.VERSION_ACCOUNT_STATUS.value, code=code.value,
+                name=name, sort_order=sort_order,
+            )
+        )
+
+    for code, name, sort_order in OVERSEAS_LAB_HR_METRIC_CODES:
+        if (CodeGroup.OVERSEAS_LAB_HR_METRIC.value, code.value) in existing_codes:
+            continue
+        db.add(
+            CommonCode(group_code=CodeGroup.OVERSEAS_LAB_HR_METRIC.value, code=code.value, name=name, sort_order=sort_order)
         )
 
     # 해외연구소 환산 환율 기준의 기본값 — 월 단위 예외(overseas_fx_rule_overrides)가 없는 모든 달이
@@ -303,7 +355,54 @@ def seed(db: Session) -> None:
     if (CodeGroup.OVERSEAS_FX_RULE.value, "default") not in existing_codes:
         db.add(CommonCode(group_code=CodeGroup.OVERSEAS_FX_RULE.value, code="default", name="last", sort_order=10))
 
+    # 버전 행 최초 적재. 목록의 주인은 DB다(프론트 verSeed()는 빈 목록을 돌려준다).
+    # 처음 한 번 넣는 행 — 2025-12 실적, 2026 월별 속보/실적(현재월까지),
+    # 경영계획 P00~P02와 2027년 차수. 현재월 규칙은 프론트 verNowM()과 같다(2026년이 아니면 12월로
+    # 가둔다 — 2026년 목업 데이터라서). 이후의 새 버전은 화면에서 열 때 POST /api/v1/versions 가 만든다.
+    now_m = date.today().month if date.today().year == 2026 else 12
+    version_rows: list[tuple[int, int, str, str, date | None]] = [
+        (2025, 12, "actual", VersionStatus.DONE.value, date(2026, 1, 7)),
+    ]
+    for m in range(1, now_m + 1):
+        done = m < now_m
+        version_rows.append(
+            (2026, m, "forecast", VersionStatus.DONE.value if done else VersionStatus.DRAFTING.value,
+             date(2026, m, 20 + m % 7) if done else None)
+        )
+        if m < now_m:  # 실적은 속보보다 한 달 늦게 닫힌다
+            adone = m < now_m - 1
+            nxt_y, nxt_m = (2026, m + 1) if m < 12 else (2027, 1)
+            version_rows.append(
+                (2026, m, "actual", VersionStatus.DONE.value if adone else VersionStatus.DRAFTING.value,
+                 date(nxt_y, nxt_m, 5) if adone else None)
+            )
+    existing_versions = {(v.yyyymm, v.version_type) for v in db.query(Version).all()}
+    for year, month, version_type, status, confirmed_at in version_rows:
+        if (year * 100 + month, version_type) in existing_versions:
+            continue
+        db.add(Version(yyyymm=year * 100 + month, version_type=version_type, status=status, confirmed_at=confirmed_at))
+
+    plan_rows: list[tuple[int, str, bool, bool, date | None]] = [
+        (2026, "P00", True, False, date(2025, 8, 28)),
+        (2026, "P01", True, False, date(2025, 9, 24)),
+        (2026, "P02", True, True, date(2025, 10, 22)),  # P02가 그 해의 최종 확정본
+        (2027, "P00", True, False, date(2026, 8, 27)),
+        (2027, "P01", False, False, None),
+    ]
+    existing_plans = {(v.year, v.version_code) for v in db.query(ManagementPlanVersion).all()}
+    for year, version_code, confirmed, final, finalized_at in plan_rows:
+        if (year, version_code) in existing_plans:
+            continue
+        db.add(
+            ManagementPlanVersion(
+                year=year, version_code=version_code, is_confirmed=confirmed, is_final=final, finalized_at=finalized_at
+            )
+        )
+
     db.commit()
+
+    # 기준정보(비용계정 · 자산 Class 매핑 · 부서코드 · PLM 과제)는 표가 커서 별 모듈에 둔다.
+    seed_reference(db)
 
 
 def main() -> None:
@@ -311,8 +410,10 @@ def main() -> None:
     try:
         seed(db)
         print(
-            f"done — accounts: {db.query(Account).count()}, steps: {db.query(AccountStep).count()}, "
-            f"labs: {db.query(OverseasLab).count()}, lab_sheets: {db.query(OverseasLabSheet).count()}"
+            f"done — accounts: {db.query(Account).count()}, "
+            f"labs: {db.query(OverseasLab).count()}, lab_sheets: {db.query(OverseasLabSheet).count()}, "
+            f"mst_cost_elements: {db.query(RefCostElement).count()}, mst_dept_codes: {db.query(RefDeptCode).count()}, "
+            f"versions: {db.query(Version).count()}, plan_versions: {db.query(ManagementPlanVersion).count()}"
         )
     finally:
         db.close()

@@ -10,11 +10,11 @@ class CostEntryValueIn(BaseModel):
     - 커스텀 열 값: col_name!="" (q1~q4/annual 제외) · year=month=0
     """
 
-    account_code: str
+    account_key: str
     scope_code: str
     category_code: str
-    yyyymm: str  # 편성 기준 연월 "YYYYMM"
-    version: str  # forecast | actual
+    yyyymm: int  # 편성 기준 연월 YYYYMM 6자리 정수 (예: 202609)
+    version_type: str  # forecast | actual
     label: str | None = None  # 커스텀 category_code일 때만 채움(한글)
     label_en: str | None = None  # 커스텀 category_code일 때만 채움(영문)
     anchor_key: str | None = None  # 커스텀 행을 끼워 넣을 위치(고정 category_code). 없으면 맨 끝
@@ -25,11 +25,11 @@ class CostEntryValueIn(BaseModel):
 
 
 class CostEntryOut(BaseModel):
-    account_code: str
+    account_key: str
     scope_code: str
     category_code: str
-    yyyymm: str
-    version: str
+    yyyymm: int
+    version_type: str
     label: str | None = None
     label_en: str | None = None
     anchor_key: str | None = None

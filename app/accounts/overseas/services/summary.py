@@ -1,72 +1,58 @@
 """히어로 카드(화면 맨 위 편성 현황) 금액 계산.
 
-frontend-html/shared/core.js의 ovRender 히어로 블록이 그리는 숫자다. 전에는 그쪽이 브라우저에서
-계산했고 이 식은 그걸 재현한 것이다. 지금은 화면이 이 응답을 **그대로 그린다** —
-그래서 여기를 고치면 챗봇 답과 화면 카드가 같이 바뀐다(둘이 어긋날 자리가 없어졌다).
+frontend-html/shared/core.js의 ovRender 히어로 블록이 그리는 숫자다. 화면은 이 응답을 **그대로
+그린다** — 그래서 여기를 고치면 챗봇 답과 화면 카드가 같이 바뀐다(둘이 어긋날 자리가 없다).
 
 화면과 맞추기 위해 꼭 지켜야 하는 세 가지(하나라도 빠지면 카드 숫자와 달라진다):
   ① CP는 업로드된 PL이 아니라 기준정보 › CP 계약 금액을 쓴다(분기 정산 계약이라 연 금액 ÷ 4를
      3·6·9·12월에 넣는다).
   ② 연구소가 추가한 행(extra-rows)도 anchor_key가 가리키는 계정에 얹어서 합계에 들어간다 — ovCustExtra.
-  ③ 원화 기타(_ETC)는 히어로 합계에 넣지 않는다(OV_ALLPK에 없음). 참고용으로 etc_total만 따로 준다.
 """
 
-import re
 
 from fastapi import HTTPException
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.shared.core.periods import QUARTER_END_IX
+from app.shared.core.periods import QUARTER_END_IX, ym_month, ym_year
 from app.shared.core.values import n
-from app.shared.models.account import AccountProgress
 from app.accounts.overseas.schemas import OverseasSummary, OverseasSummaryLab
 from app.accounts.overseas.services.aggregate import (
     INPUT_KEYS,
     LABOR_TREE,
-    STEP_COUNT,
     TOT_TREE,
     cp_quarter_amounts,
     krw_months,
 )
 from app.accounts.overseas.services.fxcalc import rate_arrays
-from app.accounts.overseas.services.labs import LabView, overseas_account
+from app.accounts.overseas.services.labs import LabView
 from app.accounts.overseas.services.versions import table_inputs
 
 
-def screen_step(db: Session) -> int:
-    """화면 단계(1-based). build_state가 읽던 것과 같은 한 줄이라 거기 의존하지 않고 직접 읽는다 —
-    히어로 카드 때문에 상태 전체를 다시 조립할 이유가 없다(GET /overseas/step과 같은 값)."""
-    acct = overseas_account(db)
-    progress = db.scalar(select(AccountProgress).where(AccountProgress.account_id == acct.id))
-    return progress.current_step_order if progress else 1
-
-
 def build_summary(
-    db: Session, basis_year: int, version: str, period: str, ix: tuple[int, ...],
-    basis_month: int | None, kind: str, plan_no: str | None,
+    db: Session, yyyymm: int | None, version: str, period: str, ix: tuple[int, ...],
+    version_type: str, plan_version_code: str | None,
 ) -> OverseasSummary:
     """화면 맨 위 히어로 카드와 ③집계 단계 KPI 카드에 들어가는 금액.
 
-    basis_month · kind · plan_no는 집계표와 같은 "어느 버전인가"다 — 전에는
-    기준월을 DB 최신 속보로 혼자 정해서, 담당자가 상단에서 26.08 실적을 골라도 카드만 최신
-    속보 금액을 보여 줬다. 재료 읽기는 집계표와 **같은 함수**(table_inputs)를 쓴다: 같은 화면
+    yyyymm(편성 기준연월) · version_type · plan_version_code는 집계표와 같은 "어느 버전인가"다 — 기준월을
+    DB 최신 속보로 혼자 정하면, 담당자가 상단에서 26.08 실적을 골라도 카드만 최신 속보 금액을
+    보여 준다. 재료 읽기는 집계표와 **같은 함수**(table_inputs)를 쓴다: 같은 화면
     위아래에 붙은 카드와 집계표가 다른 연구소 목록·환율을 쓰면 안 된다.
     """
-    inp = table_inputs(db, basis_year, version, False, basis_month, kind, plan_no)
+    inp = table_inputs(db, yyyymm, version, False, version_type, plan_version_code)
     if not inp.d:
         raise HTTPException(404, f"{inp.label} 데이터가 없다.")
-    basis_month = inp.basis_month
+    year, month = ym_year(inp.yyyymm), ym_month(inp.yyyymm)
     # 환율은 조회 기간에 드는 달만 본다 — 전체 12개월을 요구하면 아직 환율이 안 들어온 달 때문에
     # 지난 분기 카드도 못 내게 된다(인건비율과 같은 이유로 table_inputs의 rate를 쓰지 않는다).
     rate_year, rate_month, rate_kind = (
-        (basis_year - 1, 12, "actual") if version == "prior" else (basis_year, basis_month, inp.api_version)
+        (year - 1, 12, "actual") if version == "prior" else inp.fx
     )
-    # 합계 행(part_code="TOTAL")과 원화 기타(_ETC)는 다른 행을 더해 만든 값이라 빼야 두 번 세지
+    # 합계 행(part_code="TOTAL")은 다른 행을 더해 만든 값이라 빼야 두 번 세지
     # 않는다 — table_inputs.labs가 이미 뺀 목록이다(labor-split · 집계표와 같은 규칙).
     labs = sorted(inp.labs.values(), key=lambda lab: (lab.sort_order, lab.pk))
     rate = rate_arrays(db, rate_year, rate_month, rate_kind, set(), ix)["USD"]
-    cp_total_q, cp_labor_q = cp_quarter_amounts(db, basis_year, f"{basis_year:04d}-{basis_month:02d}")
+    cp_total_q, cp_labor_q = cp_quarter_amounts(db, year, year * 100 + month)
 
     total = labor = 0.0
     for lab in labs:
@@ -84,9 +70,6 @@ def build_summary(
         labor += sum(lab_m[j] for j in ix)
     non_labor = total - labor
 
-    # 원화 기타는 이미 원화(억원 단위 입력)라 환산하지 않는다. 화면 히어로는 이 값을 합계에 넣지
-    # 않으므로 여기서도 total에 더하지 않고 따로만 준다.
-    etc_total = sum(n(inp.etc[j]) * 100_000_000 for j in ix)
 
     # 업로드 진척: 파트가 여러 개인 연구소는 파트가 모두 올라와야 1건으로 센다(화면 ovHas와 같다).
     by_code: dict[str, list[LabView]] = {}
@@ -95,7 +78,7 @@ def build_summary(
     lab_rows = [
         OverseasSummaryLab(
             lab_code=code,
-            name=re.sub(r"\s*·.*$", "", parts[0].name),
+            name=parts[0].lab_name,
             uploaded=all(
                 any(
                     v is not None
@@ -124,18 +107,14 @@ def build_summary(
 
     mix = total or 1.0
     return OverseasSummary(
-        basis_year=basis_year,
-        basis_month=basis_month,
-        basis_label=f"{basis_year % 100:02d}.{basis_month:02d}",
+        yyyymm=inp.yyyymm,
+        basis_label=f"{year % 100:02d}.{month:02d}",
         period=period,
         version=version,
-        kind=inp.kind,
-        plan_no=inp.plan_no,
+        version_type=inp.version_type,
+        version_code=inp.version_code,
         version_label=inp.label,
-        step=max(0, min(screen_step(db) - 1, STEP_COUNT - 1)),
-        step_count=STEP_COUNT,
         total=total,
-        etc_total=etc_total,
         labor=labor,
         non_labor=non_labor,
         labor_pct=labor / mix * 100,
@@ -147,6 +126,6 @@ def build_summary(
         note=(
             "화면 히어로 카드(해외연구소 편성 현황)와 같은 식이다. CP는 업로드 PL이 아니라 CP 계약 "
             "금액을 분기말에 넣고(분기 정산 계약), 연구소가 추가한 행도 anchor_key가 가리키는 계정에 "
-            "얹어서 센다. 원화 기타(etc_total)는 화면과 같이 total에 넣지 않는다."
+            "얹어서 센다."
         ),
     )
