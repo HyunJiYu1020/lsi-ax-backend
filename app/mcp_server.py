@@ -902,6 +902,106 @@ async def save_overseas_category(
     return next((x for x in r.json() if x["code"] == code), r.json())
 
 
+_SHEET_CODES = {"cost": "비용", "variance": "증감분석", "vendor": "외주용역비 내역"}
+
+
+@mcp.tool()
+async def set_overseas_sheet(sheet: str, sheet_name: str | None = None, is_active: bool | None = None) -> Any:
+    """[업로드 양식 관리] 기본 시트의 시트명 · 사용 여부를 바꾼다. sheet: cost(비용, 기본 이름 Format) |
+    variance(증감분석, Analysis) | vendor(외주용역비 내역, LIST of Outsourcing Expenses).
+    is_active=false면 '사용 안 함' — 내려받는 양식 · 업로드 현황에서만 빠지고 이미 올린 값은 지우지 않는다.
+    비용 시트는 계산의 바탕이라 끌 수 없다. 시트명은 31자까지, [ ] : * ? / \\ 는 못 쓴다. 다음에 받는 양식부터 반영된다."""
+    if sheet not in _SHEET_CODES:
+        raise ValueError(f"sheet는 {', '.join(_SHEET_CODES)} 중 하나입니다: {sheet}")
+    cur = {r["code"]: r for r in await _get("/common-codes", {"group_code": "OVERSEAS_SHEET_TYPE"})}
+    name = (sheet_name if sheet_name is not None else (cur.get(sheet) or {}).get("description")) or ""
+    return await _put_list("/overseas/sheet-names", [{"code": sheet, "sheet_name": name, "is_active": is_active}])
+
+
+async def _put_list(path: str, body: list[dict[str, Any]]) -> Any:
+    r = await _client.put(path, json=body)
+    r.raise_for_status()
+    return r.json()
+
+
+@mcp.tool()
+async def list_extra_sheets(yyyymm: int | None = None) -> Any:
+    """[업로드 양식 관리] 추가 시트(계산에 쓰지 않는 자유 양식 시트) 목록 — id · 시트명 · 머리글(columns).
+    yyyymm을 안 주면 지금 편성 중인 달 양식."""
+    return await _get("/overseas/extra-sheets", {"yyyymm": yyyymm})
+
+
+@mcp.tool()
+async def save_extra_sheet(sheet_name: str, columns: list[str], sheet_id: int | None = None) -> Any:
+    """추가 시트를 만들거나(sheet_id 없음) 고친다(sheet_id = list_extra_sheets의 id). columns는 머리글 글자를 왼쪽부터
+    다 적는다 — 월은 JAN~DEC 12칸, 분기는 1Q~4Q, 연간은 '연간'. 예: ["구분","항목","내용","JAN",…,"DEC","1Q","2Q","3Q","4Q","연간","비고"].
+    지금 편성 중인 달 양식부터 적용되고 지난달 양식 · 올린 값은 그대로다. 기본 시트(Format · Analysis 등)와 같은 이름은 못 쓴다."""
+    body = {"sheet_name": sheet_name, "columns": columns}
+    if sheet_id is None:
+        return await _post("/overseas/extra-sheets", body)
+    return await _put(f"/overseas/extra-sheets/{sheet_id}", body)
+
+
+@mcp.tool()
+async def delete_extra_sheet(sheet_id: int) -> Any:
+    """추가 시트를 지금 편성 중인 달 양식부터 뺀다(sheet_id = list_extra_sheets의 id). 지난달 양식 · 이미 올린 값은 남는다."""
+    r = await _client.delete(f"/overseas/extra-sheets/{sheet_id}")
+    r.raise_for_status()
+    return r.json()
+
+
+@mcp.tool()
+async def list_form_cols(yyyymm: int | None = None) -> Any:
+    """비용 시트 양식에 [+ 열 추가]로 붙인 열(비고 오른쪽, 모든 비용 · 파트 시트 공통) — id · label · 순서.
+    yyyymm을 안 주면 지금 편성 중인 달 양식."""
+    return await _get("/overseas/form-cols", {"yyyymm": yyyymm})
+
+
+async def _form_col_id(label: str) -> int:
+    cols = await _get("/overseas/form-cols")
+    norm = lambda x: "".join(str(x).split()).lower()
+    hit = next((c for c in cols if norm(c["label"]) == norm(label)), None)
+    if hit is None:
+        raise ValueError(f"이 달 양식에 없는 열입니다: {label} — 지금 열: {', '.join(c['label'] for c in cols) or '(없음)'}")
+    return hit["id"]
+
+
+@mcp.tool()
+async def upsert_form_col(label: str, rename_from: str | None = None) -> Any:
+    """비용 시트 양식 열을 붙이거나(rename_from 없음 — 맨 뒤에 붙는다) 이름을 바꾼다(rename_from = 지금 이름).
+    지금 편성 중인 달 양식부터 붙는다. 이름 변경은 그 열이 붙는 모든 달 양식에 같이 바뀌고, 이미 올린 값은 옛 이름 열로 남는다.
+    양식 고정 머리글(구분 · Cost Element · 월 · 1Q~4Q · 연간 · 비고 · 계정코드)이나 이미 있는 열 이름은 못 쓴다."""
+    if rename_from:
+        return await _put(f"/overseas/form-cols/{await _form_col_id(rename_from)}", {"label": label})
+    return await _post("/overseas/form-cols", {"label": label})
+
+
+@mcp.tool()
+async def set_form_col_order(labels: list[str]) -> Any:
+    """비용 시트 양식 열 순서를 바꾼다 — 지금 편성 중인 달 양식의 열 이름을 왼쪽부터 **빠짐없이** 적는다
+    (list_form_cols로 먼저 목록을 볼 것). 고정 열(구분~비고) 뒤에서의 순서이고, 그 열이 붙는 모든 달 양식에 같이 적용된다."""
+    ids = [await _form_col_id(l) for l in labels]
+    r = await _client.put("/overseas/form-cols/order", json={"ids": ids})
+    r.raise_for_status()
+    return r.json()
+
+
+@mcp.tool()
+async def delete_form_col(label: str) -> Any:
+    """비용 시트 양식 열을 지금 편성 중인 달 양식부터 뺀다. 지난달 양식 · 이미 올린 값(업로드 추가 열)은 남는다.
+    이번 달에 만든 열이면 아예 없앤다."""
+    r = await _client.delete(f"/overseas/form-cols/{await _form_col_id(label)}")
+    r.raise_for_status()
+    return r.json()
+
+
+@mcp.tool()
+async def delete_lab_part(pk: str) -> Any:
+    """나중에 붙인 파트 하나(pk 예: "SARC:TEST")를 지금 편성 중인 달부터 뺀다 — 양식의 파트 시트와 기준정보 › 연구소 목록의
+    파트가 같이 빠진다. 지난달 기준정보 · 이미 올린 값은 남는다. 총계(TOTAL)와 마지막 남은 파트는 뺄 수 없다."""
+    return await _delete("/overseas/labs/part", {"pk": pk})
+
+
 @mcp.tool()
 async def upsert_common_code(
     group_code: str,

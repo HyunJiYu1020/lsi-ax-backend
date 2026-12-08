@@ -559,6 +559,30 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
         if g("is_active") is not None:
             parts.append("사용" if g("is_active") else "사용 중지(저장된 금액은 남음)")
         return f"해외연구소 비용 계정 '{who}': " + " · ".join(parts or ["변경 없음"])
+    if name == "set_overseas_sheet":
+        sheet = {"cost": "비용", "variance": "증감분석", "vendor": "외주용역비 내역"}.get(g("sheet"), g("sheet"))
+        parts = []
+        if g("sheet_name"):
+            parts.append(f"시트명을 '{g('sheet_name')}'(으)로")
+        if g("is_active") is not None:
+            parts.append("양식에 다시 넣음" if g("is_active") else "사용 안 함(양식 · 업로드 현황에서만 빠지고 올린 값은 남음)")
+        return f"업로드 양식 {sheet} 시트: " + " · ".join(parts or ["변경 없음"]) + " — 다음에 받는 양식부터 반영됩니다."
+    if name == "save_extra_sheet":
+        what = "만듭니다" if g("sheet_id") is None else "고칩니다"
+        cols = " · ".join(g("columns") or [])
+        return f"추가 시트 '{g('sheet_name')}'를 {what} — 머리글: {cols}. 지금 편성 중인 달 양식부터 적용됩니다."
+    if name == "delete_extra_sheet":
+        return f"추가 시트(id {g('sheet_id')})를 지금 편성 중인 달 양식부터 뺍니다. 지난달 양식 · 이미 올린 값은 남습니다."
+    if name == "upsert_form_col":
+        if g("rename_from"):
+            return f"비용 시트 양식 열 '{g('rename_from')}' 이름을 '{g('label')}'(으)로 바꿉니다 — 그 열이 붙는 모든 달 양식에 적용, 이미 올린 값은 옛 이름 열로 남습니다."
+        return f"비용 시트 양식에 '{g('label')}' 열을 맨 뒤에 붙입니다 — 지금 편성 중인 달 양식부터, 모든 비용 · 파트 시트에 붙습니다."
+    if name == "set_form_col_order":
+        return "비용 시트 양식 열 순서를 " + " → ".join(g("labels") or []) + " 로 바꿉니다 — 그 열이 붙는 모든 달 양식에 적용됩니다."
+    if name == "delete_form_col":
+        return f"비용 시트 양식 열 '{g('label')}'을(를) 지금 편성 중인 달 양식부터 뺍니다. 지난달 양식 · 이미 올린 값은 남습니다."
+    if name == "delete_lab_part":
+        return f"파트 {g('pk')}를 지금 편성 중인 달부터 뺍니다 — 양식의 파트 시트와 연구소 목록의 파트가 같이 빠지고, 지난달 · 올린 값은 남습니다."
     if name == "upsert_common_code":
         return f"공통코드 '{g('group_code')}/{g('code')}'를 추가/수정합니다: {g('name')}"
     if name == "delete_common_code":
