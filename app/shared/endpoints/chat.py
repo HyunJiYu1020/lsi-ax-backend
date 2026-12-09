@@ -3,26 +3,20 @@
 읽기 도구(list_*, get_*)는 바로 실행하고, 쓰기 도구(upsert_*, record_*, update_*, delete_*)는
 /chat/confirm으로 사람이 승인해야 실행된다.
 
-공급자는 요청 바디의 provider 필드로 고른다(생략 시 settings.chat_provider)."""
+모델 호출은 app/shared/core/llm_client.py가 맡는다."""
 
-import base64
 import json
 import re
 from typing import Any
 
-# 쓰지 않는 공급자 — 되살릴 때 같이 푼다.
-# import anthropic
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from google import genai
-from google.genai import types as genai_types
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.shared.core import anomaly
+from app.shared.core import anomaly, llm_client
 from app.shared.core.chat_prompts import build_system_prompt, screen_tools
-from app.shared.core.config import settings
 from app.shared.core.guidelines import (
     APPLIES_TO,
     SCOPE_LABELS,
@@ -75,7 +69,6 @@ class PendingTool(BaseModel):
 class ChatRequest(BaseModel):
     messages: list[ChatMessage]
     context: dict[str, Any] = {}
-    provider: str | None = None  # 생략 시 settings.chat_provider
 
 
 class ChatResponse(BaseModel):
@@ -89,14 +82,10 @@ class ConfirmRequest(BaseModel):
     pending: PendingTool
     approved: bool
     context: dict[str, Any] = {}
-    provider: str | None = None
 
 
 class ProviderInfo(BaseModel):
-    default: str
-    # anthropic_available: bool
-    # ollama_available: bool
-    gemini_available: bool
+    available: bool  # 모델 키가 설정돼 있는지
 
 
 # dry_run=true면 저장 없이 미리보기만 돌려주는 도구들. 미리보기는 바로 실행하고 실제 실행만 승인받는다
@@ -719,244 +708,7 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
     return None  # 알 수 없는 도구는 설명 없이 둔다
 
 
-def _tool_result_message(provider: str, tool_use_id: str, text: str, is_error: bool) -> dict[str, Any]:
-    # provider 인자는 공급자를 다시 늘릴 때 분기 자리로 쓴다.
-    # if provider == "ollama":
-    #     return {"role": "tool", "tool_call_id": tool_use_id, "content": text}
-    #
-    # return {
-    #     "role": "user",
-    #     "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": text, "is_error": is_error}],
-    # }
-    #
-    # 이 API는 role="tool"을 안 받아서(400) user role에 function_response part를 담아 보낸다.
-    return {
-        "role": "user",
-        "content": [{"function_response": {"name": tool_use_id, "response": {"result": text, "is_error": is_error}}}],
-    }
-
-
-def _resolve_provider(provider: str | None) -> str:
-    p = provider or settings.chat_provider
-    if p != "gemini":
-        raise HTTPException(status_code=400, detail=f"알 수 없는 provider: {p!r} (지금은 gemini만 가능)")
-    return p
-
-
 async def _run_turn(
-    messages: list[dict[str, Any]],
-    context: dict[str, Any],
-    provider: str | None = None,
-    depth: int = 0,
-    guidelines: str = "",
-    db: Session | None = None,
-) -> ChatResponse:
-    _resolve_provider(provider)
-    # if resolved == "ollama":
-    #     return await _run_turn_ollama(messages, context, depth)
-    # return await _run_turn_anthropic(messages, context, depth)
-    return await _run_turn_gemini(messages, context, depth, guidelines, db)
-
-
-# ---------- 쓰지 않는 공급자 ----------
-# 되살릴 때 같이 풀 곳: config.py의 설정, _tool_result_message · _run_turn의 분기, _resolve_provider의 허용
-# 목록, ProviderInfo · /chat/providers, reason_translate.py의 호출 함수, 프런트 공급자 목록(core.js agProvider).
-# # ---------- Anthropic (Claude API) ----------
-#
-#
-# def _anthropic_client() -> anthropic.AsyncAnthropic:
-#     if not settings.anthropic_api_key:
-#         raise HTTPException(status_code=400, detail="ANTHROPIC_API_KEY가 설정되지 않았습니다. backend/.env에 넣어주세요.")
-#     return anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
-#
-#
-# async def _anthropic_tools() -> list[dict[str, Any]]:
-#     tools = await _mcp_tools()
-#     return [{"name": t.name, "description": t.description or "", "input_schema": t.input_schema} for t in tools]
-#
-#
-# async def _run_turn_anthropic(messages: list[dict[str, Any]], context: dict[str, Any], depth: int = 0) -> ChatResponse:
-#     client = _anthropic_client()
-#     try:
-#         resp = await client.messages.create(
-#             model=settings.anthropic_model,
-#             max_tokens=1024,
-#             system=build_system_prompt(context),
-#             messages=messages,
-#             tools=await _anthropic_tools(),
-#         )
-#     except anthropic.APIStatusError as e:
-#         # Anthropic이 돌려준 에러(크레딧 부족, 키 무효, 레이트리밋 등)를 502로 그대로 노출 —
-#         # 전역 예외 핸들러가 "Internal Server Error"로 뭉개버리면 사용자가 원인을 알 수 없다.
-#         msg = (e.body or {}).get("error", {}).get("message") if isinstance(e.body, dict) else str(e)
-#         raise HTTPException(status_code=502, detail=f"Anthropic API 오류: {msg or e}") from e
-#     messages = messages + [{"role": "assistant", "content": [b.model_dump() for b in resp.content]}]
-#
-#     tool_use = next((b for b in resp.content if b.type == "tool_use"), None)
-#     if tool_use is None:
-#         text = "".join(b.text for b in resp.content if b.type == "text")
-#         return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=text)
-#
-#     if _is_write_tool(tool_use.name):
-#         block_hint = _write_block_hint(tool_use.name, tool_use.input, context)
-#         if block_hint is not None:
-#             if depth >= MAX_TURNS:
-#                 return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=block_hint)
-#             messages = messages + [_tool_result_message("anthropic", tool_use.id, block_hint, True)]
-#             return await _run_turn_anthropic(messages, context, depth + 1)
-#         note = "".join(b.text for b in resp.content if b.type == "text")
-#         return ChatResponse(
-#             messages=[ChatMessage(**m) for m in messages],
-#             reply=note or _default_write_note(tool_use.name, tool_use.input),
-#             pending=PendingTool(
-#                 tool_use_id=tool_use.id, name=tool_use.name, input=tool_use.input,
-#                 destructive=_is_destructive_tool(tool_use.name),
-#             ),
-#         )
-#
-#     if depth >= MAX_TURNS:
-#         text, _ = await _tool_result_text(tool_use.name, tool_use.input, context)
-#         return ChatResponse(
-#             messages=[ChatMessage(**m) for m in messages],
-#             reply="도구 호출이 너무 길어져서 중단했습니다. 마지막 조회 결과: " + text[:500],
-#         )
-#
-#     # 읽기 도구는 사람 확인 없이 바로 실행하고, 결과를 다시 모델에 넣어 다음 턴을 이어간다.
-#     result_text, is_error = await _tool_result_text(tool_use.name, tool_use.input, context)
-#     messages = messages + [_tool_result_message("anthropic", tool_use.id, result_text, is_error)]
-#     return await _run_turn_anthropic(messages, context, depth + 1)
-#
-#
-# # ---------- Ollama (로컬 모델) ----------
-#
-#
-# async def _ollama_tools() -> list[dict[str, Any]]:
-#     tools = await _mcp_tools()
-#     return [
-#         {"type": "function", "function": {"name": t.name, "description": t.description or "", "parameters": t.input_schema}}
-#         for t in tools
-#     ]
-#
-#
-# async def _run_turn_ollama(messages: list[dict[str, Any]], context: dict[str, Any], depth: int = 0) -> ChatResponse:
-#     try:
-#         async with httpx.AsyncClient(base_url=settings.ollama_base_url, timeout=180.0) as client:
-#             resp = await client.post(
-#                 "/api/chat",
-#                 json={
-#                     "model": settings.ollama_model,
-#                     "stream": False,
-#                     "messages": [{"role": "system", "content": build_system_prompt(context)}] + messages,
-#                     "tools": await _ollama_tools(),
-#                 },
-#             )
-#             resp.raise_for_status()
-#             data = resp.json()
-#     except httpx.ConnectError as e:
-#         raise HTTPException(
-#             status_code=502, detail="Ollama 서버에 연결할 수 없습니다. `ollama serve`가 떠 있는지 확인하세요."
-#         ) from e
-#     except httpx.HTTPStatusError as e:
-#         raise HTTPException(status_code=502, detail=f"Ollama 오류: {e.response.text}") from e
-#
-#     msg = data.get("message", {})
-#     tool_calls = msg.get("tool_calls") or []
-#     assistant_entry: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
-#     if tool_calls:
-#         assistant_entry["tool_calls"] = tool_calls
-#     messages = messages + [assistant_entry]
-#
-#     if not tool_calls:
-#         return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=msg.get("content") or "")
-#
-#     # Anthropic 경로와 동일하게, 한 턴엔 첫 번째 도구 호출만 처리한다.
-#     call = tool_calls[0]
-#     name = call["function"]["name"]
-#     args = call["function"]["arguments"]
-#     call_id = call.get("id") or name
-#
-#     if _is_write_tool(name):
-#         block_hint = _write_block_hint(name, args, context, db) if db is not None else None
-#         if block_hint is not None:
-#             if depth >= MAX_TURNS:
-#                 return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=block_hint)
-#             messages = messages + [_tool_result_message("ollama", call_id, block_hint, True)]
-#             return await _run_turn_ollama(messages, context, depth + 1)
-#         return ChatResponse(
-#             messages=[ChatMessage(**m) for m in messages],
-#             reply=msg.get("content") or _default_write_note(name, args),
-#             pending=PendingTool(
-#                 tool_use_id=call_id, name=name, input=args, destructive=_is_destructive_tool(name)
-#             ),
-#         )
-#
-#     if depth >= MAX_TURNS:
-#         text, _ = await _tool_result_text(name, args, context)
-#         return ChatResponse(
-#             messages=[ChatMessage(**m) for m in messages],
-#             reply="도구 호출이 너무 길어져서 중단했습니다. 마지막 조회 결과: " + text[:500],
-#         )
-#
-#     result_text, is_error = await _tool_result_text(name, args, context)
-#     messages = messages + [_tool_result_message("ollama", call_id, result_text, is_error)]
-#     return await _run_turn_ollama(messages, context, depth + 1)
-#
-#
-# ---------- 모델 호출 ----------
-# messages는 JSON으로 왕복하므로 part를 작은 dict로 펼쳐 담고, 호출 직전에만 Content/Part로 다시 조립한다.
-
-
-def _gemini_client() -> genai.Client:
-    if not settings.gemini_api_key:
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY가 설정되지 않았습니다. backend/.env에 넣어주세요.")
-    return genai.Client(api_key=settings.gemini_api_key)
-
-
-async def _gemini_tool(context: dict[str, Any]) -> genai_types.Tool:
-    tools = await _screen_mcp_tools(context)
-    return genai_types.Tool(
-        function_declarations=[
-            genai_types.FunctionDeclaration(name=t.name, description=t.description or "", parameters_json_schema=t.input_schema)
-            for t in tools
-        ]
-    )
-
-
-def _gemini_part_to_dict(part: genai_types.Part) -> dict[str, Any]:
-    # thought_signature는 다음 턴에 function_call part와 같이 돌려주지 않으면 400이 난다.
-    sig = base64.b64encode(part.thought_signature).decode() if part.thought_signature else None
-    if part.function_call is not None:
-        d: dict[str, Any] = {"function_call": {"name": part.function_call.name, "args": dict(part.function_call.args or {})}}
-    elif part.function_response is not None:
-        d = {"function_response": {"name": part.function_response.name, "response": part.function_response.response}}
-    else:
-        d = {"text": part.text or ""}
-    if sig:
-        d["thought_signature"] = sig
-    return d
-
-
-def _dict_to_gemini_part(d: dict[str, Any]) -> genai_types.Part:
-    kwargs: dict[str, Any] = {}
-    if d.get("thought_signature"):
-        kwargs["thought_signature"] = base64.b64decode(d["thought_signature"])
-    if "function_call" in d:
-        return genai_types.Part(function_call=genai_types.FunctionCall(**d["function_call"]), **kwargs)
-    if "function_response" in d:
-        return genai_types.Part(function_response=genai_types.FunctionResponse(**d["function_response"]), **kwargs)
-    return genai_types.Part(text=d.get("text", ""), **kwargs)
-
-
-def _messages_to_gemini_contents(messages: list[dict[str, Any]]) -> list[genai_types.Content]:
-    out = []
-    for m in messages:
-        content = m["content"]
-        parts = content if isinstance(content, list) else [{"text": content}]
-        out.append(genai_types.Content(role=m["role"], parts=[_dict_to_gemini_part(p) for p in parts]))
-    return out
-
-
-async def _run_turn_gemini(
     messages: list[dict[str, Any]],
     context: dict[str, Any],
     depth: int = 0,
@@ -964,61 +716,42 @@ async def _run_turn_gemini(
     # 쓰기 전 검사용 DB 세션. 직접 열지 않고 받아 쓴다(요청 트랜잭션 안에서 읽어야 한다).
     db: Session | None = None,
 ) -> ChatResponse:
-    client = _gemini_client()
-    try:
-        resp = await client.aio.models.generate_content(
-            model=settings.gemini_model,
-            contents=_messages_to_gemini_contents(messages),
-            config=genai_types.GenerateContentConfig(
-            system_instruction=build_system_prompt(context, guidelines),
-                tools=[await _gemini_tool(context)],
-                automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(disable=True),
-                thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
-                max_output_tokens=1024,
-            ),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Gemini API 오류: {e}") from e
+    turn = await llm_client.chat_turn(
+        messages, build_system_prompt(context, guidelines), await _screen_mcp_tools(context)
+    )
+    messages = messages + [turn.message]
 
-    parts = resp.candidates[0].content.parts or []
-    messages = messages + [{"role": "model", "content": [_gemini_part_to_dict(p) for p in parts]}]
-
-    fn_call = next((p.function_call for p in parts if p.function_call is not None), None)
-    if fn_call is None:
-        # thought=True part는 내부 추론이라 답변에서 뺀다.
-        text = "".join(p.text for p in parts if p.text and not p.thought)
+    if turn.call is None:
+        text = turn.text
         if not text.strip():
             # 빈 응답을 그대로 돌려주면 아무 반응이 없는 것처럼 보여서 재시도 문구를 준다.
             text = "모델이 빈 응답을 반환했습니다(일시적인 과부하일 수 있습니다). 다시 시도해 주세요."
         return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=text)
 
-    name, args = fn_call.name, dict(fn_call.args or {})
+    call_id, name, args = turn.call
     off_screen = _off_screen_hint(name, context)
     if off_screen is not None:
         if depth >= MAX_TURNS:
             return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=off_screen)
-        messages = messages + [_tool_result_message("gemini", name, off_screen, True)]
-        return await _run_turn_gemini(messages, context, depth + 1, guidelines, db)
+        messages = messages + [llm_client.tool_result_message(call_id, off_screen, True)]
+        return await _run_turn(messages, context, depth + 1, guidelines, db)
     if _is_write_tool(name, args):
         block_hint = _write_block_hint(name, args, context, db) if db is not None else None
         if block_hint is not None:
             if depth >= MAX_TURNS:
                 return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=block_hint)
-            messages = messages + [_tool_result_message("gemini", name, block_hint, True)]
-            return await _run_turn_gemini(messages, context, depth + 1, guidelines, db)
-        note = "".join(p.text for p in parts if p.text and not p.thought)
+            messages = messages + [llm_client.tool_result_message(call_id, block_hint, True)]
+            return await _run_turn(messages, context, depth + 1, guidelines, db)
         return ChatResponse(
             messages=[ChatMessage(**m) for m in messages],
             reply=(
                 _anomaly_write_note(name, args, db)
                 or _guideline_write_note(name, args, db)
-                or note
+                or turn.text
                 or _default_write_note(name, args)
             ),
             pending=PendingTool(
-                tool_use_id=name, name=name, input=args, destructive=_is_destructive_tool(name)
+                tool_use_id=call_id, name=name, input=args, destructive=_is_destructive_tool(name)
             ),
         )
 
@@ -1030,8 +763,8 @@ async def _run_turn_gemini(
         )
 
     result_text, is_error = await _tool_result_text(name, args, context)
-    messages = messages + [_tool_result_message("gemini", name, result_text, is_error)]
-    return await _run_turn_gemini(messages, context, depth + 1, guidelines, db)
+    messages = messages + [llm_client.tool_result_message(call_id, result_text, is_error)]
+    return await _run_turn(messages, context, depth + 1, guidelines, db)
 
 
 # ---------- 엔드포인트 ----------
@@ -1039,13 +772,7 @@ async def _run_turn_gemini(
 
 @router.get("/chat/providers", response_model=ProviderInfo)
 async def chat_providers() -> ProviderInfo:
-    # 쓰지 않는 공급자의 서버 확인 왕복은 하지 않는다(화면을 열 때마다 타임아웃을 걸 이유가 없다).
-    return ProviderInfo(
-        default=settings.chat_provider,
-        # anthropic_available=bool(settings.anthropic_api_key),
-        # ollama_available=ollama_available,
-        gemini_available=bool(settings.gemini_api_key),
-    )
+    return ProviderInfo(available=llm_client.is_configured())
 
 
 def _chat_guidelines(context: dict[str, Any], db: Session) -> str:
@@ -1058,21 +785,16 @@ def _chat_guidelines(context: dict[str, Any], db: Session) -> str:
 @router.post("/chat", response_model=ChatResponse)
 async def chat(body: ChatRequest, db: Session = Depends(get_db)) -> ChatResponse:
     messages = [m.model_dump() for m in body.messages]
-    return await _run_turn(
-        messages, body.context, body.provider, guidelines=_chat_guidelines(body.context, db), db=db
-    )
+    return await _run_turn(messages, body.context, guidelines=_chat_guidelines(body.context, db), db=db)
 
 
 @router.post("/chat/confirm", response_model=ChatResponse)
 async def chat_confirm(body: ConfirmRequest, db: Session = Depends(get_db)) -> ChatResponse:
-    provider = _resolve_provider(body.provider)
     messages = [m.model_dump() for m in body.messages]
     if body.approved:
         result_text, is_error = await _tool_result_text(body.pending.name, body.pending.input, body.context)
     else:
         result_text, is_error = "사용자가 이 작업을 취소했습니다.", True
-    messages = messages + [_tool_result_message(provider, body.pending.tool_use_id, result_text, is_error)]
+    messages = messages + [llm_client.tool_result_message(body.pending.tool_use_id, result_text, is_error)]
     # 지침을 승인 직후에 다시 읽는다 — 방금 승인한 지침이 바로 이 답변부터 걸려야 한다.
-    return await _run_turn(
-        messages, body.context, provider, guidelines=_chat_guidelines(body.context, db), db=db
-    )
+    return await _run_turn(messages, body.context, guidelines=_chat_guidelines(body.context, db), db=db)

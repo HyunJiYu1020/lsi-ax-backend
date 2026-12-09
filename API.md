@@ -527,8 +527,7 @@ upsert한다(화면은 `/cost-entries/batch`를 부르지 않는다 — 위 참�
 
 ## POST /overseas/reason-translate
 
-연구소가 영문으로 써 보낸 증감사유를 보고용 한국어로 옮긴다. 번역은 챗봇과 같은 공급자
-(`settings.chat_provider`)를 쓰고, 프롬프트와 용어표는
+연구소가 영문으로 써 보낸 증감사유를 보고용 한국어로 옮긴다. 번역은 챗봇과 같은 모델(`app/shared/core/llm_client.py`)을 쓰고, 프롬프트와 용어표는
 `app/shared/core/reason_translate.py`에 있다. 그 프롬프트는 원래 프런트 목업(`core.js`의 `OV_KO` 사전 +
 `ovTrRule` 정규식)이 하던 번역 모양을 규칙으로 옮긴 것이다 — 보고용 명사형 간결체, 금액은 원문
 표기 유지(`$449K`), 여러 사유는 `① ② ③`, Increase/Decrease 방향 보존.
@@ -536,10 +535,9 @@ upsert한다(화면은 `/cost-entries/batch`를 부르지 않는다 — 위 참�
 ```
 POST /overseas/reason-translate
 { "texts": ["higher basic salary from new hires", ...],  // 최대 40건
-  "provider": null,      // 생략 시 settings.chat_provider
   "refresh": false }     // true면 저장된 번역을 무시하고 다시 번역해 덮어쓴다
-→ { "items": [{ "source": "...", "ko": "신규 채용에 따른 기본급 증가", "engine": "공급자:모델", "cached": false }],
-    "provider": "공급자", "translated": 1, "cached": 0, "failed": 0, "error": "" }
+→ { "items": [{ "source": "...", "ko": "신규 채용에 따른 기본급 증가", "engine": "", "cached": false }],
+    "provider": "", "translated": 1, "cached": 0, "failed": 0, "error": "" }
 ```
 
 - **같은 원문은 한 번만 번역한다**: 정규화(연속 공백 1칸)한 원문의 SHA-256을 키로

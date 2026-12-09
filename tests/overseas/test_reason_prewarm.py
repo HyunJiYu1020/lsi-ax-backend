@@ -122,14 +122,14 @@ def test_llm_failure_does_not_block_upload(db, monkeypatch):
     from fastapi import HTTPException
 
     async def boom(texts, provider=None, guidelines=""):
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY가 설정되지 않았습니다.")
+        raise HTTPException(status_code=400, detail="API 키가 설정되지 않았습니다.")
 
     monkeypatch.setattr(rr, "translate_batch", boom)
     out = _save(db, _rows())
 
     assert out["status"] == "ok" and out["saved"] == 1
     assert out["translated"]["translated"] == 0
-    assert "GEMINI_API_KEY" in out["translated"]["error"]
+    assert "API 키" in out["translated"]["error"]
     assert _cached(db, EN1) is None
 
 

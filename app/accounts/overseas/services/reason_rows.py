@@ -19,7 +19,7 @@ from app.accounts.overseas.services.labs import ACCOUNT_KEY
 from app.accounts.overseas.services.variance import cache_translation
 from app.accounts.overseas.services.versions import row_version_key
 from app.shared.core.guidelines import guide_fingerprint, guidelines_text
-from app.shared.core.reason_translate import engine_label, normalize, resolve_provider, translate_batch
+from app.shared.core.reason_translate import normalize, translate_batch
 from app.shared.core.values import source_hash
 from app.shared.models.generic import TextTranslation
 
@@ -143,16 +143,14 @@ async def prewarm_reason_translations(db: Session, rows: list[ReasonRow], provid
     if not todo:
         return out
 
-    # provider를 먼저 확정한다 — engine_label은 확정된 공급자 이름만 받는다(None이면 KeyError).
     try:
-        prov = resolve_provider(provider)
-        result = await translate_batch(todo, prov, guidelines=guidelines_text(db, ACCOUNT_KEY, "translate"))
+        result = await translate_batch(todo, provider, guidelines=guidelines_text(db, ACCOUNT_KEY, "translate"))
     except HTTPException as e:
         # 번역만 못 하고 업로드는 그대로 끝낸다. 조회 때 다시 시도한다.
         out["error"] = str(e.detail)
         return out
 
-    label = engine_label(prov)
+    label = ""
     for text, ko in zip(todo, result):
         if not ko:
             continue

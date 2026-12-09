@@ -16,9 +16,7 @@ from app.shared.core import row_match
 from app.shared.core.reason_translate import (
     MAX_LEN,
     MAX_TEXTS,
-    engine_label,
     normalize,
-    resolve_provider,
     summarize_reasons,
 )
 from app.accounts.overseas.endpoints.scenario_pick import scenario_pick
@@ -971,7 +969,7 @@ async def summarize_reason_rows(body: ReasonSummaryIn) -> ReasonSummaryResult:
             f"한 번에 요약할 수 있는 회신은 {MAX_TEXTS}건까지입니다 (요청 {len(items)}건). 기간이나 연구소를 좁혀주세요.",
         )
 
-    provider = resolve_provider(body.provider)
+    provider = body.provider
     lines: list[str] = []
     error = ""
     try:
@@ -980,7 +978,7 @@ async def summarize_reason_rows(body: ReasonSummaryIn) -> ReasonSummaryResult:
         error = str(e.detail)
     if too_long:
         error = (error + " " if error else "") + f"{too_long}건은 원문이 {MAX_LEN}자를 넘어 요약에서 뺐습니다."
-    return ReasonSummaryResult(lines=lines, count=len(items), engine=engine_label(provider), error=error)
+    return ReasonSummaryResult(lines=lines, count=len(items), engine="", error=error)
 
 
 @router.get("/overseas/reason-translations", response_model=list[ReasonTranslateItem])

@@ -523,7 +523,7 @@ class ReasonTranslateIn(BaseModel):
     서버가 정규화·중복 제거해서 LLM에는 한 번만 묻는다."""
 
     texts: list[str]
-    provider: str | None = None  # 생략 시 settings.chat_provider
+    provider: str | None = None
     # True면 캐시(text_translations)를 무시하고 다시 번역한다. 기본은 캐시 우선(같은 원문은 같은 번역).
     refresh: bool = False
 

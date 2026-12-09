@@ -23,9 +23,7 @@ from app.accounts.overseas.services.labs import ACCOUNT_KEY, LabView, all_labs, 
 from app.shared.core.reason_translate import (
     MAX_LEN,
     draft_reason,
-    engine_label,
     normalize,
-    resolve_provider,
     translate_batch,
 )
 from app.db.session import get_db
@@ -367,8 +365,8 @@ async def make_variance_reason_draft(
         raise HTTPException(400, "source_text(회신 원문)가 비어 있다.")
     if len(source) > MAX_LEN:
         raise HTTPException(400, f"회신 원문이 너무 길다({len(source)}자) — {MAX_LEN}자 이하로 줄여라.")
-    provider = resolve_provider(body.provider)
-    engine = engine_label(provider)
+    provider = body.provider
+    engine = ""
 
     guide = guidelines_text(db, ACCOUNT_KEY, "translate")
     gh = guide_fingerprint(db, ACCOUNT_KEY, "translate")

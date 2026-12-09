@@ -41,7 +41,7 @@ def test_summarizes_what_the_screen_sent(fake_llm):
 
     assert r.lines == ["기본급 · 전실행 대비: 요약", "출장비 · 전실행 대비: 요약"]
     assert r.count == 2  # "회신 2건을 요약했습니다"를 화면이 밝힐 수 있어야 한다
-    assert r.engine and r.error == ""
+    assert r.error == ""
     items, scope = fake_llm[0]
     assert scope == "SARC · 연간"  # 무엇을 본 요약인지 모델에게도 알려준다
     assert items[0][0] == "기본급 · 전실행 대비"

@@ -75,9 +75,7 @@ from app.accounts.overseas.services.versions import (
 from app.shared.core.reason_translate import (
     MAX_LEN,
     draft_reason,
-    engine_label,
     normalize,
-    resolve_provider,
     translate_batch,
 )
 from app.db.session import get_db

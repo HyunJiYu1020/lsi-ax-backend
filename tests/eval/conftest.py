@@ -39,6 +39,6 @@ def run_llm():
                 if attempt < retries:
                     time.sleep(RETRY_WAIT_SECONDS)
                     continue
-                pytest.skip(f"Gemini 한도/과부하로 판정하지 못했다: {detail[:200]}")
+                pytest.skip(f"모델 한도/과부하로 판정하지 못했다: {detail[:200]}")
 
     return run

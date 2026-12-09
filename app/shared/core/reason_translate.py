@@ -5,16 +5,8 @@
 
 import json
 import re
-from typing import Any
 
-# 쓰지 않는 공급자 — 되살릴 때 같이 푼다.
-# import anthropic
-import httpx
-from fastapi import HTTPException
-from google import genai
-from google.genai import types as genai_types
-
-from app.shared.core.config import settings
+from app.shared.core import llm_client
 
 # 한 번에 번역할 문장 수 상한. 한꺼번에 다 보내면 응답이 토큰 한도에 걸려 잘린다.
 MAX_TEXTS = 40
@@ -122,97 +114,17 @@ def _parse(raw: str, count: int) -> list[str | None]:
     return out
 
 
-def resolve_provider(provider: str | None) -> str:
-    p = provider or settings.chat_provider
-    if p != "gemini":
-        raise HTTPException(status_code=400, detail=f"알 수 없는 provider: {p!r} (지금은 gemini만 가능)")
-    return p
-
-
-def engine_label(provider: str) -> str:
-    """어느 모델이 번역했는지 행마다 남긴다 — 특정 모델이 낸 번역만 골라 다시 돌릴 때 필요하다."""
-    model = {
-        # "anthropic": settings.anthropic_model,
-        "gemini": settings.gemini_model,
-        # "ollama": settings.ollama_model,
-    }[provider]
-    return f"{provider}:{model}"[:40]
-
-
-# 쓰지 않는 공급자 호출(되살릴 때 푼다).
-# async def _call_anthropic(prompt: str) -> str:
-#     if not settings.anthropic_api_key:
-#         raise HTTPException(status_code=400, detail="ANTHROPIC_API_KEY가 설정되지 않았습니다. backend/.env에 넣어주세요.")
-#     client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
-#     try:
-#         resp = await client.messages.create(
-#             model=settings.anthropic_model,
-#             max_tokens=4096,
-#             messages=[{"role": "user", "content": prompt}],
-#         )
-#     except anthropic.APIStatusError as e:
-#         msg = (e.body or {}).get("error", {}).get("message") if isinstance(e.body, dict) else str(e)
-#         raise HTTPException(status_code=502, detail=f"Anthropic API 오류: {msg or e}") from e
-#     return "".join(b.text for b in resp.content if b.type == "text")
-#
-#
-async def _call_gemini(prompt: str) -> str:
-    if not settings.gemini_api_key:
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY가 설정되지 않았습니다. backend/.env에 넣어주세요.")
-    client = genai.Client(api_key=settings.gemini_api_key)
-    try:
-        resp = await client.aio.models.generate_content(
-            model=settings.gemini_model,
-            contents=prompt,
-            config=genai_types.GenerateContentConfig(
-                response_mime_type="application/json",
-                thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
-                max_output_tokens=4096,
-            ),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Gemini API 오류: {e}") from e
-    parts = (resp.candidates[0].content.parts if resp.candidates else None) or []
-    return "".join(p.text for p in parts if p.text and not p.thought)
-
-
-# 쓰지 않는 공급자 호출(되살릴 때 푼다).
-# async def _call_ollama(prompt: str) -> str:
-#     try:
-#         async with httpx.AsyncClient(base_url=settings.ollama_base_url, timeout=180.0) as client:
-#             resp = await client.post(
-#                 "/api/chat",
-#                 json={
-#                     "model": settings.ollama_model,
-#                     "stream": False,
-#                     "messages": [{"role": "user", "content": prompt}],
-#                 },
-#             )
-#             resp.raise_for_status()
-#             data: dict[str, Any] = resp.json()
-#     except httpx.ConnectError as e:
-#         raise HTTPException(
-#             status_code=502, detail="Ollama 서버에 연결할 수 없습니다. `ollama serve`가 떠 있는지 확인하세요."
-#         ) from e
-#     except httpx.HTTPStatusError as e:
-#         raise HTTPException(status_code=502, detail=f"Ollama 오류: {e.response.text}") from e
-#     return (data.get("message") or {}).get("content") or ""
-#
-#
 async def translate_batch(
     texts: list[str], provider: str | None = None, guidelines: str = ""
 ) -> list[str | None]:
     """정규화된 원문 리스트 → 같은 순서의 번역문 리스트(번역 못 한 건은 None).
 
-    공급자 오류는 HTTPException으로 올려보낸다(원인이 보여야 담당자가 손쓴다). guidelines는
+    모델 오류는 HTTPException으로 올려보낸다(원인이 보여야 담당자가 손쓴다). guidelines는
     호출부가 DB에서 읽어 넘기는 번역 지침이다."""
     if not texts:
         return []
-    p = resolve_provider(provider)
     prompt = _prompt(texts, guidelines)
-    raw = await _call_gemini(prompt)
+    raw = await llm_client.complete_text(prompt)
     return _parse(raw, len(texts))
 
 
@@ -311,9 +223,8 @@ async def draft_reason(
     guidelines·examples(작성 지침 · 지난 수정 사례)는 호출부가 DB에서 읽어 넘긴다."""
     if not (source_ko or source_text):
         return None
-    p = resolve_provider(provider)
     prompt = _draft_prompt(source_ko, source_text, diff, diff_pct, guidelines, examples)
-    raw = await _call_gemini(prompt)
+    raw = await llm_client.complete_text(prompt)
     return _parse_draft(raw)
 
 
@@ -370,7 +281,6 @@ async def summarize_reasons(
     items = [(normalize(label), normalize(text)) for label, text in items if normalize(text)]
     if not items:
         return []
-    p = resolve_provider(provider)
     prompt = _summary_prompt(items, scope_label)
-    raw = await _call_gemini(prompt)
+    raw = await llm_client.complete_text(prompt)
     return _parse_summary(raw)
