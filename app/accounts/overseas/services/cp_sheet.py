@@ -84,6 +84,8 @@ def calc_sheet(sheet: CpSheet, mode: CalcMode = "check", changed: str | None = N
         out.file_totals = None
         out.file_rate_totals = None
     out.warns = _warns(out)
+    if out.check:
+        out.check.grade_ok = not any(w.kind == "fix" and w.cell.startswith("row|") for w in out.warns)
     out.formulas = _formulas(out)
     return out
 
@@ -341,8 +343,7 @@ def _file_order(rows: list[OverseasCpRow]) -> list[OverseasCpRow]:
 def read_sheet(db: Session, year: int, as_of: int | None = None) -> CpSheetOut:
     """그 달(as_of, YYYYMM)에 저장돼 있던 표 3개 — 그 달 이하 가장 최근 세트. 안 주면 지금 편성 기준월.
 
-    지금 편성 기준월이 아니면 read_only(조회 전용)다 — 지난 달 계약을 고치면 이미 마감 · 보고한 달의
-    분기 정산액이 소급해서 바뀐다."""
+    지금 편성 기준월이 아니면 read_only다 — 지난 달을 고치면 보고한 분기 정산액이 소급해서 바뀐다."""
     year_key = f"{int(year):04d}"
     cur = current_basis_yyyymm(db)
     ym = to_yyyymm(as_of) or cur
@@ -369,8 +370,9 @@ def read_sheet(db: Session, year: int, as_of: int | None = None) -> CpSheetOut:
         out.uploaded_at = uploaded.strftime("%Y.%m.%d %H:%M") if uploaded else ""
         out.note = f"{ym_label(ym)}에 저장돼 있던 {year}년 CP 계약({ym_label(set_ym)}부터 적용된 값)."
     out.as_of = ym
-    # 연도 칩 — 조회 달의 연도는 계약이 없어도 늘 나온다(그 해 계약을 올릴 자리).
-    out.years = sorted({f"{ym // 100:04d}", *contract_years_at(db, ym)})
+    # 연도 칩 — 조회 달의 연도(계약이 없어도 늘)와 그 뒤 연도만. 지난 해는 칩에서 빠진다.
+    this_year = f"{ym // 100:04d}"
+    out.years = sorted({this_year, *(y for y in contract_years_at(db, ym) if y >= this_year)})
     out.current_yyyymm = cur
     out.read_only = ym != cur
     if out.read_only:

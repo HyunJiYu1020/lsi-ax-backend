@@ -128,15 +128,15 @@ def test_diff_and_fx_split_are_consistent(db, base_version):
     assert checked > 100, f"검사한 칸이 {checked}개뿐이다 — 데이터가 비었는지 확인할 것"
 
 
-def test_all_17_periods_are_computed(db):
-    """17기간(12개월 · 4분기 · 연간)이 모두 나온다.
+def test_all_19_periods_are_computed(db):
+    """19기간(12개월 · 4분기 · 2반기 · 연간)이 모두 나온다. 반기는 계정별 상세 표에만 쓴다.
 
     기간을 다 내려줘야 하는 이유: 분기·연간을 화면이 월 값에서 접어 만들면 인력(평균)과
     비율(분자·분모를 각각 더한 뒤 나눔)이 틀어진다. 서버가 기간마다 따로 계산해서 준다.
     """
     table = _table(db)
-    want = {"y", "q1", "q2", "q3", "q4"} | {f"m{m}" for m in range(1, 13)}
-    assert set(table.periods) == want, "기간 묶음이 17개가 아니다"
+    want = {"y", "q1", "q2", "q3", "q4", "h1", "h2"} | {f"m{m}" for m in range(1, 13)}
+    assert set(table.periods) == want, "기간 묶음이 19개가 아니다"
 
 
 def test_headcount_is_averaged_not_summed(db):
@@ -266,3 +266,24 @@ def test_endpoint_and_table_use_the_same_split(db):
     # 표에는 연구소별 상세를 싣지 않는다(화면이 합계만 쓴다) — 상세는 엔드포인트 쪽에만 있다.
     assert not hasattr(y, "labs"), "표에 안 쓰는 연구소별 상세가 실려 있다"
     assert one.labs, "엔드포인트는 연구소별 상세를 줘야 한다"
+
+
+def test_single_period_endpoint_accepts_half_years(db):
+    """챗봇 get_variance(`/overseas/variance`)도 반기를 받는다 — 화면 계정별 상세에 상·하반기 열이
+    있으니 '상반기 증감 얼마야?'에 답할 수 있어야 한다. 값은 표의 h1과 같고, 금액은 1Q + 2Q다."""
+    from app.accounts.overseas.services.entries import current_basis_month
+    from app.accounts.overseas.services.variance import check_period, compute_variance
+    from fastapi import HTTPException
+
+    t = _table(db)
+    ym = 2026 * 100 + (current_basis_month(db) or 1)
+    h1 = compute_variance(db, ym, "forecast", "prev", "h1", "ALL", None)
+    want = {r.category_key: r for r in t.periods["h1"]}
+    q = [{r.category_key: r for r in t.periods[k]} for k in ("q1", "q2")]
+    for r in h1.rows:
+        assert r.diff == pytest.approx(want[r.category_key].diff, abs=1e-6), f"{r.category_key}: 표와 다르다"
+        if r.unit not in ("hc", "pct"):
+            assert r.diff == pytest.approx(q[0][r.category_key].diff + q[1][r.category_key].diff, abs=1e-3)
+    # 증감사유는 요약 표 기간에만 쓰므로 반기를 받지 않는다.
+    with pytest.raises(HTTPException):
+        check_period("h1")

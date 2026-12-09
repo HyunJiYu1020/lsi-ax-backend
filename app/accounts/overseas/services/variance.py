@@ -1,17 +1,8 @@
 """해외연구소 증감분석 도메인 로직 — 비교 기준 해석 · 증감 표 · 증감사유 · 증감 동인 · 실적 1차/2차.
 
-증감 계산은 증감분석 화면·집계 사전점검·결산이 모두 같은 숫자를 봐야 하는 공용 도메인이다 —
-판정을 두 군데서 따로 하면 같은 상황에서 다른 건수를 보여준다. 가르는 기준은 **@router가 붙은
-라우트 핸들러만 엔드포인트에 남기고 나머지 전부 여기로**다.
-
-이 화면이 지켜야 하는 규칙:
-- 비교 기준은 이름만으로 뜻이 통하지 않는다. "전실행"은 1월 속보에서는 전년 12월 실적이고, 실적
-  버전에서는 같은 달 속보다. 그래서 라벨을 서버가 만들어 내려준다(resolve_bases).
-- 환차는 USD 외 통화 연구소 전부를 현지→$ / $→원으로 가른다. USD 연구소는 현지→$ 단계가 없어
-  fx_local이 0이다 — 통화가 섞인 전체 합계에서도 두 칸의 합이 환차 계와 맞는다.
-- 증감사유는 "회신 원문 → 번역 + AI 초안 → 담당자 수정 → [저장]"이고, [저장] 시점 증감액을 같이
-  박아 둔다. 재업로드로 금액이 바뀌면 사유를 지우지 않고 "재확인 필요"만 켠다.
-- 실적은 1차(ERP 약식, 연구소 총액만)와 2차(PL, 속보와 같은 구성)가 저장소부터 다르다.
+화면·집계 사전점검·결산이 같은 숫자를 봐야 해서 판정은 여기 한 곳에서 한다.
+- 비교 기준 라벨은 서버가 만든다("전실행"의 뜻이 버전마다 다르다).
+- 재업로드로 금액이 바뀌면 사유는 지우지 않고 "재확인 필요"만 켠다.
 """
 
 from datetime import datetime, timezone
@@ -33,6 +24,9 @@ from app.accounts.overseas.cost_groups import (
     resolve_leaves,
 )
 from app.shared.core.periods import PERIOD_IX, month_value, ym_month, ym_year, yyyymm
+
+# 계정별 상세는 17칸에 반기 2칸을 더한 19칸. 공용 PERIOD_IX는 17칸 고정이라 거기엔 넣지 않는다.
+DETAIL_PERIOD_IX: dict[str, tuple[int, ...]] = {**PERIOD_IX, "h1": tuple(range(6)), "h2": tuple(range(6, 12))}
 from app.shared.core.values import n, source_hash
 from app.accounts.overseas.services.entries import (
     entry_months_bulk,
@@ -54,8 +48,7 @@ from app.accounts.overseas.services.labor_split import (
 )
 from app.accounts.overseas.services import reason_draft
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, LabView, all_labs, lab_views
-# 버전·비교 기준 해석은 services/versions.py에 있다 — 집계표·인건비율·인건비 분해가 같은 해석을
-# 쓰는데, 여기 두면 그쪽이 증감분석을 import해야 하고 labor_split과 순환이 된다.
+# 버전·비교 기준 해석은 services/versions.py에 둔다 — 여기 두면 labor_split과 순환 import가 된다.
 from app.accounts.overseas.services.versions import (
     BASE_LABELS,
     VERSION_TYPE_LABELS,
@@ -127,14 +120,11 @@ from app.accounts.overseas.schemas import (
     VarianceRow,
 )
 
-# 쿼리 파라미터로 받고 기본값만 여기 둔다(화면도 이 값을 받아서 표의 경고 표시 기준으로 쓴다).
+# 쿼리 파라미터 기본값(화면도 이 값을 경고 표시 기준으로 쓴다).
 DEFAULT_REASON_THRESHOLD_PCT = 10.0
-# 금액 기준의 기본값은 0(= 금액으로는 안 걸러낸다)이다. 비율만 쓰던 동작을 그대로 두기 위한
-# 값이지, "0원 이상이면 다 본다"는 뜻이 아니다 — 담당자가 "1억 이상만"이라고 말할 때 켜진다.
+# 0 = 금액으로는 거르지 않는다.
 DEFAULT_REASON_THRESHOLD_AMOUNT = 0.0
-# 합계·집계 행은 하위 계정의 합이라 사유를 따로 쓰지 않는다 — 경고 목록에서 뺀다
-# (개발비(매출)에 사유를 쓰라고 하면 담당자는 같은 말을 두 번 쓰게 된다).
-# 보는 달의 계층에서 뽑는다(달마다 다를 수 있다).
+# 합계·집계 행은 하위 계정의 합이라 사유 경고에서 뺀다(같은 사유를 두 번 쓰게 된다).
 GROUP_KEYS = cost_groups.derived_set("VARIANCE_GROUP_KEYS")
 
 
@@ -146,15 +136,19 @@ def _rebuild_group_keys() -> None:
 cost_groups.on_reload(_rebuild_group_keys)
 
 
-def check_period(period: str) -> tuple[int, ...]:
-    ix = PERIOD_IX.get(period)
+def check_period(period: str, half: bool = False) -> tuple[int, ...]:
+    """half=True면 반기(h1 · h2)도 받는다 — 반기는 계정별 상세 표에만 있고 사유 저장은 막는다."""
+    ix = (DETAIL_PERIOD_IX if half else PERIOD_IX).get(period)
     if ix is None:
-        raise HTTPException(400, "period는 y(연간) | q1~q4 | m1~m12만 쓸 수 있다.")
+        raise HTTPException(
+            400, "period는 y(연간) | h1~h2 | q1~q4 | m1~m12만 쓸 수 있다." if half
+            else "period는 y(연간) | q1~q4 | m1~m12만 쓸 수 있다.",
+        )
     return ix
 
 
 def check_stage(stage: str, version_type: str) -> str:
-    """실적만 1차/2차로 갈린다. 속보에 stage를 넣으면 같은 화면 값이 두 군데에 나뉘어 저장되므로 막는다."""
+    """실적만 1차/2차로 갈린다 — 속보에 stage를 넣으면 같은 값이 두 군데 저장되므로 막는다."""
     stage = stage or ""
     if stage not in ("", "first", "second"):
         raise HTTPException(400, "stage는 first(1차) | second(2차) 또는 빈 값(속보)만 쓸 수 있다.")
@@ -179,17 +173,14 @@ def variance_cells(
     base_extras: dict | None = None,
     rates: tuple[dict[str, list[float]], dict[str, list[float]]] | None = None,
 ) -> dict[str, dict[str, float]]:
-    """계정 키 → {cur, base, fx_local, fx_usd, fx_outside} (원). 화면 v3 목업(ovAnaEl)과 같은 식.
+    """계정 키 → {cur, base, fx_local, fx_usd, fx_outside} (원).
 
     환차 분해(현지통화 연구소) — **$→원을 먼저 뗀다**(보고 기준과 같은 순서):
-      현지금액 L = K$ × (현지/$)
-      ① $→원 환차  = $당월 (= L당월 ÷ 현지환율당월) × (원/$당월 − 원/$비교)
+      ① $→원 환차  = $당월 × (원/$당월 − 원/$비교)
       ② 현지→$ 환차 = (L당월 ÷ 현지환율당월 − L당월 ÷ 현지환율비교) × 원/$비교
       환차外       = (L당월 − L비교) ÷ 현지환율비교 × 원/$비교
-    그래서 증감 − ① = ($당월 − $비교) × 원/$비교 = 화면의 **환차外**(fx_outside_usd_basis)이다 — 현지→$ 효과가
-    들어 있는 환차外다(= ② + 환차外). 순서를 바꾸면(현지→$를 먼저 떼면) 이 값이 $ 증감과 맞지 않는다.
-    USD 연구소는 ②가 없어 fx_local = 0이고, 환차는 $당월 × (원/$당월 − 원/$비교) 하나뿐이다.
-    통화가 섞여 있어도 두 칸을 각각 더하면 합이 환차 계와 맞는다 — 그래서 전체 연구소로 봐도 된다.
+    증감 − ① = 환차外 ($→원화 기준) = ② + 환차外. 순서를 바꾸면 이 값이 $ 증감과 맞지 않는다.
+    USD 연구소는 ②가 없어 fx_local = 0이다.
     """
     local_curs = {
         labs[pk].currency for pk in pks if labs[pk].currency and labs[pk].currency != "USD"
@@ -202,12 +193,9 @@ def variance_cells(
     cur_extras = cur_extras or {}
     base_extras = base_extras or {}
 
-    # 화면이 그리는 행 전부를 계산한다 — 참고 행(IT 관련 비용 · 외주용역비 7개)까지.
-    # VARIANCE_ROWS(38행)만 돌면 그 7개가 빠지고, 증감분석 화면은 집계표와 같은 45행을 그리므로
-    # 화면이 서버 값을 쓸 때 그 줄이 빈칸으로 남는다. 두 표가 같은 행 목록을 쓰는 게 맞다.
+    # 집계표와 같은 45행(참고 행 포함)을 계산한다 — VARIANCE_ROWS만 돌면 참고 행이 빈칸이 된다.
     leaves = {key: resolve_leaves(key) for key, _, _, _ in AGGREGATE_ROWS if key != "pct"}
-    # 집계표(agg_months)가 추가 행을 그 행이 얹힌 집계에 더한다 — 여기서도 같이 더해야
-    # 같은 화면의 위(연구소별 요약)와 아래(계정별 상세)가 같은 숫자를 보여준다.
+    # 추가 행도 얹힌 집계에 더한다 — 집계표와 같은 숫자를 보여야 한다.
     trees = {key: group_tree(key) for key in leaves}
     out = {key: {"cur": 0.0, "base": 0.0, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": 0.0} for key in leaves}
 
@@ -223,11 +211,11 @@ def variance_cells(
                 uc = sum(n(month_value(cats_cur, leaf, j)) for leaf in keys)
                 ub = sum(n(month_value(cats_base, leaf, j)) for leaf in keys)
                 if key == "hc":
-                    # 인력은 금액이 아니라 명(月 평균)이다 — 환율을 곱하지 않고 기간 평균을 낸다.
+                    # 인력은 명(月 평균)이다 — 환율을 곱하지 않고 기간 평균을 낸다.
                     cell["cur"] += uc / len(ix)
                     cell["base"] += ub / len(ix)
                     continue
-                # 인력(hc)은 위에서 빠진 뒤다 — 추가 행은 금액 행에만 더한다.
+                # 추가 행은 금액 행에만 더한다.
                 uc += extra_total(ex_cur, tree, j)
                 ub += extra_total(ex_base, tree, j)
                 a = fx_amounts(uc, ub, lc, j, rate_cur, rate_base)
@@ -239,17 +227,14 @@ def variance_cells(
 def fx_amounts(
     uc: float, ub: float, lc: str | None, j: int, rate_cur: dict, rate_base: dict
 ) -> dict[str, float]:
-    """$ 금액 두 쪽(당월 uc · 비교 기준 ub)을 원화 금액과 환차 분해로 바꾼다. 식은 variance_cells
-    docstring의 ①②③ 그대로다.
+    """$ 금액(당월 uc · 비교 ub)을 원화 금액과 환차 분해로 바꾼다(식은 variance_cells 참고).
 
-    고정 계정(variance_cells)과 추가 행(extra_variance_rows)이 **같은 함수**를 써야 두 숫자가
-    어긋나지 않는다 — 추가 행 금액은 고정 계정 합계에 이미 녹아 있으므로, 분해 규칙이 갈리면
-    "합계의 환차"와 "그 합계를 이루는 행들의 환차 합"이 달라진다.
+    고정 계정과 추가 행이 같은 함수를 써야 합계의 환차와 행별 환차 합이 맞는다.
     """
     rc, rb = rate_cur["USD"][j], rate_base["USD"][j]
     lrc = rate_cur.get(lc, [0.0] * 12)[j] if lc else 0.0
     lrb = rate_base.get(lc, [0.0] * 12)[j] if lc else 0.0
-    # 저장값이 $라 환율만 곱하면 원화다(업로드가 K$ 셀을 ×1000해서 $로 담는다).
+    # 저장값이 $라 환율만 곱하면 원화다.
     out = {"cur": uc * rc, "base": ub * rb, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": 0.0}
     if lc and lrc > 0 and lrb > 0:
         local_cur = uc * lrc
@@ -264,34 +249,22 @@ def fx_amounts(
 
 
 def to_dollar(local_amount: float, local_rate: float) -> float:
-    """현지통화 금액 → $. 현지 환율(현지통화/$)이 없으면 0으로 둔다 — 환율을 모르는 채 1:1로
-    넘기면 ILS 금액이 $ 금액으로 들어가 틀린 숫자가 화면에 뜬다.
-
-    비용 데이터가 전부 $ 단위라 1차 환산 결과도 거기에 맞춰야 2차와 더하거나 비교할 수 있다.
-    local_amount는 현지통화의 1단위(ILS 1, INR 1)로 저장한다."""
+    """현지통화 금액 → $. 환율이 없으면 0 — 1:1로 넘기면 현지 금액이 $ 금액으로 들어간다."""
     return (local_amount / local_rate) if local_rate > 0 else 0.0
 
 
 def pct_of(cur: float, base: float) -> float | None:
-    """증감률. 기준이 0이면 비율을 낼 수 없다 — 0%가 아니라 null이다(무한대를 0으로 적으면 '변동
-    없음'으로 읽힌다)."""
+    """증감률. 기준이 0이면 null — 0%로 적으면 '변동 없음'으로 읽힌다."""
     return ((cur - base) / base) * 100 if base else None
 
 
 def variance_rows(cells: dict[str, dict[str, float]]) -> list[VarianceRow]:
-    """계정 행 목록. 집계표와 같은 45행을 쓴다(AGGREGATE_ROWS) — 두 화면이 같은 계정 트리를
-    그리므로 행 목록이 갈리면 한쪽에만 있는 줄이 생긴다. memo(참고 행)는 개발비 합계에 들어가지
-    않는다는 표시이고, 증감분석에서도 같은 뜻이다."""
+    """계정 행 목록. 집계표와 같은 45행(AGGREGATE_ROWS)이다. memo = 개발비 합계에 안 들어가는 참고 행."""
     rows: list[VarianceRow] = []
     for key, level, unit, memo in AGGREGATE_ROWS:
         if unit == "pct":
-            # (%) 행은 금액이 아니라 MARK UP 비율이다. 두 버전의 비율을 각각 내고 그 차이를 %p로
-            # 보여주므로 환차를 가를 대상이 아니다.
-            #
-            # 분모는 **개발비(매출)=tot**이다(개발비 A가 아니다). 근거는 화면이 사용자에게 적어
-            # 주는 문장이다 — "합계 화면은 MARK UP ÷ 개발비(매출) 계산값"(core.js 집계표 안내).
-            # 집계표(aggregate.pl_rows)도 tot을 쓴다. 여기만 A를 쓰면 MARK UP이 0이 아닌
-            # 데이터에서 챗봇이 화면과 다른 %를 말한다.
+            # (%) 행은 MARK UP 비율이라 차이를 %p로 보이고 환차는 가르지 않는다.
+            # 분모는 개발비(매출)=tot이다(A 아님) — 집계표와 같아야 화면과 같은 %가 나온다.
             d, b = cells["tot"], cells["B"]
             cur = (b["cur"] / d["cur"] * 100) if d["cur"] else 0.0
             base = (b["base"] / d["base"] * 100) if d["base"] else 0.0
@@ -327,30 +300,15 @@ def variance_rows(cells: dict[str, dict[str, float]]) -> list[VarianceRow]:
 
 
 def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict) -> list[VarianceExtraRow]:
-    """연구소가 직접 추가한 행들의 증감(17기간) — 고정 45행에는 이름이 없는 그 줄들이다.
+    """연구소가 직접 추가한 행들의 증감(17기간).
 
-    당월에만 생긴 행은 비교 기준 쪽이 없어 base가 0이고 증감이 전액 들어간다(반대도 같다 — 비교
-    기준에만 있던 행은 cur가 0이라 증감이 음수다).
-
-    **줄은 (얹힌 계정, 이름)으로 묶는다** — 집계표 ① 전체 계정 탭과 같은 규칙(core.js byLabel).
-    연구소마다 row_key가 달라서(ux_cloudfee · cloud_fee_dsra) 키로 묶으면 같은 '클라우드 사용료'가
-    연구소 수만큼 줄로 서고, 연구소를 바꿔 볼 때마다 표의 줄 목록이 달라진다. 이름으로 묶으면
-    어느 범위로 보든 줄 목록이 같고 금액만 달라진다. 이름이 같아도 얹힌 계정이 다르면 다른 줄이다 —
-    각 줄이 자기 계정 합계와 맞아야 한다.
-
-    줄 목록은 **전체 연구소**에서 모으고 금액만 조회 범위(st.pks)로 더한다 — 한 연구소가 추가한
-    행도 다른 연구소 표에 같은 자리에 (0원으로) 서야 "이 연구소는 이 줄이 없다"가 읽힌다.
-
-    파생 행(is_derived)은 뺀다 — 저장된 금액이 아니라 다른 행으로 계산한 값이라, 금액 증감으로
-    읽으면 같은 돈을 두 번 세게 된다.
-
-    금액·환차 분해는 고정 계정과 **같은 함수**(fx_amounts)로 낸다. 환차는 연구소 통화마다 달라서
-    연구소별로 낸 뒤 더한다. 분기·연간도 고정 계정과 같이 월을 더해서 만든다 — 연구소가 적어 보낸
-    분기 칸(per)을 쓰면 이 줄의 합이 얹힌 계정 합계와 어긋난다(그 합계도 월 합으로 만들어진다).
+    - 줄은 (얹힌 계정, 이름)으로 묶는다 — row_key는 연구소마다 달라 키로 묶으면 같은 항목이 여러 줄로 선다.
+    - 줄 목록은 전체 연구소에서 모으고 금액만 조회 범위(st.pks)로 더한다(없는 연구소는 0원 줄).
+    - 파생 행(is_derived)은 뺀다 — 같은 돈을 두 번 세게 된다.
+    - 분기·연간은 월 합으로 만든다 — 얹힌 계정 합계와 맞아야 한다.
     """
     def anchor_eff(key: str) -> str:
-        """표가 그 행을 실제로 접어 넣는 자리(aggregate.extra_row_months와 같은 판정) — 쓸 수 없는
-        키는 기타경비(misc)로 떨어진다."""
+        """표가 그 행을 실제로 접어 넣는 자리 — 쓸 수 없는 키는 기타경비(misc)로 떨어진다."""
         if key == NO_ANCHOR:
             return NO_ANCHOR
         return key if key in ANCHORABLE else "misc"
@@ -362,7 +320,7 @@ def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict) -> list[Var
     groups: dict[tuple[str, str], dict] = {}
     for which, src in (("cur", st.cur_extra_rows), ("base", st.base_extra_rows)):
         for r in src:
-            # st.labs = 합산 대상 연구소 전부(조회 범위가 아니다) — 줄 목록을 여기서 모은다.
+            # st.labs = 합산 대상 연구소 전부(조회 범위가 아니다).
             if r.is_derived or r.lab_pk not in st.labs:
                 continue
             g = groups.setdefault(group_key(r), {"label_en": "", "row_keys": [], "cur": {}, "base": {}})
@@ -377,7 +335,9 @@ def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict) -> list[Var
         in_total = anchor != NO_ANCHOR
         labs_here = [pk for pk in st.pks if pk in g["cur"] or pk in g["base"]]
         cells: dict[str, VarianceExtraCell] = {}
-        for period, ix in PERIOD_IX.items():
+        for period, ix in DETAIL_PERIOD_IX.items():
+            if period not in rates_by_period:  # 반기는 계정별 상세(variance_table)만 낸다
+                continue
             rate_cur, rate_base = rates_by_period[period]
             acc = {"cur": 0.0, "base": 0.0, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": 0.0}
             for pk in labs_here:
@@ -405,19 +365,16 @@ def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict) -> list[Var
 
 @dataclass(frozen=True)
 class _VarianceSetup:
-    """기간과 무관한 준비물. 17기간 표(compute_variance_table)는 이걸 한 번만 만들고 기간만
-    바꿔 가며 계산한다 — 기간마다 다시 만들면 같은 DB 읽기를 17번 한다."""
+    """기간과 무관한 준비물 — 한 번 만들고 기간만 바꿔 계산한다(DB 읽기 17번 방지)."""
 
     labs: dict
     pks: list[str]
     cur_d: dict
     base_d: dict
-    # 추가 행(사용자가 [+ 행 추가]로 만든 행)의 월 값 — {연구소 pk: {얹힐 계정 키: 12개월}}.
-    # 집계표가 더하는 값이라 증감분석도 같이 더한다(variance_cells 주석 참고).
+    # 추가 행의 월 값 — {연구소 pk: {얹힐 계정 키: 12개월}}.
     cur_extras: dict
     base_extras: dict
-    # 같은 추가 행을 **접지 않은 채** 들고 있는 목록. 위 두 개는 얹힌 계정별로 합쳐 버려서
-    # "어느 행이 새로 생겼나"를 알 수 없다 — 그 줄을 이름째로 보여주려면 원본이 필요하다.
+    # 같은 추가 행의 접지 않은 원본 — 줄을 이름째로 보여줄 때 쓴다.
     cur_extra_rows: list
     base_extra_rows: list
     cur_fx: tuple
@@ -426,17 +383,12 @@ class _VarianceSetup:
     basis: object
     plan_version_code: str
     note: str
-    # 비교 버전 달과 보는 달 사이에 상위 계정이 바뀐 계정 — (코드, 그때 상위, 지금 상위). 비교 값은 보는 달
-    # 계층으로 다시 묶어 계산하므로(소계가 옮겨 간 만큼 움직인다) 초안에 그 사실을 적어 준다.
+    # 비교 달과 보는 달 사이에 상위가 바뀐 계정 — (코드, 그때 상위, 지금 상위). 초안에 적어 준다.
     moves: tuple = ()
 
 
 def _extra_rows_at(db: Session, spec, ym: int) -> list:
-    """그 버전 슬롯의 추가 행 목록(접지 않은 원본).
-
-    집계표가 쓰는 경로(services/versions.table_inputs)와 같은 규칙으로 읽는다: 경영계획은 추가 행을
-    담는 슬롯이 없어서 보고 있는 버전(속보, 편성 기준연월 ym)의 행을 쓴다.
-    """
+    """그 버전 슬롯의 추가 행 목록(접지 않은 원본). 경영계획은 슬롯이 없어 속보(ym) 행을 쓴다."""
     spec_year, spec_month, spec_kind, _ = spec
     if not spec_kind:
         return []
@@ -475,26 +427,20 @@ def _variance_setup(
     base_spec = basis_spec(basis)
     cur_d = load_basis(db, cur_spec, lab_pks)
     base_d = load_basis(db, base_spec, lab_pks)
-    # 추가 행은 그 버전이 저장된 슬롯에서 읽는다 — 집계표(versions.table_inputs)와 같은 규칙이다.
-    # 접은 값(얹힌 계정별 합)과 원본 목록을 둘 다 들고 간다 — 한 번 읽어 두 군데에 쓴다.
     cur_extra_rows = _extra_rows_at(db, cur_spec, ym)
     base_extra_rows = _extra_rows_at(db, base_spec, ym)
     cur_extras = extra_row_months(cur_extra_rows)
     base_extras = extra_row_months(base_extra_rows)
-    # 고정 45행이 비어도 추가 행이 올라온 달은 "데이터 있는 달"로 본다 — 그 금액도 연구소가 올린
-    # 값이고 표가 추가 행 줄에 그대로 보여준다. 존재 판정을 기준월 판정(entries.has_summable_rows)과
-    # 같은 뜻으로 맞추는 것이다: 한쪽은 "있다", 계산은 "없다"고 답하면 화면이 열리고 나서 404가 난다.
+    # 추가 행만 있어도 "데이터 있는 달"이다 — 기준월 판정(entries.has_summable_rows)과 맞춰야 404가 안 난다.
     if not cur_d and not cur_extras:
         raise HTTPException(404, f"{resolved.basis_label} 데이터가 없다.")
-    # 비교 기준 쪽도 같이 본다. 여기가 비면 증감이 **전액 신규**로 찍힌 표가 조용히 그려진다 —
-    # 404도 안 뜨고 숫자만 틀리는 쪽이 더 위험하다(basis.has_data는 그 달에 행이 있나만 보고,
-    # 합산 대상 연구소 범위까지는 보지 않는다).
+    # 비교 기준이 비면 증감이 전액 신규로 조용히 찍힌다 — 404로 막는다.
     if not base_d and not base_extras:
         raise HTTPException(
             404, f"{basis.label}({basis.resolved_label}) 데이터가 없어 증감을 낼 수 없다."
         )
 
-    # 각 버전은 자기 환율로 원화 환산한다 — 경영계획은 경영 환율(services/fxcalc.plan_rate_arrays).
+    # 각 버전은 자기 환율로 원화 환산한다(경영계획은 경영 환율).
     split_fx = True
     cur_fx, base_fx = fx_specs(cur_spec, base_spec)
     note = (
@@ -504,7 +450,7 @@ def _variance_setup(
     )
     if "plan" in (cur_spec[2], base_spec[2]):
         note += " 경영계획은 경영 환율로 원화 환산했다 — 환차는 경영 환율과 비교 버전 환율의 차이다."
-    # 경영계획은 달별 계층이 없다(보는 달 계층으로만 묶는다) — 이동 문구는 속보 · 실적 비교에만 낸다.
+    # 경영계획은 달별 계층이 없어 이동 문구는 속보 · 실적 비교에만 낸다.
     moves: tuple = ()
     if base_spec[2] in ("forecast", "actual"):
         base_ym = yyyymm(base_spec[0], base_spec[1])
@@ -526,7 +472,7 @@ def compute_variance(
     plan_version_code: str | None,
     stage: str = "",
 ) -> VarianceResult:
-    ix = check_period(period)
+    ix = check_period(period, half=True)
     st = _variance_setup(db, ym, version_type, base_version, lab_scope, plan_version_code)
     cells = variance_cells(
         db, st.labs, st.pks, st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
@@ -550,11 +496,9 @@ def compute_variance(
 
 # ---------- 증감사유 ----------
 def reason_filters(key, model=VarianceReason, all_labs: bool = False):
-    # variance_reasons·variance_drivers는 전 계정 공용 테이블이다 —
-    # 계정을 안 걸면 다른 계정의 증감사유가 섞인다. 이 함수가 모든 조회의 단일 관문이다.
-    # all_labs=True면 연구소 조건만 뺀다(연구소별 요약 표가 모든 연구소의 사유를 한 번에 읽는다).
-    # 증감사유는 경영계획 차수(version_code)까지 건다 — 같은 연도의 P00 사유와 P02 사유가 섞이지 않게.
-    # key의 version_code는 부르는 쪽이 versions.row_version_key로 정해 둔 값이다(경영계획이면 차수, 아니면 '').
+    # 전 계정 공용 테이블이라 계정을 걸어야 한다 — 모든 조회의 단일 관문.
+    # all_labs=True면 연구소 조건만 뺀다(연구소별 요약 표).
+    # 경영계획 차수(version_code)까지 걸어 같은 연도 차수끼리 섞이지 않게 한다.
     return (
         model.account_key == ACCOUNT_KEY,
         model.yyyymm == key.yyyymm,
@@ -588,20 +532,14 @@ def reason_out(row: VarianceReason, current_diff: float | None = None) -> Varian
     )
 
 
-# 저장 시점 증감액과 지금 증감액이 이 금액 이상 벌어지면 "재확인 필요"로 본다. 환율 소수점 때문에
-# 몇 원씩 흔들리는 걸 변동으로 보면 모든 사유에 재확인 딱지가 붙어 경고가 무의미해진다.
+# 저장 시점과 지금 증감액이 이만큼 벌어지면 "재확인 필요" — 환율 소수점 흔들림은 무시한다.
 RECHECK_TOLERANCE_KRW = 1_000_000.0
 
 
 def diff_by_category(
     db: Session, key, plan_version_code: str | None
 ) -> dict[str, tuple[float, float | None]]:
-    """그 화면 조합의 계정별 (증감액, 증감률). 사유의 재확인 판정과 확정 경고에 쓴다.
-
-    데이터가 없어 증감을 낼 수 없는 조합(비교 기준 미존재 등)에서는 빈 dict를 돌려준다 — 사유 조회
-    자체는 막지 않는다(담당자가 써 둔 글은 비교 기준과 무관하게 보여야 한다).
-
-    경영계획 칸(version_type=plan)이면 그 칸의 차수(key.version_code)가 곧 "보고 있는 차수"라 그것으로 계산한다."""
+    """그 화면 조합의 계정별 (증감액, 증감률). 증감을 낼 수 없으면 빈 dict — 사유 조회는 막지 않는다."""
     if key.version_type == "plan" and getattr(key, "version_code", ""):
         plan_version_code = key.version_code
     try:
@@ -615,22 +553,15 @@ def diff_by_category(
 
 
 def apply_recheck(row: VarianceReason, current_diff: float | None) -> None:
-    """저장된 사유는 그대로 두고 재확인 플래그만 갱신한다.
-
-    왜 사유를 지우지 않는가: 담당자가 쓴 문장은 서버가 버릴 값이 아니다. 금액이 바뀌었다고 사유를
-    비우면 매달 재업로드마다 사유를 처음부터 다시 써야 한다. 바뀐 사실만 알려주고, 그대로 쓸지
-    고칠지는 사람이 정한다(공통 RULE: 재업로드로 금액이 바뀌면 사유 유지 + "재확인 필요")."""
+    """저장된 사유는 그대로 두고 재확인 플래그만 갱신한다 — 고칠지는 담당자가 정한다."""
     if not row.reason_text or row.saved_diff is None or current_diff is None:
         return
     row.needs_recheck = abs(float(row.saved_diff) - current_diff) >= RECHECK_TOLERANCE_KRW
 
 
 def cache_translation(db: Session, source: str, ko: str, engine: str, guide_hash: str = "") -> None:
-    """번역 1건을 /overseas/reason-translate와 같은 자리에 캐시한다 — 두 경로가 따로 캐시하면 같은
-    원문이 두 번역을 갖게 되어 "원문 1건 = 번역 1개"가 깨진다. ko_text가 String(600)이라 길면 자른다.
-
-    guide_hash는 "어느 번역 지침으로 만든 번역인가"다. 같이 적어 두지 않으면 담당자가 지침을 바꿔도
-    캐시가 그대로 맞아서 옛 문장이 계속 나온다(models/generic.TextTranslation.guide_hash 참고)."""
+    """번역 1건을 /overseas/reason-translate와 같은 자리에 캐시한다("원문 1건 = 번역 1개").
+    ko_text가 String(600)이라 길면 자른다. guide_hash가 없으면 지침을 바꿔도 옛 번역이 나온다."""
     text = ko[:600]
     stmt = pg_insert(TextTranslation).values(
         source_hash=source_hash(source), source_text=source, ko_text=text, engine=engine,
@@ -723,10 +654,7 @@ def driver_out(row: VarianceDriver, ym: int, version_type: str) -> VarianceDrive
 def visible_drivers(
     db: Session, ym: int, version_type: str, lab_scope: str
 ) -> list[VarianceDriver]:
-    """이 버전에서 보이는 동인 표 = 이 버전에 붙인 것 + 이전 버전에서 carry_over로 켜 둔 것.
-
-    같은 driver_key가 양쪽에 다 있으면 이 버전에 붙인 것을 쓴다 — 담당자가 이번에 고쳐 둔 표가
-    지난달 설정에 덮이면 안 된다."""
+    """이 버전에 붙인 동인 표 + 이전 버전에서 carry_over로 켜 둔 것. 같은 key면 이 버전 것이 이긴다."""
     rows = list(
         db.scalars(
             select(VarianceDriver)
@@ -828,24 +756,14 @@ def compute_reason_check(
 ) -> VarianceReasonCheck:
     """확정 직전 경고 — 증감이 기준치를 넘었는데 사유가 비었거나 재확인이 필요한 칸.
 
-    기준이 둘이다: 증감률(threshold_pct, %)과 증감액(threshold_amount, 원). **둘 다 넘을 때만**
-    걸린다 — 이상 감지의 급변 기준과 같은 결합이다(anomaly.py: 비율만 보면 잡비 $1K → $2K가
-    +100%로 걸려서 경고가 수십 개 뜨고, 그러면 아무도 안 읽는다).
-
-    그래서 "1억 이상 변동만 사유 써줘"는 좁히는 요청으로 성립한다(증감률 10% **그리고** 1억 이상).
-    금액만으로 보고 싶으면 threshold_pct=0으로 비율 조건을 끈다 — 그러면 5%짜리 50억 변동도 걸린다.
-
-    서버가 확정을 막지는 않는다(공통 RULE: 미작성·미업로드가 있어도 진행은 막지 않고 무엇을 알고도
-    확정하는지 밝힌다). 화면이 이 목록을 보여주고 담당자가 결정한다.
-
-    집계 행(개발비(매출)·개발비(A) 등)은 목록에서 뺀다 — 하위 계정의 합이라 같은 사유를 두 번 쓰게
-    된다. 인력(명)·(%) 행도 금액 증감이 아니라서 뺀다.
-
-    yyyymm(편성 기준연월)을 안 주면 지금 편성 기준월이다(versions.basis_yyyymm)."""
+    증감률(threshold_pct)과 증감액(threshold_amount)을 **둘 다 넘을 때만** 건다 — 비율만 보면
+    작은 계정이 대거 걸린다. 금액만 보려면 threshold_pct=0.
+    확정을 막지는 않는다. 집계 행 · 인력 · (%) 행은 뺀다.
+    yyyymm을 안 주면 지금 편성 기준월이다."""
     check_version_type_with_plan(version_type)
     ym = basis_yyyymm(db, yyyymm)
     stage = check_stage(stage, version_type)
-    # 경영계획이면 사유 칸의 자리는 (계획 연도*100+1, 보고 있는 차수)다 — 차수는 plan_version_code의 두 번째 뜻이다.
+    # 경영계획이면 사유 칸의 자리는 (계획 연도*100+1, 보고 있는 차수)다.
     ym, version_code = row_version_key(db, version_type, plan_version_code if version_type == "plan" else "", ym)
     if version_type == "plan":
         plan_version_code = version_code
@@ -866,8 +784,7 @@ def compute_reason_check(
             continue
         if abs(row.diff_pct) < threshold_pct:
             continue
-        # 증감액은 None일 수 있다(비교 기준에 값이 없는 행) — 그때는 금액으로 걸러내지 않는다.
-        # 여기서 continue하면 "비교값이 없어서 증감을 모르는" 행이 조용히 점검에서 빠진다.
+        # 증감액이 None(비교값 없음)이면 금액으로 거르지 않는다 — 점검에서 조용히 빠지면 안 된다.
         if threshold_amount and row.diff is not None and abs(row.diff) < threshold_amount:
             continue
         existing = saved.get(row.category_key)
@@ -881,8 +798,7 @@ def compute_reason_check(
         elif gap.needs_recheck:
             stale.append(gap)
 
-    # 어떤 기준으로 걸러낸 결과인지 문장에 그대로 밝힌다 — 담당자가 "1억 이상만"이라고 바꿔 놓고
-    # 잊으면 "사유 다 썼다"는 문장을 전체 기준으로 읽는다(실제로는 1억 미만이 빠져 있다).
+    # 어떤 기준으로 걸렀는지 문장에 밝힌다 — 안 밝히면 "사유 다 썼다"를 전체 기준으로 읽는다.
     crit = []
     if threshold_pct:
         crit.append(f"증감률 {threshold_pct:g}% 이상")
@@ -907,11 +823,9 @@ def compute_reason_check(
 
 
 def _non_labor_keys() -> tuple[str, ...]:
-    """인건비外 줄에 적을 수 있는 계정 키 — 금액 행이고, 그룹 합계도 참고 행도 아니고, 인건비
-    잎(급여 · 상여 · 복리후생)도 아닌 것. 화면 ovRsnDraft의 같은 필터와 맞춰 둔다.
+    """인건비外 줄에 적을 수 있는 계정 키(금액 행 · 그룹 합계/참고 행/인건비 잎 제외).
 
-    부를 때마다 만든다(모듈 상수로 굳히지 않는다) — 계정 목록은 공통코드로 갈아끼울 수 있어서
-    (cost_groups.reload_from_rows) 굳혀 두면 코드를 추가 · 중지한 뒤에도 옛 목록을 쓴다.
+    계정 목록은 공통코드로 다시 읽힐 수 있어 상수로 굳히지 않고 부를 때마다 만든다.
     """
     return tuple(
         key for key, _level, unit, memo in AGGREGATE_ROWS
@@ -924,15 +838,10 @@ def _labor_local(
     labs: dict[str, LabView], pks: list[str], data: dict, extras: dict,
     rate: dict[str, list[float]], ix: tuple[int, ...],
 ) -> float:
-    """인건비를 **현지통화**로 합친 금액(기간 합). 분석 초안의 "인당 인건비 $115K→$121K" 한
-    조각에만 쓴다.
+    """인건비를 **현지통화**로 합친 금액(기간 합) — 분석 초안의 인당 인건비에만 쓴다.
 
-    왜 labor_split의 per_head를 안 쓰나: 그 값은 원화 기준이다(통화가 다른 연구소를 섞어 봐도
-    말이 되게 — services/labor_split.py 주석). 초안 문장의 인당 인건비는 연구소 담당자가 자기
-    통화로 읽는 값이라 현지통화로 적는다(화면 ovRsnDraft와 같은 기준).
-
-    저장값이 $라 현지통화 환율(현지/$)을 곱하면 현지통화 금액이다 — 환율을 못 찾으면 $ 그대로
-    둔다(없는 환율로 1:1 환산하면 INR 금액 자리에 $ 금액이 들어간다).
+    labor_split의 per_head는 원화 기준이라 연구소 담당자가 읽는 초안에는 맞지 않는다.
+    환율을 못 찾으면 $ 그대로 둔다.
     """
     leaves, tree = resolve_leaves("labor"), group_tree("labor")
     total = 0.0
@@ -950,8 +859,7 @@ def _labor_local(
 def _lab_currency(
     labs: dict[str, LabView], pks: list[str], rate: dict[str, list[float]]
 ) -> tuple[str, str]:
-    """(표시용 통화, 현지통화 코드). 현지통화 환율을 못 찾으면 금액이 $로 남으므로 표시도 $다 —
-    INR이 아닌 숫자에 "INR"을 붙이면 연구소가 자기 값으로 읽을 수 없다."""
+    """(표시용 통화, 현지통화 코드). 환율을 못 찾으면 금액이 $로 남으므로 표시도 $다."""
     code = next((labs[pk].currency for pk in pks if labs[pk].currency), "") or "USD"
     if code == "USD":
         return "$", ""
@@ -967,8 +875,7 @@ def _lab_draft(
     rates: tuple[dict[str, list[float]], dict[str, list[float]]],
     ix: tuple[int, ...],
 ) -> str:
-    """연구소 한 곳의 [분석 초안](연간). 연간 칸을 만든 값을 그대로 문장으로 넘긴다 — 여기서 다시
-    계산하지 않는 것이 요점이다(services/reason_draft.py 머리말)."""
+    """연구소 한 곳의 [분석 초안](연간). 연간 칸의 값을 다시 계산하지 않고 그대로 문장으로 넘긴다."""
     rate_cur, rate_base = rates
     tot, labor, hc = cells["tot"], cells["labor"], cells["hc"]
     currency, local = _lab_currency(st.labs, gpks, rate_cur)
@@ -1014,14 +921,8 @@ def compute_variance_labs(
 ) -> VarianceLabsResult:
     """증감분석 **연구소별** 요약 표 — 17기간 × 연구소. 계정별 표(compute_variance_table)의 짝이다.
 
-    위(연구소별 요약)와 아래(계정별 상세)가 같은 화면에 같이 뜨므로 한 군데서 계산해야 한다 —
-    재료(전실행 해석 · 환율)가 갈리면 같은 자리에서 다른 숫자가 나온다.
-
-    준비물(_variance_setup)은 한 번만 만들고 기간·연구소만 바꿔 돈다. 환율 배열은 기간마다 한 번씩
-    읽고 연구소 전부가 돌려 쓴다 — 연구소마다 다시 읽으면 19×17번 DB를 왕복한다.
-
-    인건비 분해(인원 효과·단가 효과)는 services/labor_split.py가 이미 연구소별로 주므로 그대로
-    가져와 칸에 붙인다. 경영계획 대비처럼 환율 기준이 없어 분해할 수 없는 경우는 splittable=false다.
+    같은 준비물(_variance_setup)로 계산해야 위아래 표 숫자가 맞는다. 인건비 분해는 labor_split 값을
+    붙이고, 분해할 수 없는 비교 기준이면 splittable=false다.
     """
     st = _variance_setup(db, ym, version_type, base_version, "ALL", plan_version_code)
 
@@ -1031,7 +932,7 @@ def compute_variance_labs(
     for pk in st.pks:
         lab = st.labs[pk]
         by_code.setdefault(lab.lab_code, []).append(pk)
-        # 파트별 이름("SARC+ACL · CPU")이 아니라 연구소명으로 묶는다 — 표의 한 줄이 연구소다.
+        # 파트별 이름이 아니라 연구소명으로 묶는다 — 표의 한 줄이 연구소다.
         names.setdefault(lab.lab_code, lab.lab_name)
     groups: list[tuple[str, str, list[str], bool]] = [("ALL", "전체 연구소", list(st.pks), True)]
     groups += [
@@ -1039,7 +940,7 @@ def compute_variance_labs(
         for code, gpks in sorted(by_code.items(), key=lambda kv: (st.labs[kv[1][0]].sort_order, kv[0]))
     ]
 
-    # 인건비 분해: 연구소 전체를 한 번에 준비하고 기간마다 한 번씩 돌린다(연구소별 줄이 같이 온다).
+    # 인건비 분해: 한 번 준비하고 기간마다 돌린다.
     split_by_period: dict[str, dict[str, LaborSplitLab]] = {}
     try:
         inp = labor_split_prepare(db, ym, base_version, "ALL", version_type, plan_version_code)
@@ -1055,7 +956,7 @@ def compute_variance_labs(
                 else:
                     for f in ("hc_base", "hc_cur", "hc_effect", "rate_effect", "unsplit", "fx_outside"):
                         setattr(cur, f, getattr(cur, f) + getattr(row, f))
-            # 단가는 합칠 수 없다(금액 ÷ 인원이라) — 합친 줄에서는 비우고, 전체 줄만 서버 값을 쓴다.
+            # 단가(금액 ÷ 인원)는 합칠 수 없다 — 합친 줄은 비우고 전체 줄만 서버 값을 쓴다.
             for row in merged.values():
                 row.per_head_base = 0.0
                 row.per_head_cur = 0.0
@@ -1068,10 +969,10 @@ def compute_variance_labs(
             )
             split_by_period[period] = merged
     except HTTPException:
-        # 분해할 수 없는 비교 기준(경영계획 등)이면 칸만 비운다 — 표 자체는 그려야 한다.
+        # 분해할 수 없는 비교 기준이면 칸만 비운다 — 표 자체는 그려야 한다.
         split_by_period = {}
 
-    # 기간별 환율을 미리 한 번씩 읽는다(연구소 수만큼 다시 읽지 않도록).
+    # 기간별 환율을 미리 한 번씩 읽는다.
     all_local = {
         st.labs[pk].currency for pk in st.pks
         if st.labs[pk].currency and st.labs[pk].currency != "USD"
@@ -1086,8 +987,7 @@ def compute_variance_labs(
     rows: list[VarianceLabRow] = []
     for code, name, gpks, is_total in groups:
         cells: dict[str, VarianceLabCell] = {}
-        # 증감사유 초안은 연간 기준 한 개다 — 화면의 사유 칸이 기간별로 나뉘어 있지 않다(연간
-        # 증감을 설명하는 문장 하나를 쓰고, 기간별 숫자는 같은 줄의 칸들이 보여준다).
+        # 증감사유 초안은 연간 기준 한 개다(사유 칸이 기간별로 나뉘지 않는다).
         draft = ""
         for period, ix in PERIOD_IX.items():
             c = variance_cells(
@@ -1104,7 +1004,7 @@ def compute_variance_labs(
                 fx_outside=tot["fx_outside"],
                 labor_outside=lab_cell["fx_outside"],
                 non_labor_outside=tot["fx_outside"] - lab_cell["fx_outside"],
-                # 화면 환차外(fx_outside_usd_basis) = 증감 − $→원 = 환차外(현지→$ 환차 포함) + 현지→$ (인건비도 같은 식으로 따로 낸다)
+                # 환차外 ($→원화 기준) = 증감 − $→원 = 환차外 + 현지→$
                 fx_outside_usd_basis=tot["fx_outside"] + tot["fx_local"],
                 labor_outside_usd_basis=lab_cell["fx_outside"] + lab_cell["fx_local"],
                 non_labor_outside_usd_basis=(tot["fx_outside"] + tot["fx_local"])
@@ -1136,26 +1036,20 @@ def compute_variance_table(
     plan_version_code: str | None,
     stage: str = "",
 ) -> VarianceTable:
-    """증감분석 화면이 그리는 표 전체 — 17기간(월 12 + 분기 4 + 연간) × 계정 전부.
+    """증감분석 화면이 그리는 표 전체 — 기간 전부 × 계정 전부.
 
-    기간을 하나씩 받는 `compute_variance`와 같은 계산이지만, 준비물(기준 해석 · 연구소 목록 ·
-    두 버전 데이터 로드)을 **한 번만** 만들고 기간만 바꿔 돈다 — 화면이 17번 부르면 같은 DB
-    읽기를 17번 하고, 그게 이 화면이 브라우저에서 계산되고 있던 이유다.
-
-    왜 기간별 응답을 합치지 않고 따로 주는가: 월 금액을 더해 분기를 만들 수 없는 행이 있다
-    (인력은 평균, 비율은 분자·분모를 각각 더한 뒤 나눠야 한다). 서버가 기간마다 제대로 계산해서
-    주고 화면은 고르기만 한다.
+    준비물은 한 번만 만들고 기간만 바꿔 돈다. 기간마다 서버가 따로 계산한다 — 인력(평균)·비율은
+    월 값을 더해 분기를 만들 수 없다.
     """
     st = _variance_setup(db, ym, version_type, base_version, lab_scope, plan_version_code)
-    # 기간별 환율을 미리 한 번씩 읽는다(기간마다 다시 읽지 않도록 — 연구소별 표가 하는 것과 같다).
-    # 추가 행 증감도 **같은 환율**을 써야 그 줄의 합이 얹힌 계정 합계와 맞는다.
+    # 기간별 환율을 미리 읽는다 — 추가 행도 같은 환율을 써야 얹힌 계정 합계와 맞는다.
     local_curs = {
         st.labs[pk].currency for pk in st.pks
         if st.labs[pk].currency and st.labs[pk].currency != "USD"
     } if st.split_fx else set()
     rates_by_period: dict[str, tuple[dict, dict]] = {}
     fx_cache: dict = {}
-    for period, ix in PERIOD_IX.items():
+    for period, ix in DETAIL_PERIOD_IX.items():
         rc = rate_arrays(db, *st.cur_fx, local_curs, ix, cache=fx_cache)
         rb = rate_arrays(db, *st.base_fx, local_curs, ix, cache=fx_cache) if st.split_fx else rc
         rates_by_period[period] = (rc, rb)
@@ -1166,18 +1060,15 @@ def compute_variance_table(
                 st.cur_extras, st.base_extras, rates_by_period[period],
             )
         )
-        for period, ix in PERIOD_IX.items()
+        for period, ix in DETAIL_PERIOD_IX.items()
     }
 
-    # 인건비 분해도 같이 담는다 — 화면이 인건비 행을 펼칠 때 쓰는 줄들이고, 따로 부르면 기간마다
-    # 한 번씩(17번) 왕복한다. 계산은 엔드포인트와 **같은 함수**를 쓴다(services/labor_split.py).
-    # 경영계획 대비는 환율 기준이 없어 분해할 수 없다 — 그때는 빈 dict로 두고 화면이 그 줄을
-    # 안 그리게 한다(없는 걸 0으로 주면 "분해했는데 0"으로 읽힌다).
+    # 인건비 분해도 같이 담는다(인건비 행 펼침). 분해할 수 없으면 빈 dict — 0으로 주면 "분해했는데 0"으로 읽힌다.
     split: dict[str, LaborSplitTotals] = {}
     try:
         inp = labor_split_prepare(db, ym, base_version, lab_scope, version_type, plan_version_code)
         split = {}
-        for period, ix in PERIOD_IX.items():
+        for period, ix in DETAIL_PERIOD_IX.items():
             res = labor_split_for(db, inp, period, ix)
             split[period] = LaborSplitTotals(**{f: getattr(res, f) for f in LaborSplitTotals.model_fields})
     except HTTPException:

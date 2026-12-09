@@ -16,11 +16,11 @@ RUN_EVAL=1 .venv/bin/python -m pytest tests/eval -v -k anomaly
 .venv/bin/python -m pytest tests/eval                      # 게이트에 막혀 전부 skip
 ```
 
-**기본이 skip인 이유**: 실제 Gemini를 부른다. 돈이 들고, 네트워크가 필요하고, 같은 입력에
+**기본이 skip인 이유**: 실제 LLM을 부른다. 돈이 들고, 네트워크가 필요하고, 같은 입력에
 항상 같은 답이 오지 않는다. 평소 `pytest`에 섞이면 "가끔 빨간" 테스트가 되고, 그러면
 아무도 빨간색을 안 믿게 된다. 프롬프트·도구 설명·지침 규칙을 건드렸을 때만 손으로 돌린다.
 
-`GEMINI_API_KEY`가 없으면 LLM이 필요한 항목만 skip된다. 전표 매칭 회귀(`suggest_lab`)는
+LLM API 키가 없으면 LLM이 필요한 항목만 skip된다. 전표 매칭 회귀(`suggest_lab`)는
 규칙 기반이라 키 없이도 돈다.
 
 ## 왜 "시나리오 파일"인가
@@ -43,6 +43,8 @@ RUN_EVAL=1 .venv/bin/python -m pytest tests/eval -v -k anomaly
 | `expect.reply_has` / `reply_lacks` | 답변에 이 말이 들어/안 들어가야 한다 |
 | `expect.max_lines` | 초안 줄 수 상한(지침 "3줄 이내"가 지켜지나) |
 | `expect.only_numbers` | 초안에 이 숫자들 말고 **다른 숫자가 나오면 실패**(지어내기 탐지) |
+| `expect.called` / `called_args` | 승인 없이 바로 도는 도구(`stage_scenario_edit` 등)를 이 인자로 불러야 한다(부분 일치) |
+| `expect.tool_or_asks` | 되묻거나, 승인 카드로 올린다면 이 도구여야 한다(둘 다 맞는 길일 때) |
 
 `expect.args`를 부분 일치로 두는 게 중요하다. 전체 비교로 두면 도구에 인자가 하나 늘 때마다
 시나리오를 전부 고쳐야 하고, 그러면 아무도 안 고치고 세트가 썩는다.

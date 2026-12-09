@@ -48,7 +48,7 @@ def editing_month(monkeypatch):
     기준정보는 지금 편성 기준월에만 저장된다(services/labs.edit_month — 몇 월부터인지는 받지 않는다). 월별
     이력이 맞게 쌓이고 읽히는지 보려면 여러 달에 걸쳐 저장해야 하는데, 실제로는 그 달마다 편성 기준월이
     바뀌어 있었을 것이다 — 그 상황을 이 픽스처가 만든다. 부르기 전까지는 실제 편성 기준월이다."""
-    from app.accounts.overseas.endpoints import collect, lab_hr_metrics
+    from app.accounts.overseas.endpoints import collect
     from app.accounts.overseas.services import cp_sheet, labs, row_merge
 
     box: dict[str, int | None] = {"ym": None}
@@ -58,7 +58,7 @@ def editing_month(monkeypatch):
         return box["ym"] if box["ym"] is not None else real(db)
 
     # edit_month · 기준정보 화면의 "수정 가능한 달" 판정이 모두 이 함수를 거친다(이름으로 가져다 쓴 모듈도 같이).
-    for mod in (labs, collect, lab_hr_metrics, cp_sheet, row_merge):
+    for mod in (labs, collect, cp_sheet, row_merge):
         monkeypatch.setattr(mod, "current_basis_yyyymm", fake)
 
     def set_month(ym: int) -> None:

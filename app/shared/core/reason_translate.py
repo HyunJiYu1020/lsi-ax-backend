@@ -1,25 +1,13 @@
 """해외연구소 증감사유(연구소가 영문으로 써 보낸 회신) → 보고용 한국어.
 
-연구소가 매달 새로 쓰는 문장을 사전(core.js의 OV_KO 사전 + ovTrK 정규식)으로 따라잡을 수는
-없어서, 그 사전이 정한 "번역 모양"만 규칙으로 옮겨 LLM에게 맡긴다 — 즉 이 파일의 프롬프트는
-그 사전의 명세서다:
-
-- 보고용 명사형 간결체("신규 채용에 따른 기본급 증가"), 서술형 문장("~했습니다")으로 풀지 않는다
-- 금액·비율·인원은 원문 표기 그대로($449K는 $449K로, 환산하거나 단위를 바꾸지 않는다)
-- 한 칸에 사유가 여러 개면 ① ② ③으로 끊는다(목업의 "mainly due to" 다항목 처리)
-- Increase/Decrease는 증가/감소로, 방향을 뒤집지 않는다
-
-번역 결과는 DB(text_translations)에 원문과 짝지어 캐시한다. 같은 회신 문장이 화면을
-그릴 때마다 다시 올라오는데 그때마다 LLM을 부르면 느리고 비싸고, 무엇보다 같은 원문이 어제와 오늘
-다르게 번역되면 보고서 숫자 설명이 흔들린다 — 한 번 번역한 문장은 계속 같은 한국어로 보이게 한다.
-원문을 지우지 않고 같이 남기는 것도 그래서다(공통 RULE: 원문 보관).
+번역 결과는 text_translations에 원문과 짝지어 캐시한다 — 같은 원문은 계속 같은 한국어로 보이게 한다.
 """
 
 import json
 import re
 from typing import Any
 
-# Anthropic 주석 처리로 안 쓴다 — 되살릴 때 같이 푼다.
+# 쓰지 않는 공급자 — 되살릴 때 같이 푼다.
 # import anthropic
 import httpx
 from fastapi import HTTPException
@@ -28,15 +16,12 @@ from google.genai import types as genai_types
 
 from app.shared.core.config import settings
 
-# 한 번에 번역할 문장 수 상한. 증감사유 화면 한 장이 연구소 12개 × 계정 20여 개라 캐시가 빈
-# 상태에서 한 번에 다 보내면 응답이 토큰 한도에 걸려 잘린다 — 프런트가 나눠 보내게 막아둔다.
+# 한 번에 번역할 문장 수 상한. 한꺼번에 다 보내면 응답이 토큰 한도에 걸려 잘린다.
 MAX_TEXTS = 40
-# 원문 1건 길이 상한. overseas_reason_rows.remark_* 가 String(500)이라 그보다 긴 원문은 없다.
+# 원문 1건 길이 상한. overseas_reason_rows.remark_* 가 String(500)이다.
 MAX_LEN = 500
 
-# 용어 고정. 번역 자체는 모델이 하고, 이 표는 "같은 뜻을 매달 같은 단어로 쓰게" 하는 데만 쓴다 —
-# 사전처럼 전체 문장을 다 담지 않는다(그 방식이 사전 번역의 한계였다). 보고서에 그대로 실리는 말이라
-# 담당자가 쓰는 표현으로 적는다.
+# 용어 고정 — "같은 뜻을 매달 같은 단어로 쓰게" 하는 데만 쓴다. 보고서에 실리는 말이라 담당자 표현으로 적는다.
 GLOSSARY: list[tuple[str, str]] = [
     ("basic salary", "기본급"),
     ("salary others", "기타 급여"),
@@ -96,17 +81,13 @@ _OUTPUT_RULE = (
 
 
 def normalize(text: str) -> str:
-    """캐시 키와 LLM 입력에 같이 쓰는 정규화. 엑셀에서 긁어온 원문은 줄바꿈·연속 공백·앞뒤 하이픈이
-    제각각이라(같은 문장이 '- Increase mainly due to  $449K'와 'Increase mainly due to $449K'로 둘 다
-    온다) 그대로 두면 같은 문장을 두 번 번역하고 두 결과가 달라진다."""
+    """캐시 키와 LLM 입력에 같이 쓰는 정규화 — 공백 차이로 같은 문장을 두 번 번역하지 않게 한다."""
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
 def _prompt(texts: list[str], guidelines: str = "") -> str:
     listed = "\n".join(f"{i}. {t}" for i, t in enumerate(texts))
-    # 지침은 용어표(GLOSSARY) 뒤에 둔다 — 용어표는 "같은 뜻이면 매달 같은 단어"를 지키는 장치라
-    # 담당자 지침이 그걸 덮어쓸 수 있어야 한다(담당자가 "Headcount는 인원으로 써"라고 정하면
-    # 그게 최신 약속이다). 대신 규칙 1~8(지어내지 마라, 숫자를 바꾸지 마라)보다는 뒤다.
+    # 지침은 용어표 뒤에 둔다 — 담당자 지침이 용어표를 덮어쓸 수 있어야 한다. 규칙 1~8보다는 뒤다.
     extra = (
         f"\n담당자가 등록한 번역 지침(위 용어표보다 우선한다):\n{guidelines}\n" if guidelines else ""
         )
@@ -116,9 +97,8 @@ def _prompt(texts: list[str], guidelines: str = "") -> str:
 
 
 def _parse(raw: str, count: int) -> list[str | None]:
-    """모델이 JSON 배열만 내놓으라는 말을 안 들을 때가 있어(앞뒤 설명·```json 펜스) 가장 바깥
-    대괄호 구간만 떼어내 읽는다. 읽어낸 번호(i)만 채우고 나머지는 None으로 남긴다 — 일부만 돌아와도
-    그 부분은 쓰고, 빠진 건 다음 호출에서 다시 물어본다."""
+    """가장 바깥 대괄호 구간만 떼어 읽는다(모델이 앞뒤 설명·코드펜스를 붙일 때가 있다).
+    읽어낸 번호(i)만 채우고 나머지는 None — 빠진 건 다음 호출에서 다시 묻는다."""
     out: list[str | None] = [None] * count
     start, end = raw.find("["), raw.rfind("]")
     if start < 0 or end < start:
@@ -134,10 +114,7 @@ def _parse(raw: str, count: int) -> list[str | None]:
             continue
         idx = item.get("i")
         if not isinstance(idx, int):
-            # i가 없으면 그 건은 버린다. 배열 순서(pos)로 때우면 모델이 순서까지 섞었을 때 A연구소
-            # 사유가 B연구소 칸에 들어가는데, 번역문 자체는 멀쩡해서 담당자가 읽어도 알 수 없다 —
-            # 아무 흔적도 남지 않는 유일한 오류 경로다. 빠진 건 None으로 남고 다음 호출에서 다시
-            # 물어본다(위 docstring의 설계 그대로).
+            # i가 없으면 버린다. 배열 순서로 때우면 순서가 섞였을 때 다른 연구소 칸에 들어가도 알 수 없다.
             continue
         ko = item.get("ko")
         if 0 <= idx < count and isinstance(ko, str) and ko.strip():
@@ -153,9 +130,7 @@ def resolve_provider(provider: str | None) -> str:
 
 
 def engine_label(provider: str) -> str:
-    """어느 모델이 번역했는지 행마다 남긴다 — 모델을 바꾼 뒤 '예전 번역이 왜 이 말투인지'를
-    되짚을 때, 그리고 특정 모델이 낸 번역만 골라 다시 돌릴 때 필요하다."""
-    # Gemini 하나만 쓴다. 되살릴 때 주석을 같이 푼다.
+    """어느 모델이 번역했는지 행마다 남긴다 — 특정 모델이 낸 번역만 골라 다시 돌릴 때 필요하다."""
     model = {
         # "anthropic": settings.anthropic_model,
         "gemini": settings.gemini_model,
@@ -164,7 +139,7 @@ def engine_label(provider: str) -> str:
     return f"{provider}:{model}"[:40]
 
 
-# Anthropic 호출주석 처리(공급자를 Gemini 하나로.
+# 쓰지 않는 공급자 호출(되살릴 때 푼다).
 # async def _call_anthropic(prompt: str) -> str:
 #     if not settings.anthropic_api_key:
 #         raise HTTPException(status_code=400, detail="ANTHROPIC_API_KEY가 설정되지 않았습니다. backend/.env에 넣어주세요.")
@@ -203,7 +178,7 @@ async def _call_gemini(prompt: str) -> str:
     return "".join(p.text for p in parts if p.text and not p.thought)
 
 
-# Ollama 호출주석 처리(공급자를 Gemini 하나로.
+# 쓰지 않는 공급자 호출(되살릴 때 푼다).
 # async def _call_ollama(prompt: str) -> str:
 #     try:
 #         async with httpx.AsyncClient(base_url=settings.ollama_base_url, timeout=180.0) as client:
@@ -231,15 +206,8 @@ async def translate_batch(
 ) -> list[str | None]:
     """정규화된 원문 리스트 → 같은 순서의 번역문 리스트(번역 못 한 건은 None).
 
-    공급자 오류는 HTTPException으로 올려보낸다 — 번역이 안 되는 이유(키 없음·크레딧·연결 실패)를
-    화면이 "번역 실패"로 뭉개면 담당자가 손쓸 수가 없다. 대신 호출부(엔드포인트)가 이걸 잡아서
-    화면 전체를 죽이지 않고 원문을 그대로 보여주는 쪽으로 처리한다.
-
-    guidelines는 담당자가 등록한 번역 지침이다(AI-18). 호출부가 DB에서 읽어 넘긴다.
-
-    주의: 지침이 걸린 뒤에는 번역 캐시(text_translations)에 이미 들어간 옛 번역이 새 지침을
-    안 따른다 — 캐시는 원문 해시로만 찾으니 지침이 바뀐 걸 모른다. 지침을 바꿨으면 그 원문을
-    다시 번역해 캐시를 덮어써야 한다(engine 컬럼이 그 재번역 대상을 가리는 용도다)."""
+    공급자 오류는 HTTPException으로 올려보낸다(원인이 보여야 담당자가 손쓴다). guidelines는
+    호출부가 DB에서 읽어 넘기는 번역 지침이다."""
     if not texts:
         return []
     p = resolve_provider(provider)
@@ -249,13 +217,8 @@ async def translate_batch(
 
 
 # ---------- 보고용 사유 초안 ----------
-# 번역과 초안은 하는 일이 다르다. 번역은 연구소가 쓴 문장을 한국어로 옮기기만 하고(숫자를 그대로
-# 두는 게 규칙이다), 초안은 거기에 화면이 계산한 증감액·증감률을 붙여 보고서에 실릴 한 줄로 만든다 —
-# 연구소는 자기 통화로 "$449K 증가"라고 쓰지만 보고서에 필요한 건 "원화 12.3억원 증가"라서,
-# 번역문만으로는 사유 칸이 채워지지 않는다.
-#
-# 숫자를 서버가 다시 계산하지 않고 받아 쓰는 이유: 화면이 이미 같은 표에 그 금액을 띄워 놨다.
-# 여기서 또 계산하면 환율 기준이 조금만 달라도 사유 문장과 바로 옆 칸 숫자가 어긋난다.
+# 초안은 번역문에 증감액·증감률을 붙여 보고서에 실릴 한 줄로 만든다. 숫자는 다시 계산하지 않고
+# 받아 쓴다 — 다시 계산하면 사유 문장과 바로 옆 칸 숫자가 어긋날 수 있다.
 _DRAFT_RULES = (
     "너는 반도체 해외연구소 비용 증감사유를 본사 보고용 한 줄로 정리한다.\n"
     "규칙:\n"
@@ -277,8 +240,7 @@ _DRAFT_OUTPUT_RULE = (
 
 
 def _amount_text(diff: float | None, diff_pct: float | None) -> str:
-    """증감액(원)을 보고서가 쓰는 억원 표기로 바꾼 설명 줄. LLM이 단위를 환산하지 않게 미리 환산해서
-    문장으로 넘긴다 — 숫자 환산을 모델에 맡기면 틀린다(K$를 억원으로 잘못 옮긴다)."""
+    """증감액(원)을 억원 표기로 바꾼 설명 줄. 단위 환산을 모델에 맡기면 틀려서 미리 환산한다."""
     if diff is None:
         return "증감액: 알 수 없음"
     direction = "증가" if diff > 0 else "감소" if diff < 0 else "동일"
@@ -297,8 +259,7 @@ def _draft_prompt(
     examples: list[tuple[str, str]] | None = None,
 ) -> str:
     body = source_ko or source_text or ""
-    # 지침과 예시를 규칙 뒤·자료 앞에 둔다. 규칙(숫자를 바꾸지 마라)이 먼저 와야 담당자 지침이
-    # 안전 규칙을 덮어쓰지 않고, 자료보다는 앞에 와야 "이렇게 써라"로 읽힌다.
+    # 지침과 예시는 규칙 뒤·자료 앞 — 안전 규칙을 덮어쓰지 않으면서 "이렇게 써라"로 읽힌다.
     extra = ""
     if guidelines:
         extra += (
@@ -306,9 +267,7 @@ def _draft_prompt(
             f"{guidelines}\n"
             )
         if examples:
-            # 담당자가 AI 초안을 실제로 어떻게 고쳐 썼는지 보여준다(AI-18 수정 반영). 말로 등록한
-            # 지침으로는 안 잡히는 말투·생략 습관이 여기서 전해진다 — "지침을 쓰진 않았지만 매번
-            # 같은 식으로 고치는" 부분이 그렇다.
+            # 담당자가 초안을 실제로 고쳐 쓴 사례 — 지침으로는 안 잡히는 말투가 여기서 전해진다.
             pairs = "\n".join(f"- 초안: {d}\n 담당자 확정: {f}" for d, f in examples)
             extra += (
                 "\n담당자가 지난번 초안을 고쳐 쓴 사례(말투·표현을 여기에 맞춰라. "
@@ -325,8 +284,7 @@ def _draft_prompt(
 
 
 def _parse_draft(raw: str) -> str | None:
-    """초안은 1건이라 배열이 아니라 객체로 받는다. 모델이 그래도 설명을 붙여 보내는 경우가 있어
-    가장 바깥 중괄호 구간만 떼어 읽는다(_parse와 같은 이유)."""
+    """초안은 1건이라 객체로 받는다. 가장 바깥 중괄호 구간만 떼어 읽는다(_parse와 같은 이유)."""
     start, end = raw.find("{"), raw.rfind("}")
     if start < 0 or end < start:
         return None
@@ -349,12 +307,8 @@ async def draft_reason(
 ) -> str | None:
     """번역문 + 증감 숫자 → 보고용 사유 초안 한 줄(만들 수 없으면 None).
 
-    초안은 캐시하지 않는다 — 같은 회신 원문이어도 증감액이 달라지면 문장이 달라져야 하고(재업로드로
-    금액이 바뀌는 게 바로 그 경우다), 애초에 담당자가 고쳐서 쓰는 출발점이라 매번 같을 필요가 없다.
-    번역(translate_batch)만 캐시하는 것과 구분해야 한다.
-
-    guidelines·examples는 담당자가 등록한 작성 지침과 지난 수정 사례다(AI-18). 호출부가 DB에서
-    읽어 넘긴다 — 이 모듈은 DB를 모른다."""
+    초안은 캐시하지 않는다 — 증감액이 달라지면 문장도 달라져야 한다.
+    guidelines·examples(작성 지침 · 지난 수정 사례)는 호출부가 DB에서 읽어 넘긴다."""
     if not (source_ko or source_text):
         return None
     p = resolve_provider(provider)
@@ -364,14 +318,8 @@ async def draft_reason(
 
 
 # ---------- 회신 사유 묶음 요약 ----------
-# 번역·초안과 하는 일이 또 다르다. 번역은 한 문장을 한국어로 옮기고, 초안(draft_reason)은 한 칸짜리
-# 보고 문장을 만든다. 요약은 **여러 칸을 가로질러** 읽는다 — 연구소 하나가 보낸 회신은 계정 20여 개에
-# 흩어져 있어서, 담당자는 표를 위아래로 훑으며 "그래서 이 연구소는 왜 늘었나"를 머릿속에서 모은다.
-# 그 모으는 일을 대신한다(AI-07: 사유 해석 시간 단축).
-#
-# 요약은 캐시하지 않는다 — 캐시 키가 될 "원문 묶음"이 업로드·필터(기간·연구소)에 따라 매번 달라지고,
-# 번역 캐시(원문 1건 = 번역 1개)에 섞으면 회신이 한 줄뿐인 연구소에서 같은 해시가 잡혀 번역 칸에
-# 요약이 보이게 된다. 원문과 번역은 그대로 표에 남으니(공통 RULE: 원문 보관) 요약이 틀려도 되짚을 수 있다.
+# 요약은 한 연구소의 여러 계정 회신을 가로질러 읽는다. 캐시하지 않는다 — 원문 묶음이 필터마다
+# 달라지고, 번역 캐시에 섞으면 회신이 한 줄뿐인 연구소에서 번역 칸에 요약이 보이게 된다.
 _SUMMARY_RULES = (
     "너는 반도체 해외연구소가 본사로 보낸 비용 증감사유(계정별 회신)를 담당자가 먼저 읽을 요약으로 정리한다.\n"
     "규칙:\n"
@@ -418,8 +366,7 @@ async def summarize_reasons(
 ) -> list[str]:
     """(계정명, 회신 원문) 묶음 → 담당자가 먼저 읽을 요약 3~5줄(만들 수 없으면 빈 배열).
 
-    원문을 그대로 넘긴다(번역문이 아니라) — 번역도 같은 모델이 하고, 중간에 한 번 더 옮기면
-    그만큼 원문에서 멀어진다. 용어는 GLOSSARY로 번역과 같은 단어를 쓰게 맞춰 둔다."""
+    번역문이 아니라 원문을 넘긴다 — 한 번 더 옮기면 원문에서 멀어진다."""
     items = [(normalize(label), normalize(text)) for label, text in items if normalize(text)]
     if not items:
         return []

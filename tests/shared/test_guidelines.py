@@ -252,3 +252,40 @@ def test_dup_candidates_are_capped(db):
         _put(db, topic=f"금액 규칙 {i}", text="금액은 억원으로 쓴다", confirm_new_topic=True)
     dups = similar_guidelines(db, "", "all", "금액 표기", "금액은 백만원으로 쓴다")
     assert len(dups) == MAX_DUP_CANDIDATES
+
+
+# ---------- 같은 주제를 다른 범위로 — 덮어쓰지 못하고 두 줄이 되는 구멍 ----------
+
+
+def test_same_topic_other_scope_is_stopped(db):
+    """'어디서나' [금액 단위]가 있는데 '대화 답변' [금액 단위]를 저장하면 교체가 아니라 두 줄이 된다 — 막는다."""
+    _put(db, topic="금액 단위", text="금액은 억원으로 쓴다")
+    with pytest.raises(HTTPException) as e:
+        _put(db, topic="금액 단위", text="금액은 백만원으로 쓴다", applies_to="chat")
+    assert e.value.status_code == 409
+    assert "금액은 억원으로 쓴다" in e.value.detail, "어느 지침과 겹쳤는지 보여줘야 사용자에게 물을 수 있다"
+
+    # 사용자가 범위를 나눠 둘 다 두겠다고 답한 뒤에는 저장된다.
+    _put(db, topic="금액 단위", text="금액은 백만원으로 쓴다", applies_to="chat", confirm_new_topic=True)
+
+
+def test_chat_stops_same_topic_other_scope_before_approval(db):
+    """챗봇은 승인 카드를 띄우기 전에 멈춘다 — 승인한 뒤에 409를 들으면 두 번 승인하게 된다."""
+    from app.shared.endpoints.chat import _guideline_dup_hint
+
+    _put(db, topic="금액 단위", text="금액은 억원으로 쓴다")
+    args = {"topic": "금액 단위", "text": "금액은 백만원으로 쓴다", "applies_to": "chat"}
+    assert "금액은 억원으로 쓴다" in _guideline_dup_hint("upsert_guideline", args, db)
+    # 같은 범위면 교체라 멈추지 않는다.
+    assert _guideline_dup_hint("upsert_guideline", {**args, "applies_to": "all"}, db) is None
+
+
+def test_replacement_card_shows_current_text(db):
+    """같은 주제를 바꾸는 승인 카드에는 지금 문장과 바뀔 문장이 함께 보여야 한다 — 그게 '바꿀까요?' 질문이다."""
+    from app.shared.endpoints.chat import _guideline_write_note
+
+    _put(db, topic="금액 단위", text="금액은 억원으로 쓴다")
+    note = _guideline_write_note("upsert_guideline", {"topic": "금액 단위", "text": "금액은 백만원으로 쓴다"}, db)
+    assert "금액은 억원으로 쓴다" in note and "금액은 백만원으로 쓴다" in note
+    # 새 주제는 바꾸는 게 아니라 등록이라 이 문장을 쓰지 않는다.
+    assert _guideline_write_note("upsert_guideline", {"topic": "사유 길이", "text": "3줄 이내"}, db) is None

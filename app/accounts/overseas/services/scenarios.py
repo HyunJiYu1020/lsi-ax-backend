@@ -1,26 +1,12 @@
 """해외연구소 취합의 시나리오 — 원본을 복사해 두고 일부 칸을 고쳐 본다.
 
-시나리오 한 개 = cost_scenarios 한 줄(코드 · 이름 · 최종 여부). 시트 세 장(비용 · 증감분석 · 외주용역비 내역)의
-행(cost_entries · overseas_reason_rows · overseas_vendor_rows)이 같은 scenario_code로 그 줄을 가리킨다(FK).
+시나리오 한 개 = cost_scenarios 한 줄. 시트 세 장의 행이 같은 scenario_code로 그 줄을 가리킨다(FK, ON DELETE CASCADE).
+[＋ 새 시나리오]는 그 달 원본(ORG)을 통째로 복사한다(SV01 ~ SV99).
+- 비용: 시나리오 행은 늘 원본과 같고 바꿀 값은 조정(cost_adjustments)에 넣는다(최종 = 원본 + 조정).
+- 증감분석 · 외주용역: 원본 + 수정표 = 최종본. 저장은 최종본만 하고, 원본과 다른 칸이 곧 수정표다.
+월 값(MONTH)만 복사한다 — 분기 · 연간은 월에서 계산하고, 파생 행(is_derived)은 계산식이라 복사하지 않는다.
 
-취합에서 [원본 저장]한 값(scenario_code='ORG')은 그대로 두고, [＋ 새 시나리오]로 그 달 원본을 통째로 복사한
-시나리오(SV01 · SV02 …)를 만든다. 번호는 그 달에서 가장 큰 번호 + 1이고, 한 달에 SV99까지다.
-비용 시트: 시나리오 행은 늘 원본과 같다 — 원본 칸은 시나리오에서 고치지 않고, 바꿀 값은 조정(cost_adjustments)에
-넣는다(최종 = 원본 + 조정, services/cost_adjust.py). 원본이 바뀌면 시나리오 행을 새 원본으로 다시 복사하고 조정은
-그대로 두므로 최종이 새 원본 기준으로 다시 계산된다(services/scenario_follow.py).
-증감분석 · 외주용역 시트: 시나리오의 [수정]은 **원본 + 수정표 = 최종본**이다 — 수정표에 적은 칸만 원본을 덮고,
-비운 칸은 원본 그대로다. 저장되는 것은 최종본 하나이고 수정표는 따로 저장하지 않는다: 다시 열면 "최종본이 원본과
-다른 칸"이 곧 수정표다. 원본이 바뀌면 안 고친 칸은 새 원본, 수정표는 그대로다.
-
-복사하는 것은 월 값(MONTH)뿐이다. 분기 · 연간(QUARTER · YEAR)은 연구소가 파일에 적어 보낸
-칸이라 원본의 것이고(월을 고치면 그 칸은 낡는다), 시나리오 표는 분기 · 연간을 월에서 계산한다.
-집계 전용 파생 행(is_derived)도 복사하지 않는다 — 값이 아니라 계산식이다.
-시나리오를 지우면 cost_scenarios 줄만 지운다 — 그 시나리오의 행은 FK(ON DELETE CASCADE)로 같이 지워진다.
-증감분석 · 외주용역 표의 조회 · 저장은 원본(ORG)도 받는다 — 원본 [수정]이 이 표로 고친다(그 행을 그 자리에서).
-비용 원본의 [수정]은 취합 저장(PUT /overseas/state)으로 간다.
-
-**읽는 쪽 주의:** 값 테이블을 읽는 ORM 쿼리는 세션이 기본으로 원본만 걸러 준다
-(app/db/session.py). 이 파일의 쿼리는 시나리오 행을 봐야 하므로 전부 `_any()`로 그 조건을 뗀다.
+**읽는 쪽 주의:** 세션은 기본으로 원본만 걸러 준다(app/db/session.py) — 이 파일의 쿼리는 `_any()`로 그 조건을 뗀다.
 """
 
 import re
@@ -56,7 +42,7 @@ from app.db.session import INCLUDE_SCENARIOS
 from app.shared.core.periods import ym_year
 from app.shared.models.common import SCENARIO_ORIGIN, SCENARIO_ORIGIN_NAME, CostEntry, CostEntryDetail, CostScenario
 
-# 시나리오 코드 — SV01 ~ SV99. 원본(ORG)은 지우지 않고, 증감분석 · 외주용역 표에서만 고친다(_check_code origin_ok).
+# 시나리오 코드 — SV01 ~ SV99. 원본(ORG)은 지우지 않는다.
 _SV = re.compile(r"^SV(0[1-9]|[1-9][0-9])$")
 _SV_MAX = 99
 # 같다고 보는 차이. 저장이 Numeric(14,2)라 소수 둘째 자리 아래는 의미가 없다.
@@ -209,7 +195,7 @@ def create_scenario(db: Session, yyyymm: int, version_type: str, scenario_name: 
     existing = list_scenarios(db, yyyymm, version_type)
     if any(s.scenario_name.casefold() == name.casefold() for s in existing):
         raise HTTPException(status_code=400, detail=f"같은 이름의 시나리오가 이미 있습니다: {name}")
-    # 원본이 없으면 시나리오를 담을 행이 없다 — 만들기 전에 막는다(INSERT … SELECT의 rowcount는 드라이버가 -1로 줄 수 있어 믿지 않는다).
+    # 원본이 없으면 만들기 전에 막는다(INSERT … SELECT의 rowcount는 -1일 수 있어 믿지 않는다).
     if not db.scalar(
         _any(select(CostEntry.id).where(
             *_where(yyyymm, version_type, SCENARIO_ORIGIN), CostEntry.is_derived.is_(False), CostEntry.scope_code != ALL_SCOPE,
@@ -253,8 +239,7 @@ def _load_lab(db: Session, yyyymm: int, version_type: str, scenario_code: str, l
             )
         )
     )
-    # 버전의 수정표는 원본 칸(amount)을 덮는 것이라 원본 값으로 비교한다. 조정(adjust)은 버전마다 따로
-    # 있고 편성표의 조정 칸이 다룬다(services/cost_adjust.py).
+    # 수정표는 원본 칸(amount)을 덮는 것이라 원본 값으로 비교한다(조정은 cost_adjust가 다룬다).
     months = entry_months_bulk(db, entries, "orig")
     cats = {e.category_code: months[e.id][:12] for e in entries if e.label is None}
     custom = [(e, months[e.id][:12]) for e in entries if e.label is not None]
@@ -301,10 +286,8 @@ def _rows17(lab_pk: str, cats: dict, custom: list) -> list[dict]:
 def _shared_rows(db: Session, yyyymm: int, version_type: str, scenario_code: str, lab_pk: str, mine: set[str]) -> list:
     """다른 연구소에만 있는 추가 행 — 이 연구소 표에도 같은 줄로 세운다(값은 빈칸).
 
-    추가 행은 연구소마다 저장되지만 표는 연구소를 가로질러 같은 줄이어야 한다 — 그래야 연구소를 넘겨 가며
-    같은 자리를 보고, 집계 · 증감분석에서 그 줄을 연구소별로 맞대 볼 수 있다(원본 표는 화면이
-    ovCustGhosts로 같은 일을 한다). 같은 줄인지는 **이름(label)**으로 본다 — row_key는 연구소마다 다르다.
-    mine: 이 연구소가 이미 가진 줄 이름. 원본 · 이 시나리오 어느 쪽에 있든 그 연구소 줄로 본다.
+    같은 줄인지는 **이름(label)**으로 본다 — row_key는 연구소마다 다르다.
+    mine: 이 연구소가 이미 가진 줄 이름(원본 · 이 시나리오 어느 쪽이든).
     키는 그 줄을 처음 만든 연구소의 row_key를 그대로 쓴다(이 연구소의 다른 줄과 겹치면 ux_ + 이름)."""
     rows = db.scalars(
         _any(
@@ -331,8 +314,7 @@ def _shared_rows(db: Session, yyyymm: int, version_type: str, scenario_code: str
 
 
 def _with_shared(db: Session, yyyymm: int, version_type: str, scenario_code: str, lab_pk: str, o_custom: list, f_custom: list) -> list:
-    """시나리오 표에 세울 추가 행 전체 — 시나리오에 있는 줄 + 원본에만 있는 줄(시나리오를 만든 뒤 원본에 생긴 줄:
-    최종 = 원본) + 다른 연구소에만 있는 줄(빈칸)."""
+    """시나리오 표에 세울 추가 행 전체 — 시나리오의 줄 + 원본에만 있는 줄 + 다른 연구소에만 있는 줄(빈칸)."""
     have = {(e.label or "").strip() for e, _ in f_custom}
     late = [(e, ms) for e, ms in o_custom if (e.label or "").strip() not in have]
     mine = have | {(e.label or "").strip() for e, _ in o_custom}
@@ -349,8 +331,7 @@ def _with_shared(db: Session, yyyymm: int, version_type: str, scenario_code: str
 def scenario_table(db: Session, yyyymm: int, version_type: str, scenario_code: str, lab_pk: str) -> CostScenarioTable:
     """연구소 한 곳의 원본 · 최종본 · 수정표. 금액은 저장 단위($) 그대로다(화면이 K$로 찍는다).
 
-    수정표(override)는 저장된 값이 아니라 **최종본이 원본과 다른 칸**이다 — 같은 칸은 None(빈칸).
-    그 버전에 아직 이 연구소 행이 없으면(버전을 만든 뒤에 원본이 올라온 연구소) 최종본 = 원본이다."""
+    수정표(override)는 최종본이 원본과 다른 칸이다(같은 칸은 None). 이 연구소 행이 없으면 최종본 = 원본."""
     check_version_type(version_type)
     check_lab_pk(db, lab_pk)
     info = _get(db, yyyymm, version_type, _check_code(scenario_code))
@@ -389,8 +370,7 @@ def rebuild_lab(
 ) -> None:
     """시나리오의 연구소(파트) 한 곳을 **원본 + 수정표**로 다시 만든다(커밋하지 않는다).
 
-    이 연구소의 시나리오 행을 비우고 원본에서 다시 복사한 뒤, 수정표(cells)의 칸만 덮는다. 원본에 없는 줄은
-    heads(이름 · 자리)로 시나리오에만 헤더를 만든다. 조정은 cost_adjustments에 따로 있어서 행을 다시 만들어도 그대로다."""
+    원본에서 다시 복사한 뒤 수정표(cells)의 칸만 덮는다. 원본에 없는 줄은 heads로 시나리오에만 헤더를 만든다."""
     db.execute(_any(delete(CostEntry).where(*_where(yyyymm, version_type, code), CostEntry.scope_code == lab_pk)))
     _copy_from_origin(db, yyyymm, version_type, code, lab_pk)
     if cells:
@@ -446,8 +426,7 @@ def rebuild_lab(
 def save_scenario_lab(db: Session, body: CostScenarioSaveIn) -> CostScenarioTable:
     """그 연구소의 시나리오 비용 행을 원본에서 다시 복사한다.
 
-    시나리오 비용의 원본 칸은 고치지 않는다 — 값이 든 cells는 400이다. 바꿀 값은 조정(PUT /overseas/cost-adjust)에
-    넣는다. 시나리오 행이 원본과 달라지면 원본이 바뀔 때 어느 쪽을 따를지 정할 수 없다."""
+    시나리오 비용의 원본 칸은 고치지 않는다(값이 든 cells는 400) — 바꿀 값은 조정(PUT /overseas/cost-adjust)에 넣는다."""
     version_type = check_version_type(body.version_type)
     code = _check_code(body.scenario_code)
     check_scenario_writable(db, body.yyyymm, version_type, code)
@@ -456,8 +435,7 @@ def save_scenario_lab(db: Session, body: CostScenarioSaveIn) -> CostScenarioTabl
     info = _get(db, body.yyyymm, version_type, code)
     o_cats, o_custom = _load_lab(db, body.yyyymm, version_type, SCENARIO_ORIGIN, lab_pk)
     _, f_custom = _load_lab(db, body.yyyymm, version_type, code, lab_pk)
-    # 표에 선 추가 행(scenario_table과 같은 목록) — 원본에 없는 줄은 저장할 때 시나리오에 헤더(이름 · 자리)를 만든다.
-    # 값만 떼어 둔다 — 아래에서 이 연구소의 시나리오 행을 지우므로 ORM 객체를 그대로 들고 있으면 안 된다.
+    # 표에 선 추가 행 — 아래에서 시나리오 행을 지우므로 ORM 객체가 아니라 값만 떼어 둔다.
     heads = {
         e.category_code: SimpleNamespace(label=e.label, label_en=e.label_en, anchor_key=e.anchor_key)
         for e, _ in _with_shared(db, body.yyyymm, version_type, code, lab_pk, o_custom, f_custom)
@@ -477,14 +455,17 @@ def save_scenario_lab(db: Session, body: CostScenarioSaveIn) -> CostScenarioTabl
 
 
 # ---------- 증감분석 · 외주용역비 내역 시트 ----------
-# 두 시트는 연구소 단위(lab_code, 파트 없음)로 올라온다. 복사 · 다시 만들기 규칙은 비용과 같다:
-# 버전에 그 연구소 행이 아직 없으면 최종본 = 원본, [수정] 저장은 원본에서 다시 복사한 뒤 수정표만 덮는다.
+# 두 시트는 연구소 단위(lab_code, 파트 없음)로 올라온다. 복사 · 다시 만들기 규칙은 비용과 같다.
 _REASON_COLS = (
     "lab_code", "version_type", "yyyymm", "category_key", "block", "mon_label", "plan_value", "prev_value",
     "cur_value", "diff_plan", "diff_prev", "remark_plan", "remark_prev", "prev_label", "cur_label", "source_file",
+    # 양식에 붙인 열의 값 — 수정표가 고치는 칸은 아니고 원본 것을 그대로 따라간다.
+    "extra",
 )
 _REASON_VALS = ("plan_value", "prev_value", "cur_value", "diff_plan", "diff_prev", "remark_plan", "remark_prev")
-_VENDOR_COLS = ("lab_code", "version_type", "yyyymm", "row_no", "category", "project", "company", "description", "source_file")
+_VENDOR_COLS = (
+    "lab_code", "version_type", "yyyymm", "row_no", "category", "project", "company", "description", "source_file", "extra",
+)
 
 
 def _sheet_where(model, yyyymm: int, version_type: str, scenario_code: str):
@@ -583,6 +564,7 @@ def reason_table(db: Session, yyyymm: int, version_type: str, scenario_code: str
                 category_key=cat, label=CATEGORY_LABELS.get(cat, cat), label_en=CATEGORY_LABELS_EN.get(cat, ""),
                 level=order.get(cat, (0, 0))[1], format="hc" if cat == "hc" else "usd", block=block,
                 mon_label=src.mon_label if src else "", original=o, final=f, override=ov,
+                extra=(src.extra or {}) if src else {},
             )
         )
     return ScenarioReasonTable(
@@ -643,7 +625,7 @@ def _save_reason_origin(db: Session, body: ScenarioReasonSaveIn, version_type: s
 
     follow_snap = scenario_follow.snapshot(db, [(body.yyyymm, version_type)])
     rows = _reason_rows(db, body.yyyymm, version_type, SCENARIO_ORIGIN, lab_code)
-    # uploaded_at을 같이 갱신한다 — 취합 화면 지문(state.state_token)이 이 고침을 알아채야 옛 화면의 저장이 덮어쓰지 않는다.
+    # uploaded_at을 갱신한다 — state_token이 알아채야 옛 화면의 저장이 덮어쓰지 않는다.
     now = datetime.now(timezone.utc)
     for key, cell in body.cells.items():
         cat, _, block = key.partition("|")
@@ -712,7 +694,7 @@ def vendor_table(db: Session, yyyymm: int, version_type: str, scenario_code: str
         out.append(
             ScenarioVendorRow(
                 row_no=no, category=r.category, project=r.project, company=r.company, description=r.description,
-                original=to_17(om), final=to_17(fm), override=ov,
+                original=to_17(om), final=to_17(fm), override=ov, extra=r.extra or {},
             )
         )
     return ScenarioVendorTable(

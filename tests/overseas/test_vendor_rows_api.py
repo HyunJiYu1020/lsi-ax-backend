@@ -172,3 +172,20 @@ def test_empty_rows_changes_nothing(db, lab_code):
 
     assert res["replaced"] == 0
     assert _stored(db, lab_code) == before
+
+
+def test_extra_cols_roundtrip(db, lab_code):
+    """양식에 붙인 열의 값(extra {열 머리글: 값})이 저장되고 GET /vendor-rows · GET /state로 그대로 돌아온다."""
+    r1 = _row(lab_code, 1, 1.0)
+    r1.extra = {"계약번호": "C-001", "담당자": "Kim"}
+    save_vendor_rows(body=VendorRowsIn(yyyymm=YM, rows=[r1, _row(lab_code, 2, 2.0)]), db=db)
+
+    stored = {r.row_no: r.extra for r in db.scalars(select(OverseasVendorRow).where(
+        OverseasVendorRow.lab_code == lab_code, OverseasVendorRow.yyyymm == YM))}
+    assert stored == {1: {"계약번호": "C-001", "담당자": "Kim"}, 2: {}}
+    from app.accounts.overseas.endpoints.collect import list_vendor_rows
+    got = {r.row_no: r.extra for r in list_vendor_rows(lab_code=lab_code, version_type=VER, db=db) if r.yyyymm == YM}
+    assert got[1] == {"계약번호": "C-001", "담당자": "Kim"}
+    state = get_overseas_state(yyyymm=YM, db=db)
+    mine = [r for r in state.vendor if r.lab_code == lab_code and r.yyyymm == YM and r.row_no == 1]
+    assert mine and all(r.extra == {"계약번호": "C-001", "담당자": "Kim"} for r in mine)

@@ -45,9 +45,31 @@ def _given(sc: dict, db) -> None:
         upsert_guideline(GuidelineIn(confirm_new_topic=True, **g), db)
 
 
+def _calls(resp) -> list[tuple[str, dict]]:
+    """이번 대화에서 모델이 부른 도구 전부(바로 실행된 것 + 승인 대기). 승인 없이 바로 도는 도구
+    (stage_scenario_edit처럼 저장하지 않는 것)는 pending으로 안 올라오니 대화 기록에서 찾는다."""
+    out = []
+    for m in resp.messages:
+        for part in m.content if isinstance(m.content, list) else []:
+            call = part.get("function_call") if isinstance(part, dict) else None
+            if call:
+                out.append((call["name"], call.get("args") or {}))
+    return out
+
+
 def _check(sc: dict, resp, expect: dict) -> None:
     pending, reply = resp.pending, resp.reply or ""
     where = f"[{sc['id']}] {sc.get('why', '')}\n말: {sc['say']}\n답: {reply[:300]}"
+
+    if "tool_or_asks" in expect and pending is not None:
+        assert pending.name == expect["tool_or_asks"], f"{where}\n→ {pending.name}을 불렀다"
+
+    if "called" in expect:
+        calls = [args for name, args in _calls(resp) if name == expect["called"]]
+        assert calls, f"{where}\n→ {expect['called']}을 부를 줄 알았는데 안 불렀다(부른 것: {[n for n, _ in _calls(resp)]})"
+        for key, want in (expect.get("called_args") or {}).items():
+            got = calls[-1].get(key)
+            assert got == want, f"{where}\n→ {expect['called']} 인자 {key}: {got!r} (기대 {want!r})"
 
     if expect.get("asks_user") or expect.get("no_write_tool"):
         assert pending is None, f"{where}\n→ 묻거나 멈춰야 하는데 {pending.name}을 부르려 했다"
@@ -60,6 +82,8 @@ def _check(sc: dict, resp, expect: dict) -> None:
     # 부분 일치로 본다 — 전체 비교로 두면 도구 인자가 하나 늘 때마다 시나리오를 다 고쳐야 하고,
     # 그러면 아무도 안 고치고 세트가 썩는다.
     for key, want in (expect.get("args") or {}).items():
+        if pending is None and "tool_or_asks" in expect:
+            break  # 되물은 경우 — 인자를 볼 호출이 없다
         got = pending.input.get(key)
         assert got == want, f"{where}\n→ 인자 {key}: {got!r} (기대 {want!r})"
     for key in expect.get("args_absent") or []:

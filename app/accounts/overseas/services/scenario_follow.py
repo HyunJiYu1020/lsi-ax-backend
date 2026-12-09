@@ -5,13 +5,9 @@
   증감분석  연구소 단위. 당월 속보 값 · 사유 두 칸 — 새 원본 + 수정표.
   외주용역  연구소 단위. 건별 월 칸 — 새 원본 + 수정표.
 
-증감분석 · 외주용역의 수정표는 따로 저장하지 않는다(services/scenarios.py 머리 주석): "시나리오 값이 원본과 다른 칸"이
-곧 수정표다. 그래서 원본을 덮어쓴 **뒤에는** 어느 칸이 수정표였는지 알 수 없다 — 원본을 쓰기 **전에** 떠 두고
+수정표는 "시나리오 값이 원본과 다른 칸"이라, 원본을 덮어쓴 뒤에는 알 수 없다 — 쓰기 **전에** 떠 두고
 (snapshot), 쓴 뒤에 원본이 실제로 바뀐 연구소만 다시 만든다(follow).
-
-시나리오에 그 연구소 행이 아직 없으면(시나리오를 만든 뒤에 원본이 올라온 연구소) 표는 원래 원본을 그대로 보여주므로
-손대지 않는다. 원본이 잠기면 시나리오도 잠기고(scenario_lock), 원본이
-열려 있는 동안에는 모든 시나리오가 열려 있다 — 따라가기가 잠금을 넘을 일은 없다.
+시나리오에 그 연구소 행이 없으면 표가 원본을 그대로 보여주므로 손대지 않는다.
 
 쓰는 법: 원본을 쓰는 서비스가 쓰기 전에 `snap = snapshot(db)`, 커밋 전에 `follow(db, snap)`.
 """
@@ -119,7 +115,8 @@ def _load_vendor(db: Session, ym: int, vt: str, codes: list[str]) -> dict:
             months[d.vendor_row_id][d.month - 1] = float(d.amount)
     out: dict = {}
     for r in rows:
-        head = (r.category, r.project, r.company, r.description)
+        # extra(양식에 붙인 열의 값)도 머리에 넣는다 — 그 값만 바뀌어도 따라가게.
+        head = (r.category, r.project, r.company, r.description, r.extra or {})
         out.setdefault((r.scenario_code, r.lab_code), {})[r.row_no] = (head, tuple(months[r.id]))
     return out
 

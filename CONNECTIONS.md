@@ -277,9 +277,7 @@ PLM 과제 전체 + 상태)에 맞춰 서버(`/api/v1/reference/*`)로 옮겼다
 |---|---|---|
 | `DATABASE_URL` | `postgresql+psycopg://slsi:slsi@localhost:5432/slsi` | SQLAlchemy 접속 문자열. `docker compose up db`로 띄운 로컬 Postgres 기준 |
 | `CORS_ORIGINS` | `["http://localhost:5173"]` | 운영 도메인 화이트리스트(JSON 배열). 로컬 개발은 2-3의 regex가 대신 처리하므로 사실상 미사용 |
-| `CHAT_PROVIDER` | `gemini` | 플로팅 채팅(`/api/v1/chat`)이 쓸 LLM. 지금은 `gemini`만 받는다 |
-| `GEMINI_API_KEY` | (없음) | gemini 키. https://aistudio.google.com/apikey 발급 |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | gemini 공급자가 쓸 모델명 |
+| LLM 설정(공급자 · 키 · 모델) | `.env.example` 참고 | 플로팅 채팅(`/api/v1/chat`)과 증감사유 번역이 쓰는 LLM |
 
 업로드 원본 파일은 서버에 보관하지 않는다(업로드 이력 테이블 · S3 저장 없음). `.env`에 옛 `AWS_*` 줄이 남아
 있어도 서버는 모르는 키를 무시한다(`Settings`의 `extra="ignore"`).
@@ -323,9 +321,24 @@ import해서 `mcp.list_tools()` / `mcp.call_tool()`을 직접 호출한다(4-1�
 - `calculate` · `combine_series` · `set_display_unit`은 이 이름 규칙을 안 따르지만 데이터를 바꾸지 않아
   승인 없이 바로 실행된다(`chat.py`의 `SAFE_NON_PREFIXED_TOOLS`).
 
-**시스템 프롬프트는 2층**(`chat.py`의 `_COMMON_RULES` + `_ACCOUNT_RULES`): 계정 무관 공통 규칙에,
-지금 보고 있는 계정(`context.key`)의 전용 규칙만 골라 붙인다. 해외연구소 화면은 약 10,500자, 다른
-계정 화면은 약 6,200자가 된다. 계정이 늘면 `_ACCOUNT_RULES`에 그 계정 블록만 추가하면 된다.
+**시스템 프롬프트는 화면을 따라간다**(`app/shared/core/chat_prompts.py`가 조립): 공통 규칙에, 지금
+보고 있는 화면의 설명('이 화면이 하는 일')과 그 화면의 규칙만 골라 붙인다. 화면은 프런트가 보내는
+`context`의 `key` · `step` · `ref_tab` · `ana`로 가린다.
+
+- 해외연구소 다섯 화면(취합 · 집계 · 증감분석 · 기준정보 › 연구소 · CP 계약)은
+  `chat_prompts_overseas.py`에 있다. 다섯 화면에 모두 붙는 규칙(`EVERY_SCREEN`)과 화면별 규칙으로 나뉜다.
+- 계정에 속하지 않는 화면(기준정보 › 버전 · 환율, 분석 › 시뮬레이션, 실적결산)은 `chat_prompts.py`의
+  `SCREENS`에 있다.
+- 화면을 가릴 수 없는 요청(계정 키만 온 경우)에는 그 계정의 규칙을 전부 붙인다.
+
+**도구도 화면을 따라간다**: 화면마다 `tools`에 적은 도구와 어디서나 쓰는 도구(`COMMON_TOOLS` — 계산 · 오류 조회 ·
+업무 지침)만 모델에게 넘긴다(`screen_tools`). 다른 화면의 도구를 부르면 서버가 실행하지 않고(`chat.py`의
+`_off_screen_hint`), 프롬프트의 화면 안내를 보고 그 일을 하는 화면으로 가라고 답한다. 화면을 가릴 수 없으면 전부 넘긴다.
+어느 화면에도 주지 않는 도구는 `upsert_cost_entry`(원본 직접 수정) · `update_version_status`(버전 완료는 계정 확정을
+따라감) · `update_account`(홈 대시보드)다 — 4-1의 외부 MCP 클라이언트는 이 거름 없이 도구 전부를 받는다.
+
+길이는 취합 · 집계 약 12,000자, 증감분석 약 9,600자, 기준정보 › 연구소 · CP 계약 약 6,600자,
+계정에 속하지 않는 화면 3,400~4,300자다(화면을 못 가리면 해외연구소 전체 약 17,800자).
 
 **어느 도구를 쓸지(행이냐 열이냐, 연구소냐 행이냐 같은 구분)는 프롬프트가 아니라 도구 설명
 (`mcp_server.py`의 `description`)에 적는다** — 4-1의 외부 MCP 클라이언트는 이 프롬프트 없이 도구만

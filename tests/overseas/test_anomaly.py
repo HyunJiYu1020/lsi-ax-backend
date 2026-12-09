@@ -5,6 +5,8 @@
 "걸리는가"만 보지 않고 "안 걸려야 할 것이 안 걸리는가"와 "바꾼 기준이 남는가"를 같이 본다.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi import HTTPException
 
@@ -27,8 +29,8 @@ K = 1000
 
 
 def _detect(vals, base=None, sums=None, reasons=None, periods=None, outs_rows=None,
-            analysis=None, basis_month=None, abases=None, sum_periods=None, avg_keys=None, **over):
-    rules = anomaly.merged_rules([], over or None)
+            analysis=None, basis_month=None, abases=None, sum_periods=None, avg_keys=None, rows=None, **over):
+    rules = anomaly.merged_rules(rows or [], over or None)
     return anomaly.detect(
         vals=vals, base_vals=base, sums=sums, reasons=reasons, rules=rules,
         group_calc=GROUP_CALC, label_of=category_label, leaves_of=resolve_leaves,
@@ -38,7 +40,14 @@ def _detect(vals, base=None, sums=None, reasons=None, periods=None, outs_rows=No
 
 
 def _rules(db):
-    return {r.rule_key: r for r in ov.list_anomaly_rules(db=db)}
+    """검증 항목의 기본 줄(시트 전체 기준)만 — 조건 줄은 같은 rule_key로 뒤에 이어 온다."""
+    return {r.rule_key: r for r in ov.list_anomaly_rules(db=db) if not (r.category_key or r.col_key)}
+
+
+def _cond(rule_key, category_key="", col_key="", enabled=True, pct=None, amount=None, ratio=None):
+    """조건 행(특정 계정 행 · 기간 열에 건 기준) 한 줄 — anomaly_rules 행과 같은 모양."""
+    return SimpleNamespace(id=None, rule_key=rule_key, category_key=category_key, col_key=col_key,
+                           enabled=enabled, pct=pct, amount=amount, ratio=ratio)
 
 
 # ---------- 판정 규칙 (DB 없이) ----------
@@ -354,6 +363,18 @@ def test_blank_cell_is_not_zero():
 
     zeros = _detect({"sal": [0] * 12})
     assert [f for f in zeros if f["rule"] == "missing_cell"] == []
+
+
+def test_blank_row_is_not_a_jump():
+    """월 칸을 하나도 안 적은 행은 급변이 아니다 — 빈칸을 0으로 세면 "전실행 대비 -100%"로 걸려서
+    전실행이 가장 컸던 달 한 칸만 이상값 색이 되고, 빈 시트가 계정마다 다른 자리에 얼룩진다.
+    그 행은 빈칸으로만 알린다. 0으로 보고한 행은 금액이 준 것이라 그대로 급변이다."""
+    base = {"sal": [100 * K] * 12}
+    blank = _detect({"sal": [None] * 12}, base)
+    assert [f["rule"] for f in blank] == ["missing_cell"]
+
+    zeros = _detect({"sal": [0] * 12}, base)
+    assert [f["rule"] for f in zeros] == ["jump", "missing_reason"]
 
 
 def test_blank_cells_are_one_finding_per_category():
@@ -701,3 +722,252 @@ def test_period_check_follows_the_account_setting():
     # 같은 파일을 기본 설정(인력만 평균)으로 보면 둘 다 어긋난다
     got = _detect(vals, periods=per)
     assert {f["category_key"] for f in got if f["rule"] == "period_mismatch"} == {"sal", "hc"}
+
+
+# ---------- 행 · 열 조건 ----------
+
+
+def test_row_condition_overrides_the_sheet_wide_rule_for_that_account_only():
+    """"급여는 5% 넘으면 알려줘" — 급여 행만 5%로 보고 나머지는 전체 기준(10%) 그대로다.
+    조건이 안 정한 금액 하한은 전체 기준 것을 물려받는다."""
+    vals = {"sal": [107 * K] * 12, "travel": [107 * K] * 12}       # 둘 다 +7%, 변동액 $84K
+    base = {"sal": [100 * K] * 12, "travel": [100 * K] * 12}
+    assert [f for f in _detect(vals, base) if f["rule"] == "jump"] == []
+
+    hit = [f["category_key"] for f in _detect(vals, base, rows=[_cond("jump", "sal", pct=5)]) if f["rule"] == "jump"]
+    assert hit == ["sal"]
+
+    # +0.5%, 변동액 $6K — 조건의 비율(0.1%)은 넘지만 물려받은 금액 하한($10K)에 못 미친다
+    small = {"sal": [100.5 * K] * 12}
+    assert [f for f in _detect(small, base, rows=[_cond("jump", "sal", pct=0.1)]) if f["rule"] == "jump"] == []
+
+
+def test_column_condition_turns_a_check_off_for_that_column_only():
+    """"12월은 빈칸 안 알려줘도 돼" — 12월 칸만 빈칸 검사에서 빠진다."""
+    vals = {"sal": [10 * K] * 10 + [None, None]}
+    off_dec = [_cond("missing_cell", col_key="m12", enabled=False)]
+    hit = [f for f in _detect(vals, rows=off_dec) if f["rule"] == "missing_cell"]
+    assert len(hit) == 1 and hit[0]["months"] == [11]
+
+
+def test_the_narrower_condition_wins():
+    """한 칸에 조건이 여럿 걸리면 좁은 대상이 이긴다 — 행+열 > 행 > 열 > 전체."""
+    vals = {"sal": [None] * 12, "bonus": [None] * 12}
+    rows = [
+        _cond("missing_cell", col_key="m12", enabled=False),               # 12월 열은 안 본다
+        _cond("missing_cell", "sal", enabled=True),                        # 그래도 급여 행은 본다
+        _cond("missing_cell", "sal", "m1", enabled=False),                 # 급여 1월만은 안 본다
+    ]
+    hit = {f["category_key"]: f["months"] for f in _detect(vals, rows=rows) if f["rule"] == "missing_cell"}
+    assert hit == {"sal": list(range(2, 13)), "bonus": list(range(1, 12))}
+
+
+def test_a_rule_turned_off_sheet_wide_still_runs_where_a_condition_turns_it_on():
+    """전체는 꺼 두고 특정 행에만 켠 항목 — 그 행은 검사한다."""
+    vals = {"sal": [-1 * K] + [10 * K] * 11, "travel": [-1 * K] + [10 * K] * 11}
+    hit = [f["category_key"] for f in _detect(vals, rows=[_cond("negative", "sal")], negative={"enabled": False})
+           if f["rule"] == "negative"]
+    assert hit == ["sal"]
+
+
+def test_period_columns_can_carry_their_own_tolerance():
+    """연간 열만 허용 오차를 넓힌다 — 분기 칸은 전체 기준(0.5K$) 그대로 걸린다."""
+    vals = {"sal": [10 * K] * 12}
+    periods = {"sal": [32 * K, 30 * K, 30 * K, 30 * K, 122 * K]}        # 1Q · 연간이 2K$씩 어긋난다
+    wide_year = [_cond("period_mismatch", col_key="y", amount=5 * K)]
+    hit = [f["month"] for f in _detect(vals, periods=periods, rows=wide_year) if f["rule"] == "period_mismatch"]
+    assert hit == [13]
+
+
+def test_condition_rows_are_listed_under_their_item_and_can_be_deleted(db):
+    """조건 줄은 그 항목의 기본 줄 바로 뒤에 온다. 추가 · 수정 · 삭제가 이력에 대상과 함께 남는다."""
+    n_base = len(ov.list_anomaly_rules(db=db))
+    out = ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5), db=db)
+    assert len(out) == n_base + 1
+    i = next(i for i, r in enumerate(out) if r.rule_key == "jump" and not r.category_key)
+    cond = out[i + 1]
+    assert (cond.rule_key, cond.category_key, cond.target) == ("jump", "sal", "급여 행")
+    assert cond.pct == 5 and cond.amount == out[i].amount            # 안 정한 금액은 기본 줄 값을 따른다
+    assert "5%" in cond.desc and cond.id
+    assert out[i].row_kind == "leaf" and out[i].col_opts == []        # 급변은 행만 고를 수 있다
+    assert _rules(db)["jump"].pct == out[i].pct                       # 기본 줄은 그대로다
+
+    hist = ov.list_anomaly_rule_history(db=db)[0]
+    assert (hist.category_key, hist.target, hist.before) == ("sal", "급여 행", None) and hist.after["pct"] == 5
+
+    ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="jump", category_key="sal", enabled=False), db=db)
+    assert len(ov.list_anomaly_rules(db=db)) == n_base + 1            # 같은 대상은 한 줄 — 새로 생기지 않는다
+
+    out = ov.delete_anomaly_rule(cond.id, db=db)
+    assert len(out) == n_base
+    assert ov.list_anomaly_rule_history(db=db)[0].after is None
+
+
+def test_an_added_item_can_carry_its_own_name(db):
+    """추가한 항목은 이름을 붙일 수 있다 — 안 붙이면 검사 종류 이름으로 보인다.
+    한 번에 이름 · 대상 · 값을 다 보내 만든다. 기본 항목의 이름은 바꾸지 못한다."""
+    out = ov.upsert_anomaly_rule(
+        AnomalyRuleIn(rule_key="jump", category_key="sal", label="급여 급변", pct=5, amount=20 * K, enabled=True), db=db)
+    item = next(r for r in out if r.category_key == "sal")
+    assert (item.label, item.target, item.sheet, item.pct, item.amount) == ("급여 급변", "급여 행", "비용", 5, 20 * K)
+    assert _rules(db)["jump"].label == "급변"
+
+    out = ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="jump", category_key="travel", pct=7), db=db)
+    assert next(r for r in out if r.category_key == "travel").label == "급변"
+
+    with pytest.raises(HTTPException) as e:
+        ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="jump", label="내 급변"), db=db)
+    assert e.value.status_code == 400
+
+
+def test_approval_sentence_says_add_or_change_in_screen_words(db):
+    """챗봇 승인 카드의 문장 — 새 줄이 생기면 '추가', 있던 줄이면 '바꿉니다'라고 하고, 계정 키(sal) · 인자 이름
+    (pct) 대신 화면 말(급여 행 · 5%)로 적는다. 문장을 만든다고 저장되지는 않는다."""
+    from app.accounts.overseas.services import anomaly_rules as svc
+
+    n = len(ov.list_anomaly_rules(db=db))
+    add = svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5))
+    assert add.startswith("검증 항목을 추가합니다 — 급변 · 급여 행: 전실행 대비 5% 이상 그리고 변동액 $10K 이상")
+    assert "sal" not in add and "pct" not in add
+    assert len(ov.list_anomaly_rules(db=db)) == n
+
+    ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5), db=db)
+    again = svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", pct=7))
+    assert again == ("검증 항목 기준을 바꿉니다 — 급변 · 급여 행: 전실행 대비 5% 이상 그리고 변동액 $10K 이상"
+                     " → 전실행 대비 7% 이상 그리고 변동액 $10K 이상")
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5)).startswith("바뀌는 것이 없습니다")
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", enabled=False)) == "검증 항목을 끕니다 — 급변 · 급여 행"
+
+    # 기본 항목(전체)
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="급변", pct=50)) == (
+        "검증 항목 기준을 바꿉니다 — 급변 · 전체: 전실행 대비 10% 이상 그리고 변동액 $10K 이상"
+        " → 전실행 대비 50% 이상 그리고 변동액 $10K 이상")
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="missing_reason", enabled=False)) == "검증 항목을 끕니다 — 사유 누락 · 전체"
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", reset=True)).startswith("검증 항목을 기본값으로 되돌립니다 — 급변 · 전체")
+    # 열에 거는 항목 · 끈 채로 추가 · 이름 붙여 추가
+    off = svc.change_note(db, AnomalyRuleIn(rule_key="missing_cell", col_key="m12", enabled=False))
+    assert off.startswith("검증 항목을 추가합니다 — 빈칸 · 12월 열: 이 대상은 검사하지 않음")
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="travel", label="출장 급변", pct=30)).startswith(
+        "검증 항목을 추가합니다 — 출장 급변 · ")
+    # 읽을 수 없는 요청은 문장을 만들지 않는다(거절은 저장 단계가 한다)
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="nope", pct=5)) is None
+    assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="없는계정", pct=5)) is None
+
+
+def test_a_save_that_changes_nothing_is_bounced():
+    """"12월은 빈칸 안 알려줘도 돼"에 모델이 끄기를 빼먹고 대상만 보내면, 승인받기 전에 돌려보내 다시 부르게 한다 —
+    그대로 저장되면 효과 없는 줄만 생긴다. 값이나 사용 여부가 있으면 통과한다."""
+    from app.shared.endpoints.chat import _anomaly_empty_hint as hint
+
+    assert "enabled=false" in hint("set_anomaly_rule", {"rule_key": "missing_cell", "col_key": "m12", "note": "12월은 빈칸 안 알려줘도 돼"})
+    assert hint("set_anomaly_rule", {"rule_key": "missing_cell", "col_key": "m12", "enabled": False}) is None
+    assert hint("set_anomaly_rule", {"rule_key": "jump", "category_key": "sal", "pct": 5}) is None
+    assert hint("set_anomaly_rule", {"rule_key": "jump", "reset": True}) is None
+    assert hint("delete_anomaly_rule_target", {"rule_id": 1}) is None
+
+
+def test_a_period_the_user_named_must_not_be_dropped():
+    """"12월은 빈칸 안 알려줘도 돼"에 모델이 12월 열을 빼고 끄기만 보내면 빈칸 검사 전체가 꺼진다 — 승인 전에 돌려보낸다.
+    열을 넣었거나 기간을 말하지 않았으면 통과한다. 그 열에 못 거는 검사(급변)는 저장하지 말고 물으라고 한다."""
+    from app.shared.endpoints.chat import _anomaly_period_hint as hint
+
+    said = "12월은 빈칸 안 알려줘도 돼"
+    assert "col_key=m12" in hint("set_anomaly_rule", {"rule_key": "missing_cell", "enabled": False, "note": said})
+    assert hint("set_anomaly_rule", {"rule_key": "missing_cell", "col_key": "m12", "enabled": False, "note": said}) is None
+    assert hint("set_anomaly_rule", {"rule_key": "missing_cell", "enabled": False, "note": "빈칸은 안 알려줘도 돼"}) is None
+    assert "col_key=q3" in hint("set_anomaly_rule", {"rule_key": "빈칸", "enabled": False, "note": "3분기는 빈칸 빼줘"})
+    assert "col_key=y" in hint("set_anomaly_rule", {"rule_key": "period_mismatch", "amount": 1, "note": "연간 합은 1K까지 봐줘"})
+    cannot = hint("set_anomaly_rule", {"rule_key": "jump", "pct": 20, "note": "12월은 급변 20% 넘을 때만 알려줘"})
+    assert "걸 수 없는 검사" in cannot and "물어라" in cannot
+    assert hint("set_anomaly_rule", {"rule_key": "jump", "pct": 20, "note": "급변은 20% 넘을 때만 알려줘"}) is None
+    assert hint("set_anomaly_rule", {"rule_key": "jump", "pct": 20, "note": "2026년 기준 120% 넘으면"}) is None
+
+
+def test_a_target_the_check_cannot_take_is_bounced_before_approval():
+    """급변을 12월 열에, 합계 불일치를 입력 계정에 거는 요청은 승인 카드를 띄우기 전에 돌려보낸다 —
+    저장 단계에서야 거절되면 사용자는 "추가합니다"에 승인을 누른 뒤 실패를 본다."""
+    from app.shared.endpoints.chat import _anomaly_target_hint as hint
+
+    assert "걸 수 없습니다" in hint("set_anomaly_rule", {"rule_key": "jump", "col_key": "m12", "pct": 20})
+    assert "소계·합계 행에 겁니다" in hint("set_anomaly_rule", {"rule_key": "sum_mismatch", "category_key": "sal", "amount": 1})
+    assert hint("set_anomaly_rule", {"rule_key": "jump", "category_key": "sal", "pct": 5}) is None
+    assert hint("set_anomaly_rule", {"rule_key": "missing_cell", "col_key": "m12", "enabled": False}) is None
+    assert hint("set_anomaly_rule", {"rule_key": "jump", "pct": 50}) is None
+
+
+def test_adding_an_item_with_nothing_to_apply_is_rejected(db):
+    """대상만 있고 기준값도 사용 여부도 없는 추가는 받지 않는다 — 전체 기준과 똑같은 줄이 하나 더 생길 뿐이다."""
+    n = len(ov.list_anomaly_rules(db=db))
+    with pytest.raises(HTTPException) as e:
+        ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="missing_cell", col_key="m12"), db=db)
+    assert e.value.status_code == 400
+    assert len(ov.list_anomaly_rules(db=db)) == n
+    out = ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="missing_cell", col_key="m12", enabled=False), db=db)
+    assert [(r.target, r.enabled) for r in out if r.col_key == "m12"] == [("12월 열", False)]
+
+
+def test_delete_sentence_names_the_row_not_its_id(db):
+    """삭제 승인 문장은 번호가 아니라 어느 줄인지(이름 · 대상 · 기준)를 말한다. 기본 항목 · 없는 번호는 문장이 없다."""
+    from app.accounts.overseas.services import anomaly_rules as svc
+
+    out = ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5), db=db)
+    rid = next(r.id for r in out if r.category_key == "sal")
+    note = svc.delete_note(db, rid)
+    assert note.startswith("검증 항목을 삭제합니다 — 급변 · 급여 행: 전실행 대비 5% 이상")
+    assert str(rid) not in note
+    assert svc.delete_note(db, _rules(db)["jump"].id) is None
+    assert svc.delete_note(db, 10**9) is None
+    assert any(r.id == rid for r in ov.list_anomaly_rules(db=db))
+
+
+def test_tool_result_tells_added_from_changed():
+    """챗봇 도구 결과 — 저장 전후 목록을 견줘 '추가했습니다' · '변경했습니다' · '바뀐 것이 없습니다'를 가린다.
+    기본 기준을 바꿔서 따라 바뀐 다른 줄은 이 요청의 결과로 치지 않는다."""
+    from app.mcp_server import _anomaly_change_result as res
+
+    def row(rk, cat="", col="", pct=10, **kw):
+        return dict({"id": None, "rule_key": rk, "category_key": cat, "col_key": col, "label": "급변",
+                     "target": "급여 행" if cat else "전체", "desc": f"{pct}%", "enabled": True, "pct": pct}, **kw)
+
+    base, sal5, sal7 = row("jump"), row("jump", "sal", pct=5, id=3), row("jump", "sal", pct=7, id=3)
+    added = res([base], [base, sal5], "sal", "")
+    assert added["result"] == "검증 항목을 추가했습니다" and added["item"]["target"] == "급여 행"
+    changed = res([base, sal5], [base, sal7], "sal", "")
+    assert changed["result"] == "검증 항목 기준을 변경했습니다"
+    assert (changed["before"]["desc"], changed["item"]["desc"]) == ("5%", "7%")
+    assert res([base, sal5], [base, sal5], "sal", "")["result"].startswith("바뀐 것이 없습니다")
+    base50 = row("jump", pct=50)
+    assert res([base, sal5], [base50, sal5], "", "")["item"]["target"] == "전체"
+
+
+def test_base_items_cannot_be_deleted_and_bad_targets_are_rejected(db):
+    """기본 검증 항목은 지우지 못한다(끄기만). 그 항목이 못 거는 대상은 받지 않는다."""
+    base_id = _rules(db)["jump"].id
+    assert base_id
+    with pytest.raises(HTTPException) as e:
+        ov.delete_anomaly_rule(base_id, db=db)
+    assert e.value.status_code == 400
+
+    for body in [
+        AnomalyRuleIn(rule_key="jump", col_key="m12", pct=5),                  # 급변은 연간 합으로 봐서 열이 없다
+        AnomalyRuleIn(rule_key="jump", category_key="labor", pct=5),           # 소계 행에는 급변을 걸지 않는다
+        AnomalyRuleIn(rule_key="sum_mismatch", category_key="sal", amount=1),  # 합계 불일치는 소계 행에 건다
+        AnomalyRuleIn(rule_key="period_mismatch", col_key="m3", amount=1),     # 기간 합은 분기 · 연간 열만
+        AnomalyRuleIn(rule_key="missing_column", category_key="sal", enabled=False),
+        AnomalyRuleIn(rule_key="missing_cell", category_key="없는계정", enabled=False),
+        AnomalyRuleIn(rule_key="missing_cell", category_key="sal", amount=1),  # 빈칸은 금액 기준이 없다
+        AnomalyRuleIn(rule_key="jump", category_key="sal", reset=True),
+    ]:
+        with pytest.raises(HTTPException) as e:
+            ov.upsert_anomaly_rule(body, db=db)
+        assert e.value.status_code == 400, body
+
+
+def test_scan_applies_saved_conditions(db):
+    """저장한 조건이 검사에 실제로 걸린다 — 12월 빈칸 조건을 끄면 그 칸이 findings에서 빠진다."""
+    vals = {"travel": [12 * K] * 11 + [None]}
+    before = [f for f in _scan(db, vals=vals).findings if f.rule == "missing_cell"]
+    assert before and before[0].months == [12]
+
+    ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="missing_cell", col_key="m12", enabled=False), db=db)
+    assert [f for f in _scan(db, vals=vals).findings if f.rule == "missing_cell"] == []

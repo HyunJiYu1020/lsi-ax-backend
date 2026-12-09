@@ -12,12 +12,10 @@ class VersionData(BaseModel):
     (공통 RULE: 빈칸 처리). PUT으로 None을 보내면 그 달은 저장하지 않고 미등록으로 둔다."""
 
     d: dict[str, dict[str, list[float | None]]]  # pk -> category_key -> [12 months]
-    # 저장돼 있는 1Q~4Q · 연간 다섯 칸. pk -> category_key -> [q1,q2,q3,q4,year]. **읽기 전용**이다 —
-    # 화면이 그대로 그리라고 내려주는 값이고, 여기로 다시 받지는 않는다(쓰기는 cost_periods).
+    # 저장된 1Q~4Q · 연간. pk -> category_key -> [q1,q2,q3,q4,year]. 읽기 전용(쓰기는 cost_periods).
     per: dict[str, dict[str, list[float | None]]] = {}
-    # 비고(cost_entries.memo). pk -> category_key -> 글. **읽기 전용**이다(per와 같다) — 쓰기는
-    # PUT /overseas/cost-memo로 따로 한다. 일괄 저장이 읽은 비고를 되돌려 보내면 그 사이 다른
-    # 사람이 고친 비고를 덮는다.
+    # 비고(cost_entries.memo). pk -> category_key -> 글. 읽기 전용 — 쓰기는 PUT /overseas/cost-memo.
+    # 일괄 저장으로 되돌려 받으면 그 사이 다른 사람이 고친 비고를 덮는다.
     memo: dict[str, dict[str, str]] = {}
 
 
@@ -35,8 +33,7 @@ class ReasonRow(BaseModel):
 
     lab_code: str
     version_type: str = "forecast"  # forecast(속보) | actual(실적) | plan(경영계획)
-    # 경영계획 차수(P00 · P02). 속보·실적은 빈 문자열. 경영계획 행의 yyyymm은 계획 연도*100+1로 저장된다
-    # (보낸 값의 연도만 읽는다 — services/versions.row_version_key).
+    # 경영계획 차수(P00 · P02). 속보·실적은 빈 문자열. 경영계획 행의 yyyymm은 연도만 읽어 계획 연도*100+1로 저장된다.
     version_code: str = ""
     slot: str = ""  # 응답에만 담는 자리(cur · prev · prior · plan). 저장되는 값이 아니다
     yyyymm: int = 0
@@ -53,6 +50,8 @@ class ReasonRow(BaseModel):
     prev_label: str = ""
     cur_label: str = ""
     source_file: str = ""
+    # [업로드 양식 관리]로 증감분석 시트에 붙인 열의 값 {열 머리글: 값}. 연간 블록(y) 행에만 온다.
+    extra: dict[str, str] = {}
 
 
 class VendorRow(BaseModel):
@@ -73,6 +72,8 @@ class VendorRow(BaseModel):
     description: str = ""  # Description / Purpose
     m: list[float] = []  # 1~12월 금액
     source_file: str = ""
+    # [업로드 양식 관리]로 외주용역 시트에 붙인 열에 연구소가 채운 값 {열 머리글: 값}
+    extra: dict[str, str] = {}
 
 
 class VendorRowsIn(BaseModel):
@@ -84,8 +85,7 @@ class VendorRowsIn(BaseModel):
 
     yyyymm: int  # 편성 기준연월(202609). 월 금액을 어느 해 디테일로 저장할지 + 행에 yyyymm이 없을 때 쓸 연월(ReasonRowsIn과 같다)
     rows: list[VendorRow]
-    # 동시 편집 보호 — /overseas/state와 같은 지문을 쓴다(한 화면의 자료라 충돌 판정도 같아야 한다).
-    # 빈 문자열이면 검사하지 않는다.
+    # 동시 편집 보호 — /overseas/state와 같은 지문. 빈 문자열이면 검사하지 않는다.
     state_token: str = ""
 
 
@@ -133,10 +133,8 @@ class CpRowsIn(BaseModel):
 
     rows: list[CpRow]
     state_token: str = ""  # /overseas/state와 같은 지문. 빈 문자열이면 검사하지 않는다
-    # 올라와 있는 계약을 **줄이는** 교체(POC 수 · 직급 행 수 · 총 계약금 중 하나라도 감소)를
-    # 허용할지. 기본은 거부(400)다 — CP는 연도 단위 전체 교체라, 파싱이 깨진 업로드 한 번이
-    # 그 해 계약을 통째로 지운다.
-    # 화면이 "POC 3개 → 1개로 바뀝니다. 계속할까요?"를 물어 "예"를 받았을 때만 true로 보낸다.
+    # 계약을 줄이는 교체(POC 수 · 직급 행 수 · 총 계약금 감소)를 허용할지. 기본 거부(400) —
+    # CP는 연도 단위 전체 교체라 깨진 업로드 한 번이 그 해 계약을 지운다. 사람이 확인했을 때만 true.
     confirm_shrink: bool = False
 
 
@@ -150,32 +148,20 @@ class OverseasState(BaseModel):
     vendor: list[VendorRow] = []  # 외주용역 상세 (연구소×버전 단위로 전체 교체 — 업로드마다 행 수가 달라짐)
     cp: list[CpRow] = []  # CP 계약 업로드 (연도 단위로 전체 교체 — 연 1회 올리는 파일)
     # CpRowsIn.confirm_shrink와 같다 — 일괄 저장으로 CP를 보낼 때도 줄이는 교체는 확인이 필요하다.
-    # 전용 API(PUT /overseas/cp-rows)를 쓰는 지금 화면은 cp를 빈 배열로 보내므로 해당되지 않는다.
     confirm_cp_shrink: bool = False
-    # **이번 업로드로 들어온** 1Q~4Q · 연간. pk -> category_key -> [q1,q2,q3,q4,year] (당월 속보만).
-    # 연구소가 파일에 적어 보낸 숫자를 월 합으로 고치지 않고 그대로 저장한다 — 연구소 보고서와
-    # 글자 단위로 같아야 하고, 월 합과 다르면 그 차이는 "기간 합 불일치"로 따로 알린다.
-    #
-    # V["cur"].per(읽기)와 **일부러 다른 필드**다. GET이 준 상태를 그대로 PUT으로 돌려보내는 저장이
-    # 많은데, 읽은 per를 그대로 쓰기로 받으면 월을 고쳐 저장해도 지난 분기 값이 그대로 다시 박혀서
-    # 분기·연간이 월과 어긋난 채 멈춘다. 업로드를 반영하는 그 순간에만 이 필드가 채워져 온다.
+    # 이번 업로드로 들어온 1Q~4Q · 연간. pk -> category_key -> [q1,q2,q3,q4,year] (당월 속보만).
+    # 파일 숫자를 월 합으로 고치지 않고 그대로 저장한다(월 합과 다르면 "기간 합 불일치"로 알린다).
+    # V["cur"].per(읽기)와 일부러 다른 필드다 — 읽은 per를 쓰기로 받으면 월을 고쳐도 옛 분기 값이 다시 박힌다.
     cost_periods: dict[str, dict[str, list[float | None]]] = {}
-    # **화면에서 월 값을 고친** 행. pk -> [category_key, ...] (당월 속보만). 그 행에 저장돼 있던
-    # 1Q~4Q·연간(파일에 적혀 온 칸)을 지운다 — 남겨 두면 월을 고쳐도 분기·연간이 옛 파일 값에
-    # 묶여 재계산되지 않는다. 고친 행과 그 위 소계 행들이 온다. 지운 뒤에 cost_periods를 쓰므로
-    # 같은 저장에 업로드가 실려 오면 업로드 값이 이긴다.
+    # 화면에서 월 값을 고친 행(과 그 위 소계). pk -> [category_key, ...] (당월 속보만). 저장된 파일
+    # 1Q~4Q·연간을 지워 재계산되게 한다. 지운 뒤 cost_periods를 쓰므로 같은 저장의 업로드 값이 이긴다.
     cost_periods_clear: dict[str, list[str]] = {}
-    # V["plan"] 자리의 경영계획 차수(version_code). GET에서는 V["plan"]이 **어느 차수인지**(적용 차수 —
-    # ★ → 확정 최신 → 최신), PUT에서는 V["plan"]을 **어느 차수에 쓸지**다. PUT에서 비워 보내면 최종(★)으로
-    # 확정되지 않은 최신 차수에 쓰고, 최종 확정된 차수는 덮지 않는다(덮으면 지난 보고가 소급해서 바뀐다 · core/plan_lock).
+    # V["plan"] 자리의 경영계획 차수. GET은 읽은 차수(★ → 확정 최신 → 최신), PUT은 쓸 차수.
+    # PUT에서 비우면 ★ 확정 안 된 최신 차수에 쓴다 — 확정 차수를 덮으면 지난 보고가 소급해서 바뀐다.
     plan_version_code: str = ""
-    # 각 자리가 가리키는 버전. "202608|actual"처럼 기준연월|종류이고, 경영계획은 "2026|P02"다.
-    # 전실행이 어느 달인지는 서버만 아는 규칙이라(속보 M → 실적 M-1, 실적 M → 같은 달 속보 M)
-    # 받는 쪽이 다시 계산하지 않게 답을 같이 내려준다.
+    # 각 자리가 가리키는 버전("202608|actual", 경영계획은 "2026|P02"). 전실행 규칙은 서버만 알아서 답을 같이 내려준다.
     slots: dict[str, str] = {}
-    # 동시 편집 보호. GET이 "지금 상태의 지문"을 담아 내려주고, PUT은 그걸 그대로
-    # 돌려보낸다. 그 사이 다른 세션이 저장했으면 지문이 달라져 있어 409로 막는다.
-    # 빈 문자열이면 검사하지 않는다.
+    # 동시 편집 보호 — GET이 준 지문을 PUT이 돌려보내고, 그 사이 다른 저장이 있었으면 409. 빈 문자열이면 검사 안 함.
     state_token: str = ""
 
 
@@ -190,8 +176,7 @@ class LabOut(BaseModel):
     currency: str
     is_active: bool
     memo: str = ""
-    # 파트가 나뉜 연구소에서 나중에 붙인 파트인가(그 연구소의 처음 파트들보다 늦게 생긴 파트) — [업로드 양식 관리]가
-    # 이 파트 시트에만 삭제(✕)를 단다. 처음부터 있던 파트 · 총계 · 파트 없는 연구소는 False.
+    # 나중에 붙인 파트인가 — [업로드 양식 관리]가 이 파트 시트에만 삭제(✕)를 단다.
     added: bool = False
 
 
@@ -211,22 +196,19 @@ class LabIn(BaseModel):
     SARC처럼 lab_code 하나에 파트(pk)가 여러 개면 currency·is_active·sort_order는 그 파트들에
     동일하게 적용된다 (화면에 파트별로 나눠서 고치는 입력란이 없음)."""
 
-    # 연구소 코드 — 데이터가 연구소를 가리키는 열쇠라 한 번 정하면 바뀌지 않는다. 새 연구소는 비워 보내면 서버가
-    # 이름과 상관없는 번호(LAB21)로 만든다 — 이름에서 만들면 이름을 고친 뒤 코드만 옛 이름으로 남는다.
+    # 연구소 코드 — 한 번 정하면 바뀌지 않는다. 새 연구소는 비우면 서버가 이름과 무관한 번호(LAB21)로 만든다.
     lab_code: str | None = None
     name: str  # 연구소명 — 파트가 나뉜 연구소는 파트 전부의 연구소명이 이 값으로 바뀐다
     currency: str
     is_active: bool = True
-    # 메모. None이면 "안 건드림"(지금 값 유지) — 메모를 모르는 호출부(챗봇의 upsert_lab 등)가 보내지 않아도
-    # 사람이 적어 둔 메모가 지워지지 않게. 지우려면 ""를 보낸다.
+    # 메모. None이면 지금 값 유지(메모를 모르는 호출부가 지우지 않게), 지우려면 "".
     memo: str | None = None
-    # 새로 붙일 파트(파트명 + 사용 여부). 이미 파트가 나뉜 연구소(SARC)에만 붙일 수 있다. 파트코드는 서버가 이름과
-    # 상관없는 번호(P1 · P2 …)로 만든다 — 파트명은 고칠 수 있어서, 이름에서 코드를 만들면 고친 뒤 코드만 옛 이름으로 남는다.
+    # 새로 붙일 파트(파트명 + 사용 여부). 이미 파트가 나뉜 연구소에만. 파트코드는 서버가 번호(P1 · P2 …)로 만든다.
     new_parts: list["NewPartIn"] = []
     # 파트명 수정(파트코드 → 새 파트명). None이면 안 건드림. 파트명이 업로드 양식의 파트 비용 시트명이다.
     part_names: dict[str, str] | None = None
-    # 파트별 사용 여부(파트코드 → 켬/끔). 연구소 사용(is_active)이 꺼져 있으면 파트 전부 끈다. None이면 파트마다 지금
-    # 값을 그대로 둔다(연구소를 다시 켰는데 파트가 전부 꺼져 있으면 전부 켠다) — 파트를 모르는 호출부(챗봇)용.
+    # 파트별 사용 여부(파트코드 → 켬/끔). 연구소가 꺼지면 파트 전부 끈다. None이면 지금 값 유지
+    # (연구소를 다시 켰는데 파트가 전부 꺼져 있으면 전부 켠다).
     part_active: dict[str, bool] | None = None
 
 
@@ -272,8 +254,7 @@ class CostEntryIn(BaseModel):
     version_type: str  # forecast(속보) | actual(실적)
     category_key: str
     yyyymm: int  # 편성 기준 연월 YYYYMM 6자리 정수 (cost_entries.yyyymm)
-    month: int  # 이 금액이 속한 달. 기본 1~12는 yyyymm 연도 그대로, 13~24는 그다음 연도 1~12월(기간을
-    # 12개월 너머로 늘려 받을 때 씀), 25~36은 그다음다음 연도… 식으로 12개씩 다음 해로 넘어간다.
+    month: int  # 이 금액이 속한 달. 1~12는 yyyymm 연도, 13~24는 다음 연도 1~12월 … 12개씩 다음 해로 넘어간다.
     amount: float
 
 
@@ -284,8 +265,7 @@ class CostEntryOut(BaseModel):
     yyyymm: int
     year: int
     month: int
-    # None = 그 달 칸이 아예 등록되지 않았다는 뜻(미업로드). 0.0("0으로 올라옴")과 구분해야 하므로
-    # 0으로 치환하지 않는다 — 챗봇도 이 값을 "없음"으로 읽고 "0원"이라고 답하면 안 된다.
+    # None = 그 달 칸이 등록되지 않음(미업로드). 0.0과 구분해야 하므로 0으로 치환하지 않는다.
     amount: float | None
 
 
@@ -297,36 +277,21 @@ class ExtraRowIn(BaseModel):
     label_en: str = ""  # Cost Element(영문)
     yyyymm: int  # v가 속한 편성 기준 연월 YYYYMM 6자리 정수 (cost_entries.yyyymm)
     anchor_key: str | None = None  # 표에서 이 계정(core.js OV_EL의 k) 바로 뒤에 끼워 넣는다. None이면 맨 끝
-    # 원시 행(is_derived=False)의 월별 값. 12개월(기본) 또는 12의 배수(24·36…, 기간을 12개월 너머로
-    # 늘려 받을 때). 파생 행은 값을 저장하지 않고 formula로 매번 계산하므로 비워 보내면 된다.
-    # None인 달은 미등록(빈칸)이라 저장하지 않는다 — 0으로 올라온 달과 구분된다.
-    # None은 "금액은 건드리지 마라"는 뜻이다(이미 있는 행의 이름·위치만 고칠 때) — []와 구분한다.
-    # 금액을 되보내게 하면 그 왕복에서 값이 상할 수 있다: 화면이 K$ 단위면 서버가 받은 금액을
-    # 1000배 하는데(chat.py _to_stored_dollar), 조회해서 받은 $ 값을 그대로 되보내면 1000배 커진다.
+    # 원시 행의 월별 값. 12개월 또는 12의 배수. 파생 행은 formula로 계산하므로 비워 보낸다.
+    # None인 달은 미등록이라 저장하지 않는다. 필드 자체가 None이면 금액은 건드리지 않는다(이름·위치만 고칠 때) —
+    # 금액을 되보내게 하면 K$ 환산 왕복에서 1000배로 부풀 수 있다.
     v: list[float | None] | None = None
-    # 파일에 적혀 온 1Q~4Q·연간 칸 [1Q,2Q,3Q,4Q,연간] — 고정 계정(state의 cost_periods)과 같은
-    # 규칙으로, 추가 행도 연구소가 보고한 공식 분기·연간을 월 합으로 덮지
-    # 않고 그대로 보여주기 위해 받는다. None이면 "건드리지 않는다"(이름·자리만 고치는 저장),
-    # 리스트면 그 행의 분기·연간 전체 교체다 — []는 지운다는 뜻이다(분기 칸 없이 다시 올라온
-    # 파일이 지난 파일의 분기값을 남기면 안 된다. cost_headers가 전체 교체인 것과 같은 이유).
+    # 파일에 적혀 온 [1Q,2Q,3Q,4Q,연간] — 고정 계정처럼 보고한 분기·연간을 월 합으로 덮지 않는다.
+    # None이면 건드리지 않고, 리스트면 전체 교체([]는 지움 — 분기 칸 없는 재업로드가 옛 값을 남기면 안 된다).
     per: list[float | None] | None = None
-    # 동시 편집 지문(services/state.state_token) — vendor-rows·cp-rows와 같은 규칙. 보내면 낡았을 때
-    # 409로 거부하고, 응답(ExtraRowOut)에 저장 뒤의 새 지문을 실어 준다. 전용 저장도 지문을
-    # 움직이므로 화면이 새 지문으로 갈아끼우지 않으면 **다음 전체 저장이 자기 저장과 충돌**한다.
-    # 안 보내면(챗봇) 검사하지 않는다.
+    # 동시 편집 지문 — 낡았으면 409, 응답에 새 지문. 화면이 새 지문으로 바꾸지 않으면 다음 전체 저장이
+    # 자기 저장과 충돌한다. 안 보내면 검사하지 않는다.
     state_token: str | None = None
-    # 누가 부르는지. 화면(screen)과 챗봇(chat)에 서로 다른 검사를 걸기 위해 받는다 —
-    # anomaly_rule_logs.source · guidelines.source와 같은 값 체계다.
-    #
-    # 왜 나눠야 하나: 화면의 '+행 추가'는 사람이 표를 보면서 누르는 거라 같은 이름이 이미 있으면
-    # 눈에 보이고, 게다가 화면은 이 PUT의 실패를 무시한다(core.js의 .catch(=>{})) — 여기서 400을
-    # 주면 화면에는 행이 보이는데 서버에는 없는 상태가 조용히 생긴다. 말로 시켜서 표를 못 보는
-    # 챗봇 경로에서만 "이미 있는 행 아닌가요?"를 막는다(anchor_key 가드와 같은 이유).
+    # 누가 부르는지(screen | chat). 같은 이름 행 검사는 표를 못 보는 챗봇에만 건다 — 화면은 이 PUT의
+    # 실패를 무시하므로 400을 주면 화면에만 행이 보이고 서버에는 없는 상태가 생긴다.
     source: str = "screen"
-    # True면 실제로 수집한 비용이 아니라 다른 계정들을 조합(합산·비율 등)해 계산한 파생 행이라는 뜻.
-    # 취합에서 추가한 원시 행과 집계에서 추가한 파생 행을 저장 후에도 구분하기 위해 DB에 남긴다 —
-    # 삭제 권한(원시=취합에서만, 파생=집계에서만)과 표시 규칙(원시=양쪽, 파생=집계만), 그리고
-    # '개발비(A)' 합계에서 파생값을 빼는 판단이 모두 이 플래그에서 나온다.
+    # True면 다른 계정을 조합해 계산한 파생 행(집계에서 추가). 삭제 권한 · 표시 규칙 · '개발비(A)' 합계 제외가
+    # 모두 이 플래그로 갈린다.
     is_derived: bool = False
     # 파생 행의 계산식. 계정을 세로로 묶는다 — {"op":"div_elementwise","operands":["labor","hc"]}는
     # 인건비 ÷ 인력(= 인당인건비). op: sum_elementwise | div_elementwise. 원시 행은 None.
@@ -334,8 +299,7 @@ class ExtraRowIn(BaseModel):
 
 
 class ExtraRowOut(ExtraRowIn):
-    # 파생 행일 때만 채워지는 계산 근거 — "인건비 1,000 ÷ 인력 10 = 100"을 화면·챗봇이 그대로
-    # 보여줄 수 있도록 재료별 월 값과 월별/연간 계산 결과를 서버가 풀어서 내려준다.
+    # 파생 행의 계산 근거("인건비 1,000 ÷ 인력 10 = 100") — 재료별 월 값과 계산 결과.
     basis: dict | None = None
 
 
@@ -352,8 +316,7 @@ class ExtraColIn(BaseModel):
     # 파생 열의 계산식. 월을 가로로 묶는다 — {"op":"sum_months","months":[7,8,9]}는 3분기 합계.
     # op: sum_months | avg_months. 원시 열은 None.
     formula: dict | None = None
-    # 칸을 그리는 형식(값은 원문 그대로 두고 표시만 바꾼다). raw(그대로) |
-    # pct_ratio(0.825 → 82.5%) | pct_plain(82.5 → 82.5%). 글자 값은 형식과 무관하게 원문 그대로다.
+    # 표시 형식(값은 그대로). raw | pct_ratio(0.825 → 82.5%) | pct_plain(82.5 → 82.5%).
     fmt: str = "raw"
 
 
@@ -486,8 +449,7 @@ class VendorProjectRow(BaseModel):
     item_count: int  # 그 과제에 달린 외주용역 건수
     labs: list[str]
     company_count: int
-    # 아래 셋은 비교 버전을 지정했고 그 데이터가 실제로 있을 때만 값이 들어온다. 없으면 0이 아니라
-    # null이다 — 0으로 내려보내면 "증감이 없다"로 읽혀서, 못 구한 걸 구한 것처럼 답하게 된다.
+    # 아래 셋은 비교 데이터가 있을 때만 값이 있다. 없으면 null — 0이면 "증감 없음"으로 읽힌다.
     base_amount: float | None = None
     diff: float | None = None
     status: str | None = None  # 신규 | 종료 | 변동 | 동일
@@ -520,8 +482,7 @@ class OverseasSummaryLab(BaseModel):
 
     lab_code: str
     name: str
-    # 그 연구소(파트 전부)에 등록된 칸이 하나라도 있으면 True. "값이 0이 아닌 칸"이 아니라
-    # "칸이 존재하는가"로 본다 — 전부 0으로 올라온 연구소도 업로드는 된 것이다.
+    # 등록된 칸이 하나라도 있으면 True — 전부 0으로 올라온 연구소도 업로드된 것이다.
     uploaded: bool
 
 
@@ -535,23 +496,24 @@ class OverseasSummary(BaseModel):
     basis_label: str  # "26.09" — 카드 제목의 "(26.09 속보 기준)"
     period: str  # y(연간) | q1~q4 | m1~m12
     version: str  # cur | prev | prior | plan
-    # 집계표와 같은 "어느 버전을 읽었는가". version_type은 **읽은** 버전의 종류라 version=prev면 요청한
-    # version_type이 아니라 전실행의 종류가 온다(forecast|actual|plan). version_label은 "26.08 실적"처럼
-    # 화면·챗봇이 그대로 쓰는 문장이다 — 양쪽이 따로 만들면 같은 버전을 다르게 부른다.
+    # 읽은 버전. version_type은 읽은 버전의 종류(version=prev면 전실행의 종류), version_label은
+    # 화면·챗봇이 그대로 쓰는 이름("26.08 실적") — 따로 만들면 같은 버전을 다르게 부른다.
     version_type: str = "forecast"
     version_code: str = ""  # 읽은 버전이 경영계획이면 그 차수("P02"), 아니면 빈 문자열
     version_label: str = ""
     total: float  # 개발비(매출) = 연구소 합계 (원)
     labor: float  # 인건비 (원, CP 분기 정산 반영)
     non_labor: float  # 인건비외 (원, CP 분기 정산 반영)
+    # 위 세 금액의 달러($) — 환율을 곱하기 전 값. KPI 카드가 원화 옆에 ($K)로 적는다.
+    total_usd: float = 0.0
+    labor_usd: float = 0.0
+    non_labor_usd: float = 0.0
     labor_pct: float
     non_labor_pct: float
     uploaded: int  # 데이터가 올라온 연구소 수
     lab_count: int  # 전체 연구소 수
     labs: list[OverseasSummaryLab]
-    # 위 금액이 "연구소 전체 합계"가 아니라 "올라온 것만 더한 합계"라는 걸 말로 적은 것. 화면
-    # 히어로 카드의 "12개 중 n개 기준" 문구와 같은 내용이다 — 챗봇이 이 총액을 전체 합계라고
-    # 단정해서 답하면 안 되므로, 세는 쪽이 아니라 답하는 쪽이 읽을 문장으로 같이 내려준다.
+    # 위 금액이 올라온 연구소만 더한 합계라는 문장("12개 중 n개 기준") — 전체 합계로 단정하지 않게.
     coverage_note: str = ""
     note: str = ""
 
@@ -561,9 +523,8 @@ class ReasonTranslateIn(BaseModel):
     서버가 정규화·중복 제거해서 LLM에는 한 번만 묻는다."""
 
     texts: list[str]
-    provider: str | None = None  # "anthropic" | "ollama" | "gemini" — 생략 시 settings.chat_provider
-    # True면 캐시(text_translations)를 무시하고 다시 번역해서 덮어쓴다 — 모델을 바꿨거나
-    # 번역이 이상해서 다시 돌릴 때만 쓴다(기본은 캐시 우선: 같은 원문은 항상 같은 번역이어야 한다).
+    provider: str | None = None  # 생략 시 settings.chat_provider
+    # True면 캐시(text_translations)를 무시하고 다시 번역한다. 기본은 캐시 우선(같은 원문은 같은 번역).
     refresh: bool = False
 
 
@@ -626,8 +587,7 @@ class RowMatchSuggestion(BaseModel):
     label_en: str = ""
     matched_on: str = ""  # 후보의 어느 이름에 걸렸는지(한글명 / 영문명) — 사람이 판단할 근거
     score: float = 0
-    # 그 추가 행을 이미 쓰고 있는 연구소(고정 계정이면 빈 목록) — "SARC·DSRA가 쓰는 행"이라는 걸
-    # 알면 같은 행인지 판단하기 쉽다.
+    # 그 추가 행을 쓰고 있는 연구소(고정 계정이면 빈 목록).
     labs: list[str] = []
 
 
@@ -686,8 +646,7 @@ class RowMergeIn(BaseModel):
     target_kind: str # "category"(고정 계정으로) | "extra_row"(이미 있는 추가 행으로)
     target_key: str = "" # category면 비용항목 키(misc 등), extra_row면 정식 이름의 정규화값
     target_label: str = "" # extra_row면 합쳐 넣을 정식 이름
-    # True면 저장하지 않고 "이렇게 바뀐다"만 돌려준다. 합치기는 되돌릴 수 없어서(원본 행이 지워진다)
-    # 호출부가 먼저 이걸로 보여주고 사람 확인을 받아야 한다.
+    # True면 저장하지 않고 결과만 돌려준다. 합치기는 되돌릴 수 없어 먼저 보여주고 확인을 받는다.
     dry_run: bool = True
 
 
@@ -709,8 +668,7 @@ class RowMergeResult(BaseModel):
     version_type: str
     target_label: str
     merged: list[RowMergePreview] = []
-    # 합쳐 없앤(또는 없앨) 행 수. merged와 다를 수 있다 — 한 연구소가 'Other'와 'Misc'를 둘 다
-    # 쓰면 merged는 2건이지만 대상 행은 하나다.
+    # 합쳐 없앤(또는 없앨) 행 수. 한 연구소가 원본 둘을 쓰면 merged와 다르다.
     removed_rows: int = 0
     # 확정을 작성 중으로 되돌렸는지(D7). dry_run이면 항상 False.
     unconfirmed: bool = False
@@ -774,9 +732,7 @@ class VarianceBasisOut(BaseModel):
     version_type: str = ""  # forecast | actual | plan
     version_code: str = ""  # 경영계획 버전의 차수(key=plan일 때). 속보·실적은 빈 문자열
     has_data: bool = True  # 그 버전에 저장된 데이터가 있는지. False면 증감을 낼 수 없다
-    # 그 기준의 데이터가 없어 증감을 낼 수 없을 때의 안내 문구(has_data=False와 같이 온다).
-    # 예: "26.11 속보 데이터가 없어 전실행 대비 증감을 낼 수 없습니다." 다른 버전으로 대신 비교하지
-    # 않는다. 화면·챗봇이 이 필드 이름으로 읽는다.
+    # 데이터가 없어 증감을 낼 수 없을 때의 안내 문구(has_data=False와 같이 온다). 다른 버전으로 대신 비교하지 않는다.
     fallback_note: str = ""
 
 
@@ -787,8 +743,7 @@ class VarianceBasisResult(BaseModel):
     bases: list[VarianceBasisOut]
     plan_revisions: list[PlanRevisionOut] = []
     default_plan_version_code: str = ""  # ★ 차수(없으면 가장 최근 차수)
-    # version_type=plan일 때 지금 보고 있는 차수(요청의 plan_version_code, 없으면 ★). 속보 · 실적이면 빈 문자열.
-    # 이 버전의 값(cur)은 이 차수에서 읽는다 — ★(default_plan_version_code)와 다를 수 있다.
+    # version_type=plan일 때 cur를 읽은 차수(요청 차수, 없으면 ★). 속보 · 실적이면 빈 문자열.
     version_code: str = ""
 
 
@@ -814,8 +769,8 @@ class VarianceRow(BaseModel):
     fx: float = 0  # 환차 계 = fx_local + fx_usd
     fx_local: float = 0  # 환차 현지→$ (USD 연구소는 0)
     fx_usd: float = 0  # 환차 $→원
-    fx_outside: float = 0  # 화면 '환차外(현지→$ 환차 포함)' = 증감 − 환차 계 (금액 자체의 증감)
-    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원 = fx_outside + fx_local
+    fx_outside: float = 0  # 화면 '환차外' = 증감 − 환차 계 (금액 자체의 증감)
+    fx_outside_usd_basis: float = 0  # 화면 '환차外 ($→원화 기준)' = 증감 − $→원 = fx_outside + fx_local
 
 
 class VarianceResult(BaseModel):
@@ -867,15 +822,14 @@ class VarianceLabCell(BaseModel):
     fx: float = 0 # 환차 계 = fx_local + fx_usd
     fx_local: float = 0 # 환차 현지→$ (USD 연구소는 0)
     fx_usd: float = 0 # 환차 $→원
-    fx_outside: float = 0 # 환차外(현지→$ 환차 포함) 계 = labor_outside + non_labor_outside
-    labor_outside: float = 0 # 환차外(현지→$ 환차 포함) · 인건비
-    non_labor_outside: float = 0 # 환차外(현지→$ 환차 포함) · 인건비外
-    # 화면 '환차外' = 증감 − $→원. 현지→$ 효과가 들어 있다(USD 연구소는 위 값과 같다).
+    fx_outside: float = 0 # 환차外 계 = labor_outside + non_labor_outside
+    labor_outside: float = 0 # 환차外 · 인건비
+    non_labor_outside: float = 0 # 환차外 · 인건비外
+    # 화면 '환차外 ($→원화 기준)' = 증감 − $→원. 현지→$ 효과가 들어 있다(USD 연구소는 위 값과 같다).
     fx_outside_usd_basis: float = 0 # 계 = labor_outside_usd_basis + non_labor_outside_usd_basis
     labor_outside_usd_basis: float = 0 # 인건비
     non_labor_outside_usd_basis: float = 0 # 인건비外
-    # 인건비 분해 — 경영계획 대비처럼 환율 기준이 없어 분해할 수 없으면 전부 0이고 splittable=false다
-    # (0을 "분해했더니 0"으로 읽지 않도록 플래그를 같이 준다).
+    # 인건비 분해 — 환율 기준이 없어 분해할 수 없으면 전부 0이고 splittable=false다.
     splittable: bool = False
     hc_base: float = 0
     hc_cur: float = 0
@@ -893,9 +847,7 @@ class VarianceLabRow(BaseModel):
     lab_name: str
     is_total: bool = False # 맨 윗줄 "전체 연구소" 합계행
     cells: dict[str, VarianceLabCell]
-    # 증감사유 칸에 처음 들어가 있는 [분석 초안] 블록(연간 기준). 위 cells를 만든 값 그대로 쓴
-    # 문장이라 표 숫자와 어긋나지 않는다 — 문구 규칙은 services/reason_draft.py에 있다.
-    # 합계행(is_total)은 빈 문자열이다: 화면의 그 줄에는 사유 칸이 없다.
+    # 증감사유 칸의 [분석 초안] 블록(연간 기준, cells와 같은 값으로 쓴다). 합계행은 빈 문자열.
     reason_draft: str = ""
 
 
@@ -929,7 +881,7 @@ class VarianceExtraCell(BaseModel):
     fx_local: float = 0
     fx_usd: float = 0
     fx_outside: float = 0
-    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원
+    fx_outside_usd_basis: float = 0  # 화면 '환차外 ($→원화 기준)' = 증감 − $→원
 
 
 class VarianceExtraRow(BaseModel):
@@ -954,11 +906,9 @@ class VarianceExtraRow(BaseModel):
     # 얹힌 계정 키와 그 이름. 합산 제외 행("__none__")은 어느 계정 합계에도 안 들어간다.
     anchor_key: str = ""
     anchor_label: str = ""
-    # 얹힌 계정 합계(= 고정 45행)에 이 금액이 들어가 있는가. False면 표의 어느 줄에도 없는 행이라
-    # 받는 쪽이 "이 줄을 더하면 합계가 두 번 세어지는가"를 판단할 수 있다.
+    # 얹힌 계정 합계(고정 45행)에 이 금액이 들어가 있는가 — 더하면 두 번 세는지 판단용.
     in_total: bool = True
-    # 이 줄에 실제로 값이 있는 연구소 pk들(조회 범위 안에서). 빈 목록이면 이 범위에서는 0원 줄이다 —
-    # 다른 연구소가 추가해서 목록에만 서 있는 줄인지, 이 연구소가 추가한 줄인지 가를 수 있다.
+    # 이 줄에 값이 있는 연구소 pk들(조회 범위 안). 빈 목록이면 이 범위에서는 0원 줄이다.
     labs: list[str] = []
     # 합쳐진 원본 행 키들(연구소마다 row_key가 다르다 — 'ux_cloudfee' · 'cloud_fee_dsra').
     row_keys: list[str] = []
@@ -982,12 +932,10 @@ class VarianceTable(BaseModel):
     lab_scope: str
     plan_version_code: str = ""  # 경영계획 대비 자리가 읽은 차수(base_version=plan일 때)
     periods: dict[str, list[VarianceRow]]
-    # 기간별 인건비 분해(인원 효과 · 단가 효과). 화면이 인건비 행의 ▸를 누르면 보여주는 줄들이다.
-    # 같은 응답에 담는 이유: 기간마다 따로 부르면 17번, 연구소까지 더하면 수십 번이 된다.
-    # 경영계획 대비는 환율 기준이 없어 분해할 수 없으므로 빈 dict가 온다(화면도 같은 제약).
+    # 기간별 인건비 분해(인원 · 단가 효과). 따로 부르면 기간마다 호출이 늘어 같은 응답에 담는다.
+    # 경영계획 대비는 환율 기준이 없어 빈 dict.
     labor_split: dict[str, LaborSplitTotals] = {}
-    # 연구소가 직접 추가한 행들(이름 있는 행). 고정 45행에는 이름이 없고 얹힌 계정에 녹아 있어서,
-    # 그 줄을 따로 보여줘야 "당월에만 생긴 행 때문에 늘었다"가 드러난다.
+    # 연구소가 추가한 행들 — 고정 45행에서는 얹힌 계정에 녹아 보이지 않아 따로 준다.
     extras: list[VarianceExtraRow] = []
     fallback_note: str = ""
     note: str = ""
@@ -1048,8 +996,7 @@ class VarianceReasonOut(VarianceReasonKey):
     saved_diff: float | None = None
     needs_recheck: bool = False
     saved_at: str = ""
-    # 지금 증감액(원). saved_diff와 다르면 재업로드로 금액이 바뀐 것이다 — 화면이 두 값을 같이 보여
-    # 준다("저장 시점 ▲12억 → 지금 ▲19억").
+    # 지금 증감액(원). saved_diff와 다르면 재업로드로 금액이 바뀐 것이다.
     current_diff: float | None = None
 
 
@@ -1107,8 +1054,7 @@ class VarianceReasonCheck(BaseModel):
     무엇을 알고도 확정하는지 화면이 보여줄 수 있게 목록과 문장을 돌려준다."""
 
     threshold_pct: float
-    # 적용한 금액 기준(원). 0이면 금액으로는 걸러내지 않았다는 뜻 — 화면·챗봇이 어떤 기준의
-    # 결과인지 밝힐 수 있어야 한다("사유 다 썼다"를 전체 기준으로 읽으면 안 된다).
+    # 적용한 금액 기준(원). 0이면 금액으로 걸러내지 않았다 — 어떤 기준의 결과인지 밝히는 데 쓴다.
     threshold_amount: float = 0.0
     missing: list[VarianceReasonGap] = []  # 사유가 비어 있는 칸
     stale: list[VarianceReasonGap] = []  # 사유는 있지만 금액이 바뀌어 재확인이 필요한 칸
@@ -1152,8 +1098,7 @@ class VarianceDriverRow(BaseModel):
 
 class VarianceDriverOut(VarianceDriverIn):
     rows: list[VarianceDriverRow] = []
-    # 이 표가 지금 보고 있는 버전에서 만들어진 것인지(False면 이전 버전에서 carry_over로 따라온 것).
-    # 화면은 따라온 표에 "이전 버전에서 유지" 뱃지를 붙이고, 지울 때 원래 버전을 알려 준다.
+    # 지금 버전에서 만든 표인가(False면 이전 버전에서 carry_over로 따라온 것).
     created_here: bool = True
     created_basis: str = ""  # 이 표를 처음 붙인 버전 "26.09 속보"
     created_at: str = ""
@@ -1179,7 +1124,7 @@ class ActualFirstRow(BaseModel):
     fx_local: float = 0  # 현지→$ (USD 연구소는 0)
     fx_usd: float = 0  # $→원
     fx_outside: float = 0
-    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원
+    fx_outside_usd_basis: float = 0  # 화면 '환차外 ($→원화 기준)' = 증감 − $→원
     reason_text: str = ""
     # ERP가 $ 환산액을 같이 줬는지. False면 usd_amount는 서버가 환율로 계산한 값이다.
     usd_from_source: bool = False
@@ -1304,8 +1249,7 @@ class AggregateTable(BaseModel):
 
     yyyymm: int  # 편성 기준연월 YYYYMM 6자리 정수(202609)
     version: str
-    # 어느 버전의 표인가 — 요청한 기준연월·종류를 되돌려준다. 화면이 과거 버전을 띄울 때
-    # "지금 받은 게 그 버전 맞나"를 확인할 자리가 필요하다(연도만으로는 구분이 안 된다).
+    # 어느 버전의 표인가 — 요청한 기준연월·종류를 되돌려준다(연도만으로는 구분이 안 된다).
     version_type: str = "forecast"  # forecast(속보) | actual(실적) | plan(경영계획)
     version_code: str = ""  # 읽은 버전이 경영계획일 때(version_type=plan 또는 version=plan)의 차수("P02")
     version_label: str = ""  # "26.08 실적" · "2026년 경영계획 P02"
@@ -1315,12 +1259,10 @@ class AggregateTable(BaseModel):
     rows: list[AggregateRow]
     # 화면에서 [+ 열 추가]로 만든 파생 열의 값. 열이 없으면 빈 목록이다.
     derived_cols: list[AggregateDerivedCol] = []
-    # 화면에서 [+ 행 추가]로 만든 파생 행(계산 행). **이 표의 단위로 계산해서** 준다 — 원화 표면
-    # 재료를 환산한 뒤 계산식을 평가한 값이라 금액 행은 원화고 비율 행은 그대로다. 45행 사이
-    # 어디에 끼워 넣을지(anchor_key)는 화면이 정하므로 rows와 따로 보낸다.
+    # [+ 행 추가]로 만든 파생 행 — 이 표의 단위로 계산한다(원화 표면 재료를 환산한 뒤 식을 평가).
+    # 끼워 넣을 자리(anchor_key)는 화면이 정해서 rows와 따로 보낸다.
     derived_rows: list[ExtraRowOut] = []
-    # 취합에서 연구소가 추가한 원시 행을 라벨로 합친 줄 × 17칸. 원화 표면 서버가 적용 환율로
-    # 환산한 값이다 — 화면은 anchor_key 자리에 끼워 그리기만 한다.
+    # 연구소가 추가한 원시 행을 라벨로 합친 줄 × 17칸(원화 표면 서버가 환산).
     custom_rows: list[AggregateCustomRow] = []
 
 
@@ -1333,9 +1275,8 @@ class LabTableRow(BaseModel):
     """
 
     label: str
-    # 연구소 줄의 식별자(연구소 코드, 하위 파트 줄은 pk). 합계·소계·환율·인당 줄은 빈 문자열이다.
-    # 화면이 같은 표를 두 버전(당월 · 전실행) 받아 짝지을 때 쓴다 — 라벨은 표마다 달라서
-    # 짝짓기에 쓸 수 없다(② 달러 표 "SRCX(APJT포함)" vs 원화 표 "SRCX").
+    # 연구소 줄의 식별자(연구소 코드, 하위 파트는 pk). 합계·소계·환율·인당 줄은 빈 문자열.
+    # 두 버전의 표를 짝지을 때 쓴다 — 라벨은 표마다 달라 짝짓기에 못 쓴다.
     key: str = ""
     level: int = 0  # 들여쓰기 단계(0 = 합계·소계, 1 = 연구소, 2 = 연구소 하위 파트)
     format: str = "krw" # krw(원) | usd($ — 화면이 K$로 나눠 보여준다) | rate(원/$)
@@ -1493,8 +1434,7 @@ class CpSheet(BaseModel):
     rates: list[CpSheetRate] = []
     pocs: list[CpSheetPoc] = []
     source_file: str = ""
-    # 업로드한 파일의 합계 줄(③ · ①) — 계산 합계와 한 번 맞대 본다. 저장하지 않는다(upload · edit 계산 뒤에는 비운다).
-    # 키는 CpSheetTotals와 같다(a · b · c · d · cost_sum · mm_sum · direct · ovh · total). 파일에 빈 칸은 키가 없다.
+    # 업로드 파일의 합계 줄(③ · ①) — 계산 합계와 맞대 보기만 하고 저장하지 않는다. 키는 CpSheetTotals와 같다.
     file_totals: dict[str, float] | None = None
     file_rate_totals: CpSheetRateTotals | None = None
 
@@ -1514,8 +1454,10 @@ class CpSheetTotals(BaseModel):
 
 
 class CpSheetCheck(BaseModel):
-    """①과 ③ 맞춰 보기 — P/M 합계 = MM Sum, 인건비 합계 = Cost Sum POC 인가."""
+    """①과 ③ 맞춰 보기 — 직급마다 ① P/M = ③ Man Month 합, ① 인건비 = ③ Cost Year 합인가(grade_ok),
+    그리고 P/M 합계 = MM Sum, 인건비 합계 = Cost Sum POC 인가."""
 
+    grade_ok: bool = True  # 직급별로 하나라도 안 맞으면 False — 그 직급 줄은 warns에 빨간 칸으로 온다
     pm_sum: float = 0
     mm_sum: float = 0
     pm_ok: bool = True
@@ -1557,8 +1499,7 @@ class CpSheetOut(CpSheet):
     check: CpSheetCheck | None = None  # 단가표나 POC가 없으면 None(맞춰 볼 게 없다)
     ovh_mismatch: bool = False  # POC 하나라도 ovh_mismatch면 true
     as_of: int = 0  # 조회한 달(YYYYMM) — 기준정보 화면 년/월 필터
-    # 화면의 연도 칩: 조회한 달의 연도 + 그 달까지 계약이 저장돼 있는 계약 연도(오름차순). 저장 없이
-    # 계산만 하는 응답(/cp-sheet/calc)에서는 비어 있다.
+    # 연도 칩: 조회한 달의 연도 + 그 달까지 저장된 계약 연도(오름차순). /cp-sheet/calc에서는 비어 있다.
     years: list[str] = []
     yyyymm: int | None = None  # 그 달이 보는 세트가 적용되기 시작한 달(0 = 처음부터, None = 계약 없음)
     current_yyyymm: int = 0  # 지금 편성 기준월 — 이 달만 업로드 · 수정할 수 있다
@@ -1571,8 +1512,7 @@ class CpSheetIn(CpSheet):
     """CP 계약 저장 요청(PUT /overseas/cp-sheet) — 표 3개를 한 번에. 저장 규칙은 PUT /overseas/cp-rows와 같다."""
 
     state_token: str = ""
-    # 올라와 있는 계약을 줄이는 교체를 허용할지. false인데 줄어들면 저장하지 않고 status="confirm"과
-    # 비교 문장을 돌려준다 — 화면이 그 문장으로 확인창을 띄우고 "예"면 true로 다시 보낸다.
+    # 계약을 줄이는 교체를 허용할지. false인데 줄어들면 저장하지 않고 status="confirm"과 비교 문장을 돌려준다.
     confirm_shrink: bool = False
 
 
@@ -1644,23 +1584,48 @@ class OverseasLaborRatio(BaseModel):
 
 class AnomalyRuleOut(BaseModel):
     """이상 감지 기준 1건. 쓰지 않는 파라미터는 null이다(급변은 pct+amount, 합계 불일치는 amount …).
-    desc는 지금 값이 들어간 설명 문장이라 화면·챗봇이 그대로 읽어 쓸 수 있다."""
+    desc는 지금 값이 들어간 설명 문장이라 화면·챗봇이 그대로 읽어 쓸 수 있다.
 
+    목록은 검증 항목마다 **기본 행**(category_key · col_key가 빈 글자 = 시트 전체) 하나와, 그 검사를
+    특정 계정 행 · 기간 열에만 다르게 거는 **조건 행**(사용자가 추가한 항목)들이 바로 뒤에 이어 온다.
+    조건 행의 값은 그 대상에 실제로 적용되는 값이고(안 정한 값은 기본 행 것을 물려받아 채워서 준다),
+    label은 사용자가 붙인 이름이다(안 붙였으면 기본 행 이름)."""
+
+    # anomaly_rules.id. 조건 행을 지울 때 쓴다. 기본 행이 아직 테이블에 없으면 null.
+    id: int | None = None
     rule_key: str
     label: str
+    # 이 기준을 거는 대상 — 빈 글자면 모든 행 · 모든 열. target은 그걸 읽는 말("전체" · "급여 행 · 12월 열").
+    category_key: str = ""
+    col_key: str = ""
+    target: str = "전체"
+    sheet: str = ""
     enabled: bool = True
     pct: float | None = None
     amount: float | None = None # $(저장 단위)
     ratio: float | None = None
     desc: str = ""
+    # 기본 행만 채운다 — 이 항목에 조건 행을 붙일 때 고를 수 있는 대상.
+    # row_kind: "leaf" 입력 계정 · "group" 소계·합계 행 · "any" 둘 다 · "" 행을 고를 수 없다.
+    # col_opts: 고를 수 있는 기간 열 [[col_key, 이름], …]. 비어 있으면 열을 고를 수 없다.
+    row_kind: str = ""
+    col_opts: list[list[str]] = []
 
 
 class AnomalyRuleIn(BaseModel):
     """기준 변경. 보낸 항목만 바뀐다(pct만 보내면 amount는 그대로) — "50% 넘는것만 알려줘"는
     비율만 바꾸는 말이고, 그때 금액 하한까지 초기화되면 경고 범위가 엉뚱하게 달라진다.
-    reset=true면 그 기준을 기본값으로 되돌린다("기준 원래대로")."""
+    reset=true면 그 기준을 기본값으로 되돌린다("기준 원래대로").
+
+    category_key · col_key를 채워 보내면 그 계정 행 · 기간 열에만 거는 조건 행을 바꾼다 — 없으면 새로
+    만든다(값을 안 보낸 항목은 기본 행 값을 따른다). 조건 행은 reset 대신 삭제로 없앤다.
+    챗봇의 검증 항목 추가가 이 경로다 — label로 그 항목의 이름을 붙인다(기본 항목 이름은 못 바꾼다)."""
 
     rule_key: str
+    category_key: str = ""
+    col_key: str = ""
+    # 추가한 항목(조건 행)의 이름. None이면 안 건드린다, 빈 글자면 이름을 지운다(기본 항목 이름으로 보인다).
+    label: str | None = None
     enabled: bool | None = None
     pct: float | None = None
     amount: float | None = None
@@ -1672,6 +1637,10 @@ class AnomalyRuleIn(BaseModel):
 
 class AnomalyRuleLogOut(BaseModel):
     rule_key: str
+    # 어느 대상의 기준이 바뀌었나(빈 글자 = 전체). before가 null이면 조건 행 추가, after가 null이면 삭제.
+    category_key: str = ""
+    col_key: str = ""
+    target: str = "전체"
     before: dict | None = None
     after: dict | None = None
     source: str = ""
@@ -1699,8 +1668,7 @@ class AnomalyFinding(BaseModel):
     category_key: str
     category_label: str
     month: int | None = None
-    # 칸이 여럿인 기준(빈칸 등)은 months로 묶어서 돌려준다 — 계정당 한 줄로 보여주고 칸은 전부
-    # 표시한다. month·months 모두 1~12는 달, 13~16은 1Q~4Q, 17은 연간이다(화면 17칸 표와 같은 순서).
+    # 칸이 여럿인 기준(빈칸 등)은 months로 묶는다. 1~12는 달, 13~16은 1Q~4Q, 17은 연간.
     months: list[int] = []
     message: str
     value: float | None = None
@@ -1710,8 +1678,7 @@ class AnomalyFinding(BaseModel):
     row_label: str = ""
     # 증감분석에서 어느 블록인지("y"=연간 · "m"=당월). 화면이 그 블록 칸만 표시한다.
     block: str = ""
-    # 그 블록에서 문제가 있는 칸 이름("plan" · "prev" · "cur"). 블록 전체를 칠하지 않고 이 칸만
-    # 표시한다 — 세 칸 중 하나가 비었는데 셋을 다 칠하면 어디를 고쳐야 하는지가 가려진다.
+    # 그 블록에서 문제가 있는 칸("plan" · "prev" · "cur") — 블록 전체가 아니라 이 칸만 표시한다.
     fields: list[str] = []
     # 외주용역 건별 변동(outs_prev)의 종류 — "new"(신규) · "change"(변동) · "ended"(종료, 파일에 그 행이 없다).
     kind: str = ""
@@ -1733,14 +1700,12 @@ class AnomalyScanIn(BaseModel):
     sums: dict[str, list[float | None]] | None = None
     # 파일에 적혀 온 소계·합계 행의 1Q~4Q·연간 칸(계정 키 → 5칸). 합계 불일치를 칸마다 볼 때 쓴다.
     sum_periods: dict[str, list[float | None]] | None = None
-    # 몇 년째 시트인가(0 = 버전의 해, 1 = 다음 해 — 파일명의 "27.9."로 화면이 정한다). 다음 해 시트는 전실행의
-    # 같은 해 값과 비교하고, 실적 달이 없으므로 실적 월 변경 검사는 하지 않는다.
+    # 몇 년째 시트인가(0 = 버전의 해, 1 = 다음 해). 다음 해 시트는 실적 달이 없어 실적 월 변경 검사를 안 한다.
     year_offset: int = 0
     # 계정 키 → 증감사유 텍스트. 사유 누락 검사에만 쓴다.
     reasons: dict[str, str] | None = None
-    # 전실행을 **연구소 단위**(같은 lab_code의 파트 합)로 읽는다. 증감분석·외주용역은 연구소가
-    # 연구소 전체로 보내는 시트라(SARC = CPU+GPU 합), 파트 하나의 전실행과 비교하면 SARC는
-    # 항상 어긋나 보인다. 비용 시트는 파트별로 오므로 이 값을 켜지 않는다.
+    # 전실행을 연구소 단위(파트 합)로 읽는다 — 증감분석·외주용역 시트는 연구소 전체 값이라서.
+    # 비용 시트는 파트별로 오므로 켜지 않는다.
     base_lab_wide: bool = False
     # 파일에 적혀 온 분기·연간 칸(계정 키 → [1Q,2Q,3Q,4Q,연간]). 월 합과 대조한다.
     # 빈칸은 null로 보낸다 — 0으로 바꿔 보내면 "0이라고 적어 보냈다"가 되어 전부 불일치로 걸린다.
@@ -1749,18 +1714,13 @@ class AnomalyScanIn(BaseModel):
     outs_rows: list[OutsRowIn] | None = None
     # 외주용역 시트에 적혀 온 Total 줄(months 12칸 · periods 1Q~4Q·연간). 비용 시트 외주용역비(cost_vals["outs"])와 맞댄다.
     outs_total: OutsRowIn | None = None
-    # 증감분석 시트 값(계정 키 → {"y": 연간 블록, "m": 당월 블록} → {plan, prev, cur}).
-    # 업로드 파싱 결과(core.js ovParseRsn)와 같은 모양으로 받는다 — 옮겨 적으면 어긋난다.
+    # 증감분석 시트 값(계정 키 → {"y": 연간 블록, "m": 당월 블록} → {plan, prev, cur}). 업로드 파싱 결과 모양 그대로.
     analysis: dict[str, dict[str, dict[str, float | None]]] | None = None
-    # **같은 파일로 온 비용 시트**의 월별 값(계정 키 → 12개월). 증감분석 당월 열 대조에만 쓴다 —
-    # 반영 전이라 비용 값은 아직 DB에 없고, 보려는 것도 "한 파일 안에서 두 시트가 같은 말을 하는가"다.
-    # 파트가 나뉜 연구소(SARC)는 증감분석이 연구소 전체 기준이라 파트를 합쳐서 보낸다(TOTAL 제외).
-    # 안 보내면 그 대조를 건너뛴다.
+    # 같은 파일로 온 비용 시트의 월별 값(계정 키 → 12개월) — 증감분석 당월 열 대조에만 쓴다(반영 전이라 DB에 없다).
+    # 파트가 나뉜 연구소는 파트를 합쳐 보낸다(TOTAL 제외). 안 보내면 대조를 건너뛴다.
     cost_vals: dict[str, list[float | None]] | None = None
-    # 파일에 **실제로 있던** 기간 열의 자리 키("m1".."m12" · "q1".."q4" · "y").
-    # 열 누락 검사가 이걸 양식과 대조한다 — overseas_cost_headers.col_key와 같은 키 규칙이고,
-    # 화면은 업로드 파싱이 읽어 둔 머리글(core.js ovParse의 hdr)의 키를 그대로 보낸다.
-    # 안 보내면 그 검사를 건너뛴다(열 목록을 모르는 호출에서 "열이 다 없다"가 되면 안 된다).
+    # 파일에 실제로 있던 기간 열 키("m1".."m12" · "q1".."q4" · "y") — 열 누락 검사가 양식과 대조한다.
+    # 안 보내면 그 검사를 건너뛴다(열 목록을 모르는 호출이 "열이 다 없다"가 되면 안 된다).
     cols: list[str] | None = None
     # 당월이 몇 월인지(메시지에만 쓴다). 안 주면 "당월"로 적는다.
     basis_month: int | None = None
@@ -1768,9 +1728,8 @@ class AnomalyScanIn(BaseModel):
     overrides: dict[str, dict] | None = None
     # 계정 목록에 없는 행(추가 행으로 들어갈 행) — 미리보기 17칸 계산에만 쓴다.
     extra_rows: list["PreviewExtraIn"] | None = None
-    # 총계 시트 카드(lab_pk가 …:TOTAL)일 때 **같은 파일의 파트 시트** 값(파트 pk -> 계정 키 -> 12개월).
-    # 총계는 파트 합으로 저장되므로 파일 총계를 그 합과 맞대 본다(services/total_sheet.check_upload).
-    # 파일에 없는 파트는 서버가 저장된 원본을 쓴다.
+    # 총계 시트 카드(…:TOTAL)일 때 같은 파일의 파트 시트 값(파트 pk -> 계정 키 -> 12개월).
+    # 총계는 파트 합으로 저장되므로 파일 총계를 그 합과 맞대 본다. 파일에 없는 파트는 저장된 원본을 쓴다.
     part_vals: dict[str, dict[str, list[float | None]]] | None = None
 
 
@@ -1786,13 +1745,12 @@ class AnomalyScanResult(BaseModel):
     # 기준별 건수 — 화면이 "급변 3 · 사유 누락 1"처럼 요약을 띄운다.
     counts: dict[str, int] = {}
     rules: list[AnomalyRuleOut] = []
-    # 검사하지 못한 기준과 그 이유(비교할 전실행이 없을 때 등). 빈칸으로 두면 "이상 없음"으로
-    # 읽히기 때문에 못 한 검사는 분명히 돌려준다.
+    # 검사하지 못한 기준과 이유 — 비워 두면 "이상 없음"으로 읽힌다.
     skipped: list[str] = []
     # 급변·단위(배수)가 실제로 비교한 전실행("26.08 실적"). 비교할 값이 없었으면 빈 글자.
     base_label: str = ""
-    # 업로드 미리보기 표(vals를 보낸 검사만) — 계정 키 → 17칸(월 12 · 1Q~4Q · 연간). 서버가 계산한다
-    # (services/preview.py). preview_calc = 파일에 값이 없어 하위 합으로 만든 소계 줄, preview_extra = 추가 행 17칸.
+    # 업로드 미리보기 표(vals를 보낸 검사만) — 계정 키 → 17칸. preview_calc = 하위 합으로 만든 소계 줄,
+    # preview_extra = 추가 행 17칸.
     preview: dict[str, list[float | None]] = {}
     preview_calc: list[str] = []
     # 파일의 소계 · 분기 · 연간 칸을 쓰지 않고 전부 계산한 17칸 — [계산값으로 반영]이 어긋난 칸을 이 값으로 바꾼다.
@@ -1879,8 +1837,8 @@ class VendorFxCell(BaseModel):
     fx: float
     fx_local: float   # 현지통화→$ 환차 (USD 연구소는 0)
     fx_usd: float     # $→원 환차
-    fx_outside: float # 화면 '환차外(현지→$ 환차 포함)' = 증감 − 환차 계
-    fx_outside_usd_basis: float = 0  # 화면 '환차外' = 증감 − $→원
+    fx_outside: float # 화면 '환차外' = 증감 − 환차 계
+    fx_outside_usd_basis: float = 0  # 화면 '환차外 ($→원화 기준)' = 증감 − $→원
 
 
 class VendorVarianceItem(BaseModel):
@@ -1892,6 +1850,8 @@ class VendorVarianceItem(BaseModel):
     category: str = ""   # 시트의 Category 칸. 짝짓기 키가 아니라 표시용이다(당월 행 값을 쓴다)
     status: str   # 신규 | 종료 | 동일 | 변동
     cells: list[VendorFxCell]
+    # 양식에 붙인 열(외주용역)의 원문 {열 이름: 값} — Category처럼 당월 행 값이다(없으면 비교 버전 값).
+    extra: dict[str, str] = {}
 
 
 class VendorVarianceLab(BaseModel):
@@ -1948,17 +1908,16 @@ class LabHrMetricVersionIn(BaseModel):
 class LabHrMetricVersionOut(BaseModel):
     category: str
     year: int
-    yyyymm: int  # 이 버전이 저장된 편성 기준월
+    yyyymm: int  # 이 버전을 등록한 편성 기준월(참고용 — 조회는 연도만 탄다)
     month: int  # yyyymm의 월(화면 표시용)
-    editable: bool = False  # 지금 편성 기준월에 저장된 버전만 고치거나 지울 수 있다
+    editable: bool = True  # 그 해 버전은 언제든 고치거나 지울 수 있다
     version_code: str
     version_name: str
     # 버전의 등록 = 가장 먼저 들어간 행, 수정 = 가장 최근에 바뀐 행.
     created_at: datetime
     updated_at: datetime
     rows: list[LabHrMetricRowOut]
-    # 표 맨 아래 "전체" 줄 — 임금인상률은 평균, 인력은 합계. 빈칸은 빼고 계산하고, 값이 하나도
-    # 없는 열은 None. 화면이 따로 계산하지 않고 이 값을 그린다(저장 전 편집 중에는 화면이 같은 규칙으로 미리 보여준다).
+    # 표 맨 아래 "전체" 줄 — 임금인상률은 평균, 인력은 합계. 빈칸은 빼고, 값이 없는 열은 None.
     total: dict[str, float | None]
 
 
@@ -2047,6 +2006,8 @@ class ScenarioReasonRow(BaseModel):
     final: dict
     # 수정표 — 최종본이 원본과 다른 칸만(같으면 None).
     override: ScenarioReasonCell
+    # 양식에 붙인 열(증감분석)에 연구소가 채운 원문 {열 이름: 값} — 연간(y) 줄에만 있다. 보여주기만 하고 수정표 대상이 아니다.
+    extra: dict[str, str] = {}
 
 
 class ScenarioReasonTable(BaseModel):
@@ -2079,6 +2040,8 @@ class ScenarioVendorRow(BaseModel):
     original: list[float | None]  # 17칸($)
     final: list[float | None]
     override: list[float | None]  # 12칸 — 원본과 다른 달만
+    # 양식에 붙인 열(외주용역)에 연구소가 채운 원문 {열 이름: 값}. 보여주기만 하고 수정표 대상이 아니다.
+    extra: dict[str, str] = {}
 
 
 class ScenarioVendorTable(BaseModel):
@@ -2112,19 +2075,16 @@ class CostAdjustRow(BaseModel):
     level: int = 0
     # 조정을 넣을 수 있는 줄인가(입력 계정 · 추가 행, 연구소(파트) 한 곳일 때만). 소계 · 인력 · 비율은 False
     adjustable: bool
-    # 17 × years칸(연도마다 1~12월 · 1~4Q · 연간). 원본은 연구소가 올린 값(파일에 적어 보낸 분기 · 연간 포함),
-    # 최종 = 원본 + 조정
+    # 17 × years칸(연도마다 1~12월 · 1~4Q · 연간). 최종 = 원본 + 조정
     orig: list[float | None]
     adjust: list[float | None]
     final: list[float | None]
-    # 원본 월 값 12 × years칸(1년차 1~12월 다음에 다음 해 1~12월) — 원본이 없는 달(None)에는 조정을 넣을 수 없고,
-    # 화면은 아직 저장 안 한 원본과 이 값을 맞대 본다
+    # 원본 월 값 12 × years칸 — 원본이 없는 달(None)에는 조정을 넣을 수 없다
     orig12: list[float | None]
     adjust12: list[float | None]
     # 연구소가 파일에 적어 보낸 1Q~4Q · 연간(없는 칸 None) — 화면이 아직 저장 안 한 값과 맞대 보는 데 쓴다
     per: list[float | None] = [None] * 5
-    # 소계 줄에 연구소가 적어 보낸 값이 하위 합과 다른 칸 — 칸 자리(0~16) → 올라온 값. 화면이 빨갛게 칠하고
-    # 두 값을 같이 보여 준다(1년차 · 연구소 한 곳일 때만)
+    # 소계 줄에 적어 보낸 값이 하위 합과 다른 칸 — 칸 자리(0~16) → 올라온 값(1년차 · 연구소 한 곳일 때만)
     mismatch: dict[int, float] = {}
 
 
@@ -2233,6 +2193,7 @@ class CostAdjustBulkOut(BaseModel):
 
 class CategoryEditIn(BaseModel):
     """[업로드 양식 관리] 창(또는 비용 표 [수정])의 한 줄. 기존 계정은 code로 찾고, is_new면 새 계정을 만든다.
+    새 계정의 code가 비면 서버가 Cost Element로 약자를 만든다(기존 코드와 겹치면 숫자를 붙인다).
     상위 계정 · 순서는 지금 편성 중인 달부터 적용된다(지난달 계층은 그대로). parent_code가 비면 최상위다."""
 
     code: str
@@ -2290,20 +2251,40 @@ class ExtraSheetOut(BaseModel):
 
 
 class FormColIn(BaseModel):
-    """양식 열 만들기 — 비용 시트 비고 오른쪽에 붙일 머리글."""
+    """양식 열 만들기 · 이름 바꾸기 — 시트(cost 비용 · rsn 증감분석 · outs 외주용역) 오른쪽에 붙일 머리글.
+    이름 바꾸기에서는 sheet를 보지 않는다 — 열이 원래 속한 시트를 따른다."""
 
     label: str
+    sheet: Literal["cost", "rsn", "outs"] = "cost"
 
 
 class FormColOrderIn(BaseModel):
-    """양식 열 순서 — 그 달 양식에 붙는 열 id를 왼쪽부터 전부 적는다."""
+    """양식 열 순서 — 그 시트 · 그 달 양식에 붙는 열 id를 왼쪽부터 전부 적는다."""
 
     ids: list[int]
+    sheet: Literal["cost", "rsn", "outs"] = "cost"
 
 
 class FormColOut(BaseModel):
     id: int
+    sheet: str
     label: str
+    sort_order: int
+    from_yyyymm: int
+    to_yyyymm: int | None = None
+
+
+class OutsRowIn(BaseModel):
+    """외주용역 시트 양식에 미리 적어 둘 줄 — 네 칸 중 하나는 채워야 한다."""
+
+    category: str = ""
+    project: str = ""
+    company: str = ""
+    description: str = ""
+
+
+class OutsRowOut(OutsRowIn):
+    id: int
     sort_order: int
     from_yyyymm: int
     to_yyyymm: int | None = None

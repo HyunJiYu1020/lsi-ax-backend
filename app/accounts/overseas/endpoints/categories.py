@@ -1,7 +1,6 @@
 """[업로드 양식 관리] — 업로드 양식에 들어가는 비용 계정(공통코드 OVERSEAS_CATEGORY)을 고치고 더한다.
 
-한 번에 여러 줄을 받아 한 트랜잭션으로 저장한다. 줄마다 PUT /common-codes를 따로 부르면 중간에
-실패했을 때 순서 · 이름이 반쯤만 바뀐 양식이 남는다.
+여러 줄을 한 트랜잭션으로 저장한다 — 줄마다 따로 저장하면 실패 시 반쯤 바뀐 양식이 남는다.
 
 규칙:
 - 이름 · 영문명 · 사용 여부는 공통코드에 하나만 둔다(모든 달 공통).
@@ -47,13 +46,32 @@ def _norm(s: str | None) -> str:
 
 
 FIXED = {"hc", "A"}
-# 지울 수 없는 행 — 개발비(매출) · 개발비 · 인건비 · MARK UP · %. 개발비(매출) · MARK UP · %는 계산 행이라 계정 목록에
-# 없지만 계정으로 들어오는 일이 생겨도 지워지지 않게 같이 둔다. 인건비는 인건비율 · 인당 단가 계산이 쓴다.
-# 하위가 있는 소계를 지울 때는 화면이 하위를 지운 행의 상위로 올려 같이 보낸다(남은 하위가 있으면 막는다).
+# 지울 수 없는 행 — 개발비(매출) · 개발비 · 인건비 · MARK UP · %(인건비는 인건비율 · 인당 단가 계산이 쓴다).
+# 하위가 있는 소계를 지울 때는 화면이 하위를 상위로 올려 같이 보낸다(남은 하위가 있으면 막는다).
 NO_DELETE = {"tot", "A", "labor", "B", "pct"}
 SHEET_GROUP = CodeGroup.OVERSEAS_SHEET_TYPE.value
 # 엑셀 시트 이름 규칙 — 31자까지, 이 글자들은 못 쓴다.
 SHEET_BAD = re.compile(r"[\[\]:*?/\\]")
+
+
+# 약자를 만들 때 빼는 말 — 거의 모든 Cost Element에 붙어서 약자를 가르지 못한다.
+_ABBR_SKIP = {"exp", "expense", "expenses", "cost", "costs", "of", "for", "the", "and", "only", "etc"}
+
+
+def _auto_code(description: str | None, taken: set[str]) -> str:
+    """새 계정 코드 — Cost Element(영문)로 약자를 만든다. 한 단어면 앞 5글자, 여러 단어면 머리글자.
+    taken(소문자)에 이미 있으면 뒤에 2, 3 … 을 붙인다."""
+    words = [w for w in re.findall(r"[a-z0-9]+", (description or "").lower()) if w not in _ABBR_SKIP]
+    base = (words[0][:5] if len(words) == 1 else "".join(w[0] for w in words)[:6]) if words else ""
+    if len(base) < 2 and words:
+        base = words[0][:4]
+    if not base or not base[0].isalpha():
+        base = "acct" + base
+    code, n = base, 1
+    while code.lower() in taken:
+        n += 1
+        code = f"{base}{n}"
+    return code
 
 
 def _out(r: dict) -> CategoryOut:
@@ -113,6 +131,13 @@ def save_categories(body: list[CategoryEditIn], db: Session = Depends(get_db)) -
             )
         )
     )
+    # 새 계정은 코드를 화면에 받지 않는다 — 여기서 약자를 만든다. 공통코드 · 계산 행 · 연구소 추가 행 · 이번에 들어온
+    # 코드와 겹치지 않게 고른다(겹치는 코드는 다른 계정의 값과 섞인다).
+    taken = {c.lower() for c in (set(have) | SCREEN_ONLY | custom_codes | {b.code for b in body if b.code})}
+    for b in body:
+        if b.is_new and not b.code.strip():
+            b.code = _auto_code(b.description, taken)
+            taken.add(b.code.lower())
     seen: set[str] = set()
     for b in body:
         if b.code in seen:
@@ -172,8 +197,7 @@ def save_categories(body: list[CategoryEditIn], db: Session = Depends(get_db)) -
         if c not in live and any(x["parent_code"] == c for x in live.values()):
             what = "삭제" if v.get("removed") else "사용 중지"
             errs.append(f"{v['name']}: 사용 중인 하위 계정이 있어 {what}할 수 없습니다.")
-    # 하위를 다 옮겨 보내 빈 소계가 생기면 그 소계가 금액 칸으로 바뀐다. 하위를 지워서 빈 경우는 그대로 둔다
-    # (지운 사람이 그 소계를 금액 행으로 쓰겠다는 뜻이다).
+    # 하위를 다 옮겨 빈 소계는 막는다(금액 칸으로 바뀐다). 하위를 지워서 빈 경우는 금액 행으로 쓰겠다는 뜻이라 둔다.
     for g in sorted(has_kids_before):
         kid_removed = any(now[c]["parent_code"] == g and after[c].get("removed") for c in now)
         if g in live and not kid_removed and not any(x["parent_code"] == g for x in live.values()):

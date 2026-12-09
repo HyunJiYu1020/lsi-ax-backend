@@ -1,11 +1,5 @@
-"""취합 화면 상태 조립 — GET /overseas/state가 돌려주는 전체 상태를 만든다.
-
-라우트 핸들러는 HTTP 입출력만 맡고 조립은 이 모듈이 한다 — 집계도 핸들러를 함수로 부르지 않고
-이 서비스를 부른다. 핸들러를 직접 부르면 집계 화면이 다른 화면의 응답 모델 전체에 결합되고,
-확정 사전점검 한 번에 화면 전체 상태를 로드하는 비용을 낸다.
-
-이 상태 모양은 도메인이 아니라 프런트 화면 구조(V/actualV/reason/vendor/cp)를
-모델링한 것이다 — 도메인별 전용 저장 API로 떼어내면서 줄여 가는 중이다.
+"""취합 화면 상태 조립 · 일괄 저장 — GET/PUT /overseas/state의 본체.
+상태 모양은 도메인이 아니라 화면 구조(V/actualV/reason/vendor/cp)를 따른다.
 """
 
 import hashlib
@@ -48,16 +42,12 @@ from app.accounts.overseas.services.reason_rows import upsert_reason_rows
 from app.accounts.overseas.services import scenario_follow
 from app.accounts.overseas.services.total_sheet import sync_totals, total_pks
 from app.accounts.overseas.services.vendor import replace_vendor_rows
-# 비교 기준(전실행·전년·경영계획)은 집계·증감분석이 쓰는 해석기를 그대로 쓴다 — 화면이 자기
-# 규칙으로 고르면 같은 화면 안에서 위(브라우저 계산)와 아래(서버 계산)가 다른 달을 비교한다.
+# 비교 기준은 집계·증감분석과 같은 해석기를 쓴다 — 따로 고르면 같은 화면 안에서 다른 달을 비교한다.
 from app.accounts.overseas.services.versions import basis_spec, resolve_bases
 
 
 def _entry_periods_bulk(db: Session, entries) -> dict[int, list[float | None]]:
-    """엔트리별 [1Q,2Q,3Q,4Q,연간]. 저장된 행이 없는 칸은 None(미등록)이다.
-
-    헤더의 yyyymm 연도 것만 읽는다 — 기간을 늘려 받은 자료(24·36개월)의 분기·연간은 화면이 아직
-    연도별로 나눠 보여주지 않아서, 여기서 섞어 내리면 2년치가 1년 칸에 겹친다."""
+    """엔트리별 [1Q,2Q,3Q,4Q,연간](없는 칸 None). 헤더 연도 것만 읽는다 — 섞으면 2년치가 1년 칸에 겹친다."""
     ids = [e.id for e in entries]
     if not ids:
         return {}
@@ -78,10 +68,7 @@ def _entry_periods_bulk(db: Session, entries) -> dict[int, list[float | None]]:
 
 
 def _slot_entries(db: Session, spec, lab_pks, custom_keys, slot) -> None:
-    """버전 슬롯 하나(전실행·전년·경영계획·당월)의 월 값을 slot에 채운다.
-
-    spec은 resolve_bases가 푼 (연, 월, 종류, 차수)다. 추가 행(label 있는 행)은 빼고 담는다 —
-    extra-rows 엔드포인트가 따로 내려주므로 여기 넣으면 화면에서 두 번 세어진다.
+    """버전 슬롯 하나의 월 값을 slot에 채운다. 추가 행은 extra-rows가 따로 주므로 뺀다(두 번 세지 않게).
     """
     year, month, version_type, version_code = spec
     if not version_type:
@@ -113,9 +100,7 @@ def _slot_entries(db: Session, spec, lab_pks, custom_keys, slot) -> None:
         ]
         # 취합 화면의 원본 칸 — 연구소가 올린 값 그대로(조정 전). 조정 · 최종은 /overseas/cost-adjust가 준다.
         months_by_id = entry_months_bulk(db, entries, "orig")
-    # 저장된 분기·연간(QUARTER/YEAR)도 같이 돌려준다 — 연구소가 적어 보낸 값이 그대로 들어 있는
-    # 자리라, 화면이 월 합으로 다시 만들면 보고서와 다른 숫자가 된다. 월 합과 같은 경우에도
-    # 그대로 내려준다(같은지 다른지는 받는 쪽이 판단할 일이 아니다).
+    # 저장된 분기·연간도 그대로 돌려준다 — 월 합으로 다시 만들면 보고서와 다른 숫자가 된다.
     periods_by_id = _entry_periods_bulk(db, entries) if version_type != "plan" else {}
     for e in entries:
         months = months_by_id[e.id]
@@ -123,8 +108,7 @@ def _slot_entries(db: Session, spec, lab_pks, custom_keys, slot) -> None:
         cells = periods_by_id.get(e.id)
         if cells:
             slot.per.setdefault(e.scope_code, {})[e.category_code] = cells
-    # 비고(cost_entries.memo). 추가 행의 비고도 같이 담는다 — 위 entries는 추가 행을 빼지만, 비고는
-    # 추가 행 목록(extra-rows)에 실려 오지 않아서 여기서 안 주면 받을 곳이 없다.
+    # 비고는 추가 행 것도 담는다 — extra-rows에는 비고가 실려 가지 않는다.
     if version_type != "plan":
         for scope_code, category_code, memo in db.execute(
             select(CostEntry.scope_code, CostEntry.category_code, CostEntry.memo).where(
@@ -152,18 +136,13 @@ def build_state(
     lab_codes = {lab.lab_code for lab in labs}
 
     V: dict[str, VersionData] = {v: VersionData(d={}) for v in ("cur", "prev", "prior", "plan")}
-    # 기준월은 **호출하는 쪽이 정한다** — 보낸 월이 있으면 그 달을 그대로 쓴다. 그 달에 행이 하나도
-    # 없어도 DB에 들어 있는 다른 달로 대체하지 않는다: 그게 이 함수가 유일하게 남아 있던 "월을
-    # 짐작하는 자리"였고, 화면은 그 짐작 때문에 아직 아무것도 안 올린 달을 열어도 직전 달 데이터를
-    # 받으면 업로드 현황에 ✓가 켜진다(202611 행이 없는데 속보 11월이 업로드 완료로 보임).
-    # 연월을 안 보내는 호출(내부 도구)만 DB의 최신 속보 연월로 짐작한다. 속보가 하나도 없으면 올해의
-    # 월 0(비교 기준을 풀지 않는다)이다.
+    # 기준월은 호출하는 쪽이 정한다 — 그 달에 행이 없어도 다른 달로 대체하지 않는다(안 올린 달에
+    # 업로드 현황 ✓가 켜진다). 안 보내면 최신 속보 연월, 그것도 없으면 월 0(비교 기준을 풀지 않음).
     if basis_ym is None:
         basis_ym = current_basis_yyyymm(db) or yyyymm(date.today().year, 0)
     year, month = ym_year(basis_ym), ym_month(basis_ym)
 
-    # 연구소가 직접 추가한 행(label이 있는 cost_entries 행)은 extra-rows 엔드포인트가 따로 내려주므로
-    # d[pk]에서는 제외한다(두 군데서 중복·drift 방지).
+    # 추가 행(label 있는 행)은 extra-rows가 따로 주므로 d[pk]에서 뺀다.
     custom_keys: set[tuple[str, str]] = set(
         db.execute(
             select(CostEntry.scope_code, CostEntry.category_code).where(
@@ -174,16 +153,11 @@ def build_state(
 
     actualV: dict[str, ActualSnapshot] = {}
 
-    # cur(보고 있는 버전) · prev(전실행) · prior(전년) · plan(경영계획)을 **집계·증감분석과 같은
-    # 해석기**로 푼다(resolve_bases). 여기서 따로 고르면 — 예컨대 "그 해 actual 중 최신"으로
-    # 집으면 — 실적 버전이 둘 이상일 때 이 응답의 전실행과 집계·증감분석의 전실행이 다른 달이 된다.
-    #
+    # cur · prev · prior · plan을 집계·증감분석과 같은 해석기(resolve_bases)로 푼다.
     # 규칙: 속보 M → 전실행 = 실적 M-1, 실적 M → 전실행 = 같은 달 속보 M.
-    # V["plan"]이 실제로 어느 차수인지(화면이 "P02 기준"이라고 밝히는 값). 기준월을 모르면
-    # 비교 기준 자체를 풀 수 없어 빈 문자열로 둔다.
+    # V["plan"]의 실제 차수. 기준월을 모르면 빈 문자열.
     resolved_plan_version_code = ""
-    # 자리(cur · prev · prior · plan)마다 "그 자리가 가리키는 달". 증감사유 · 외주용역을 어느 자리로
-    # 내려줄지 고르는 데 쓴다 — 두 테이블이 yyyymm을 갖게 되면서 월을 짐작할 필요가 없어졌다.
+    # 자리마다 가리키는 달 — 증감사유 · 외주용역을 어느 자리로 내려줄지 고르는 데 쓴다.
     slot_ym: dict[str, int] = {}
     slots: dict[str, str] = {}
     if month:
@@ -199,11 +173,8 @@ def build_state(
         _slot_entries(db, cur_spec, lab_pks, custom_keys, V["cur"])
         # 경영계획 자리의 증감사유 · 외주용역은 yyyymm = 계획 연도*100+1에 담겨 있다(models/common.py PLAN_YYYYMM_CHECK).
         slot_ym["cur"] = yyyymm(year, 1 if version_type == "plan" else month)
-        # 지금 보고 있는 자리(cur)가 **무엇인지** 화면에 그대로 알려주는 값이다 — 화면은 이걸로
-        # 받은 값을 어느 버전 버킷에 넣을지 정한다(core.js ovSlotId). 경영계획을 보고 있으면
-        # "2026|P02"여야 한다: version_type=plan인데 "202611|forecast"라고 답하면, 위 _slot_entries가
-        # management_plan_entries에서 읽어 담은 경영계획 값이 **속보 버킷**에 들어간다. 화면이
-        # 보고 있는 경영계획 버킷은 빈 채로 남아 업로드 현황이 전부 '미'로 뜬다.
+        # cur가 무엇인지 — 화면이 받은 값을 넣을 버전 버킷을 이걸로 정한다. 경영계획이면 "2026|P02"여야
+        # 한다(속보로 답하면 경영계획 값이 속보 버킷에 들어간다).
         slots["cur"] = (
             f"{year}|{resolved.version_code or resolved.default_plan_version_code or plan_version_code}"
             if version_type == "plan"
@@ -230,8 +201,7 @@ def build_state(
             select(CostEntry).where(
                 CostEntry.account_key == ACCOUNT_KEY,
                 CostEntry.version_type == "actual",
-                # 그 해 12개월 범위. yyyymm이 varchar였을 때는 LIKE '2026%'로 집었다 — 정수에는
-                # LIKE를 쓸 수 없고, 자리수가 고정이라 범위 비교가 정확히 같은 집합을 가리킨다.
+                # 그 해 12개월 범위.
                 CostEntry.yyyymm.between(yyyymm(year, 1), yyyymm(year, 12)),
             )
         )
@@ -252,27 +222,16 @@ def build_state(
             pk = entry.scope_code
             months = latest_actual_months[entry.id]
             snap.d.setdefault(pk, {})[entry.category_code] = months
-                # 이 스냅샷은 "올해 어디까지 실적으로 마감됐나"(thru_month)를 화면에 알려주는 값이다.
-                # 전실행(V["prev"])은 여기서 정하지 않는다 — 위에서 resolve_bases가 버전 순서대로 푼다.
+                # 이 스냅샷은 올해 어디까지 실적으로 마감됐나(thru_month)다. 전실행은 resolve_bases가 정한다.
         actualV["cur"] = snap
 
-        # prior(전년 실적)·plan(경영계획)도 위 resolve_bases 결과로 이미 채워져 있다 — 여기서
-        # 따로 고르면 집계·증감분석의 해석과 어긋난다(전년 = 전년 12월 실적, 경영계획 = ★ 차수).
-
-    # 어느 달이 어느 자리인지 뒤집은 표. 한 달이 두 자리를 겸할 수도 있다(드물지만 막을 이유는 없다).
+    # 어느 달이 어느 자리인지 뒤집은 표(한 달이 두 자리를 겸할 수 있다).
     roles_of_ym: dict[int, list[str]] = {}
     for role, ym in slot_ym.items():
         roles_of_ym.setdefault(ym, []).append(role)
 
-    # 증감사유 · 외주용역은 **달만으로 자리를 정하면 안 된다** — 달에 더해 버전(속보/실적)까지 같아야
-    # 그 자리다. 실적 시뮬레이션에서는 같은 달이 cur(202611|actual)이면서 prev(202611|forecast)라,
-    # 달만 보면 속보로 올린 자료가 실적 자리(cur)에도 그대로 붙는다. 그러면 화면은 [실적 시뮬레이션]
-    # 으로 바꿔도 업로드 현황이 ✓인 채로 남고 표에도 속보 숫자가 그려진다 — 비용(V["cur"])은
-    # _slot_entries가 버전까지 걸러 '미'로 나오므로, 한 화면 안에서 비용만 '미'고 증감사유 · 외주용역은
-    # ✓인 어긋난 상태가 된다.
-    # slots[role]은 "202611|forecast"(계획 자리만 "2026|P02") — 뒤쪽이 그 자리의 버전이다.
-    # 행 쪽 짝은 경영계획이면 차수(version_code), 속보·실적이면 version_type이다(slot_of_row) — 2027년 계획 P02 행과
-    # P00 행, 2027년 1월 속보 행이 모두 yyyymm 202701이라 달만으로는 자리를 가를 수 없다.
+    # 증감사유 · 외주용역의 자리는 달 + 버전(경영계획이면 차수)으로 정한다 — 실적 M의 전실행은 같은 달
+    # 속보 M이고, 경영계획 행은 yyyymm이 1월 속보와 같아서 달만으로는 자리를 가를 수 없다.
     roles_of_slot: dict[tuple[int, str], list[str]] = {}
     for role, ym in slot_ym.items():
         roles_of_slot.setdefault((ym, slots.get(role, "").split("|")[-1]), []).append(role)
@@ -300,11 +259,9 @@ def build_state(
             prev_label=r.prev_label,
             cur_label=r.cur_label,
             source_file=r.source_file,
+            extra=r.extra or {},
         )
-        # 정렬 키는 유니크 키(lab_code, version_type, category_key, block)와 같게 둔다 — 정렬을 안 하면
-        # 같은 요청이 매번 다른 순서를 돌려준다(upsert가 행을 건드리면 물리 순서가 바뀐다). 화면의
-        # 증감사유 표가 새로 고칠 때마다 섞이고, 챗봇이 "위에서 세 번째 줄"처럼 위치로 말할 때도
-        # 어긋난다. 외주용역(아래)도 order_by로 정렬한다.
+        # 유니크 키 순서로 정렬한다 — 안 하면 upsert 뒤 물리 순서가 바뀌어 표가 매번 섞인다.
         for r in db.scalars(
             select(OverseasReasonRow)
             .where(
@@ -347,7 +304,7 @@ def build_state(
             lab_code=r.lab_code, version_type=r.version_type, version_code=r.version_code, slot=role, yyyymm=r.yyyymm,
             row_no=r.row_no, category=r.category,
             project=r.project, company=r.company, description=r.description,
-            m=vendor_months.get(r.id, [0.0] * 12), source_file=r.source_file,
+            m=vendor_months.get(r.id, [0.0] * 12), source_file=r.source_file, extra=r.extra or {},
         )
         for r in vendor_rows
         for role in roles_of_slot.get(slot_of_row(r), [])
@@ -371,21 +328,14 @@ def build_state(
             poc_total=float(r.poc_total),
             source_file=r.source_file,
         )
-        # 화면은 기준연도의 CP만 그리므로(core.js가 r.year === 기준연도로 거른다) 그 연도만 내려보낸다.
-        # 저장은 보낸 연도만 교체하므로 다른 연도 행은 영향받지 않는다.
-        #
-        # 그 연도의 **모든** 세트가 아니라 이 버전 시점의 세트 하나만 보낸다 — 시점별 스냅샷이라
-        # 전부 보내면 화면이 같은 POC를 여러 벌 받아 계약액이 배로 보인다(services/cp.py 참고).
-        # 정렬은 cp_rows_at이 유니크 키 순서로 고정해 준다(순서가 흔들리면 POC·직급 표가 저장할
-        # 때마다 섞인다 — 증감사유와 같은 이유).
+        # 기준연도의, 이 버전 시점 세트 하나만 보낸다 — 시점별 스냅샷을 전부 보내면 계약액이 배로 보인다.
         for r in cp_rows_at(db, year, year * 100 + (month or 12))
     ]
 
     return OverseasState(
         yyyymm=yyyymm(year, month), V=V, actualV=actualV,
         reason=reason, vendor=vendor, cp=cp,
-        # V["plan"]이 어느 차수인지 — 화면이 "P02 기준"이라고 밝힐 수 있어야 한다. 빈 문자열은
-        # 그 해 경영계획 차수가 아예 없다는 뜻이다(0원이 아니라 데이터 없음).
+        # V["plan"]의 차수. 빈 문자열은 그 해 경영계획 차수가 없다는 뜻(0원이 아니라 데이터 없음).
         plan_version_code=resolved_plan_version_code,
         slots=slots,
         # 이 응답을 만든 시점의 지문. PUT이 이걸 돌려보내면 그 사이 다른 저장이 있었는지 알 수 있다.
@@ -394,26 +344,12 @@ def build_state(
 
 
 # ---------- 동시 편집 보호 (낙관적 잠금) ----------
-# 같은 화면을 띄운 두 세션(같은 사람의 탭 2개 포함)이 저장하면 나중 것이 전체를
-# 덮었다(last-write-wins). 덮인 쪽은 자기 수정이 사라진 걸 알 방법이 없었다.
-#
-# 해결: GET이 "지금 상태의 지문"(state_token)을 같이 내려주고, PUT이 그걸 그대로 돌려보낸다.
-# 그 사이 누가 저장했으면 지문이 달라져 있으므로 409로 막고 "다시 불러오세요"라고 한다.
-# 스키마 변경이 없다 — 기존 테이블의 타임스탬프만 읽는다.
-#
-# max(타임스탬프)만 쓰지 않고 count(*)도 섞는 이유: 외주용역·CP는 "단위 교체"(delete+insert)라
-# 행을 지우기만 하면 max는 그대로일 수 있다. 개수가 같이 들어가면 그 경우도 지문이 바뀐다.
-#
-# 타임스탬프가 내용 변경을 따라와야 한다: 증감사유는 upsert라 같은 키를 고쳐도 행 수가 안 변하는데,
-# uploaded_at까지 그대로면 지문이 변화를 놓쳐 나중 저장이 조용히 덮어쓴다. 그래서 그 upsert는
-# uploaded_at을 같이 갱신한다(services/reason_rows.py).
-#
-# 한계: Postgres의 now()는 트랜잭션 시작 시각이라 **한 트랜잭션 안에서 두 번 저장하면** 지문이
-# 같다. HTTP 요청마다 트랜잭션이 하나씩이라 운영에서는 문제가 없지만(요청별 now()는 마이크로초
-# 단위로 다르다), 한 요청 안에서 두 번 쓰고 그 사이 지문을 비교하는 코드를 쓰면 안 된다.
+# GET이 지문(state_token)을 내려주고 PUT이 돌려보낸다 — 그 사이 다른 저장이 있었으면 409.
+# max(타임스탬프)에 count(*)도 섞는다 — 지우기만 하는 단위 교체는 max가 그대로일 수 있다.
+# upsert는 타임스탬프를 같이 갱신해야 지문이 변화를 잡는다.
+# now()는 트랜잭션 시작 시각이라 한 트랜잭션 안에서 두 번 쓰면 지문이 같다 — 그 사이 비교하지 말 것.
 _TOKEN_PARTS: tuple[tuple[str, str], str] = (
-    # 시나리오(scenario_code <> 'ORG', 원본이 아닌 것)는 이 화면의 저장 대상이 아니다 — 버전을 만들거나 고쳤다고
-    # 취합 저장이 "다른 사람이 바꿨다"(409)로 막히면 안 된다.
+    # 시나리오(원본이 아닌 행)는 뺀다 — 시나리오를 고쳤다고 취합 저장이 409로 막히면 안 된다.
     ("cost_entries", "updated_at", f"account_key = :acct AND scenario_code = '{SCENARIO_ORIGIN}'"),
     ("management_plan_entries", "updated_at", "account_key = :acct"),
     ("overseas_reason_rows", "uploaded_at", f"scenario_code = '{SCENARIO_ORIGIN}'"),
@@ -423,10 +359,7 @@ _TOKEN_PARTS: tuple[tuple[str, str], str] = (
 
 
 def state_token(db: Session) -> str:
-    """이 화면이 저장하는 행들의 "지금 모습"을 요약한 짧은 지문.
-
-    값(월별 금액)은 cost_entry_details·management_plan_entry_details에 들어 있어서 헤더 테이블만
-    보면 금액 수정을 놓친다 — 그래서 디테일도 같이 센다(해당 계정 헤더에 달린 것만).
+    """이 화면이 저장하는 행들의 지금 모습을 요약한 짧은 지문. 금액은 디테일에 있어 디테일도 같이 센다.
     """
     parts: list[str] = []
     for table, ts, cond in _TOKEN_PARTS:
@@ -475,16 +408,12 @@ def changed_cells(db: Session, rows: list[tuple[str, str, str, int, list[float |
 
 
 def save_state(db: Session, state: OverseasState) -> dict[str, object]:
-    """PUT /overseas/state의 저장 본체 — 화면 상태 전체(비용·경영계획·증감사유 회신·
-    외주용역·CP)를 한 트랜잭션으로 넣는다. 응답 뒤에 돌릴 번역 예열은 호출부(엔드포인트)가
-    한다 — BackgroundTasks는 HTTP 계층의 물건이라 여기로 끌고 들어오지 않는다."""
+    """PUT /overseas/state의 저장 본체 — 화면 상태 전체를 한 트랜잭션으로 넣는다. 번역 예열은 호출부가 한다."""
     labs = current_labs(db)
     lab_pks = {lab.pk for lab in labs}
     lab_codes = {lab.lab_code for lab in labs}
 
-    # 동시 편집 보호 — 쓰기를 시작하기 전에 막는다. 검증이 쓰기보다 뒤에 있으면
-    # 409를 받았는데 DB에는 절반만 들어간 상태가 된다.
-    # 토큰이 비어 있으면 검사하지 않는다.
+    # 동시 편집 검사는 쓰기 전에 — 뒤에 하면 409인데 절반만 들어간다. 토큰이 비면 검사하지 않는다.
     if state.state_token:
         now_token = state_token(db)
         if state.state_token != now_token:
@@ -497,7 +426,7 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
                 ),
             )
 
-    # 원본을 쓰기 전에 시나리오의 수정표를 떠 둔다 — 원본이 바뀐 연구소는 커밋 전에 시나리오가 따라간다(services/scenario_follow.py).
+    # 원본을 쓰기 전에 시나리오의 수정표를 떠 둔다 — 원본이 바뀐 연구소는 커밋 전에 시나리오가 따라간다.
     follow_snap = scenario_follow.snapshot(db)
 
     unknown_pks: set[str] = set()
@@ -508,10 +437,8 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     if unknown_pks:
         raise HTTPException(status_code=400, detail=f"알 수 없는 연구소 코드: {sorted(unknown_pks)}")
 
-    # 1) 비용 데이터 — "속보"(forecast) 스냅샷. cur만 지금 편성 기준연월(state.yyyymm)로 저장한다.
-    #    prev·prior는 actual 스냅샷에서 유도하는 값이라 따로 저장하지 않는다.
-    # 행을 모아서 bulk_upsert_*에 한 번에 넘긴다 — lab×category 조합마다 따로 upsert하면
-    # 조합 수만큼 DB 왕복이 느는데, 해외연구소는 연구소×비용항목 조합이 많아서 영향이 크다.
+    # 1) 비용 데이터 — cur만 지금 편성 기준연월(state.yyyymm)의 속보로 저장한다.
+    # 행을 모아 bulk_upsert_*에 한 번에 넘긴다(조합마다 upsert하면 DB 왕복이 많다).
     year = ym_year(state.yyyymm)
     forecast_yyyymm = state.yyyymm if ym_month(state.yyyymm) else None
     cost_rows: list[tuple[str, str, str, str, list[float]]] = []
@@ -519,7 +446,7 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     cost_periods: dict[tuple[str, str, str, str], list[float | None]] = {}
     plan_rows: list[tuple[str, str, int, list[float]]] = []
     # 쓰는 자리는 cur(이 달 속보)와 plan(경영계획)뿐이다 — 전실행 · 전년은 그 달 화면에서 저장된다.
-    # 합계 시트(SARC:TOTAL)는 받은 값을 쓰지 않는다 — 저장 뒤 파트 합으로 다시 만든다(services/total_sheet.py).
+    # 합계 시트(SARC:TOTAL)는 받은 값을 쓰지 않는다 — 저장 뒤 파트 합으로 다시 만든다.
     tot_pks = set(total_pks(db).values())
     for version, vd in state.V.items():
         if version == "cur":
@@ -533,8 +460,7 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
                     if category_key == "pct":
                         continue
                     cost_rows.append((pk, "forecast", category_key, forecast_yyyymm, months))
-            # 업로드가 보낸 분기·연간만 쓴다(state.cost_periods). vd.per는 GET 응답용 읽기 값이라
-            # 여기서 받으면 "읽은 걸 그대로 돌려보내는" 저장이 지난 분기 값을 다시 박는다.
+            # 업로드가 보낸 분기·연간(state.cost_periods)만 쓴다 — vd.per를 쓰면 지난 분기 값이 다시 박힌다.
             for pk, cats in (state.cost_periods or {}).items():
                 if pk in tot_pks:
                     continue
@@ -546,16 +472,13 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
                     if category_key == "pct":
                         continue
                     plan_rows.append((pk, category_key, year, months))
-    # 화면 상태 전체를 받는 경로라 보낸 배열이 그 칸의 전부다 — 빈칸(None)은 "미제출"이라는
-    # 보고이므로 저장된 행을 지운다(연구소가 칸을 비워 다시 보낸 경우가 이것이다).
-    # 화면에서 월을 고친 행의 1Q~4Q·연간(파일 값)을 먼저 지운다 — 그래야 그 행과 위 소계가 월 합으로
-    # 다시 계산된다(schemas.OverseasState.cost_periods_clear). 아래 bulk_upsert가 이번 업로드의
-    # 분기·연간을 쓰므로, 같은 저장에 둘이 겹치면 업로드 값이 남는다.
-    # 전실행 잠금(app/shared/core/version_lock.py) — 잠긴 속보에는 쓰지 않는다. 고칠 값이 있는데 잠겼으면 저장 전체를 막는다.
+    # 보낸 배열이 그 칸의 전부다 — 빈칸(None)은 "미제출"이라 저장된 행을 지운다.
+    # 월을 고친 행의 파일 분기·연간을 먼저 지워 월 합으로 재계산되게 한다(같은 저장의 업로드 값이 이긴다).
+    # 전실행 잠금 — 고칠 값이 있는데 잠겼으면 저장 전체를 막는다.
     if forecast_yyyymm and (cost_rows or state.cost_periods_clear):
         check_version_writable(db, forecast_yyyymm, "forecast", ACCOUNT_KEY)
-    # 계정 확정한 버전의 원본은 바꾸지 않는다(재업로드 포함). 화면은 시나리오를 고칠 때도 전체 상태를 같이 보내므로
-    # "확정이면 거절"로 막으면 확정 뒤 새 시나리오 저장까지 막힌다 — 원본 값이 실제로 바뀔 때만 거절하고, 같으면 쓰지 않는다.
+    # 계정 확정한 버전의 원본은 바꾸지 않는다. 시나리오 저장에도 전체 상태가 실려 오므로
+    # 원본 값이 실제로 바뀔 때만 거절하고, 같으면 쓰지 않는다.
     if forecast_yyyymm and lock_info(db, forecast_yyyymm, "forecast", ACCOUNT_KEY)["confirmed"]:
         changed = changed_cells(db, cost_rows, forecast_yyyymm, "forecast")
         if changed or cost_periods or state.cost_periods_clear:
@@ -573,17 +496,14 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     bulk_upsert_cost_entries(db, cost_rows, clear_blanks=True, periods=cost_periods)
     if forecast_yyyymm and cost_rows:
         sync_totals(db, forecast_yyyymm, "forecast")
-    # 경영계획은 **최종(★)으로 확정된 차수가 아닌 곳**에만 쓴다(core/plan_lock). 최종 확정한 차수를 화면 저장이 덮으면
-    # 이미 보고한 경영계획 대비 숫자가 소급해서 바뀐다(공통 RULE: 지난 버전 무영향).
-    # 보낸 차수가 최종 확정됐거나 쓸 차수가 없으면 **막지 않고 건너뛰고** 응답에 밝힌다 — 경영계획은
-    # 이 화면의 입력물이 아니라 비교용으로 들고 있는 값이라, 저장 전체를 세울 이유가 없다.
+    # 경영계획은 ★ 확정되지 않은 차수에만 쓴다 — 덮으면 이미 보고한 숫자가 소급해서 바뀐다.
+    # 쓸 수 없으면 막지 않고 건너뛰고 응답에 밝힌다(이 화면에서는 비교용 값이다).
     plan_skipped = ""
     if plan_rows and plan_year_closed(year):
         plan_skipped = closed_note(year)  # 지난해 경영계획 — 막지 않고 건너뛴다(core/plan_lock)
     elif plan_rows:
         rows = plan_version_rows(db, year)
-        # 그 해 차수가 아예 없으면 첫 차수를 만들어 쓴다 — 차수가 하나라도
-        # 있으면 "최종 확정되지 않은 것"만 대상이다.
+        # 그 해 차수가 없으면 첫 차수를 만들어 쓴다.
         target = state.plan_version_code or writable_plan_version_code(db, year) or (FIRST_PLAN_VERSION_CODE if not rows else "")
         if not target:
             plan_skipped = (
@@ -595,13 +515,11 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
         else:
             bulk_upsert_plan_entries(db, plan_rows, target)
 
-    # 1-1) "N월실적" 헤더로 업로드된 확정 실적 스냅샷 (있을 때만, 지금은 cur만 사용)
+    # 1-1) "N월실적" 헤더로 업로드된 확정 실적 스냅샷 (있을 때만, cur만 사용)
     actual_cost_rows: list[tuple[str, str, str, str, list[float]]] = []
     for version, snap in state.actualV.items():
         actual_yyyymm = yyyymm(year, snap.thru_month)
-        # 화면이 저장할 때마다 같이 실어 보내는 실적 스냅샷이다 — 전실행 잠금으로 잠긴 실적이면 막지 않고 건너뛴다
-        # (이 속보를 저장하려는 것이지 그 실적을 고치려는 게 아니다).
-        # 계정 확정한 실적도 같다 — 확정을 풀지 않는 한 원본을 다시 쓰지 않는다.
+        # 저장마다 실려 오는 실적 스냅샷이라, 잠겼거나 계정 확정된 실적이면 막지 않고 건너뛴다.
         info = lock_info(db, actual_yyyymm, "actual", ACCOUNT_KEY)
         if info["locked"] or info["confirmed"]:
             continue
@@ -614,22 +532,17 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     for ym in sorted({r[3] for r in actual_cost_rows}):
         sync_totals(db, ym, "actual")
 
-    # 4-1) 증감사유 — 전용 저장 API(PUT /overseas/reason-rows)와 **같은 함수**를 부른다.
-    # 외주용역·CP와 달리 전체 교체가 아니라 보낸 것만 누적 반영이다(연구소 회신을 쌓아 가는 자료).
-    # 행에 기준월이 없으면 이 저장의 기준월로 채운다 — 화면은 버전마다 그 버전의 달을 실어 보낸다.
+    # 4-1) 증감사유 — 전용 저장 API와 같은 함수. 보낸 것만 누적 반영, 기준월 없는 행은 이 저장의 기준월.
     upsert_reason_rows(db, state.reason, lab_codes, state.yyyymm)
 
-    # 4-2) 외주용역 상세 — 전용 저장 API(PUT /overseas/vendor-rows)와 **같은 함수**를 부른다.
-    # 쓰기 규칙이 두 벌이 되면 "같은 데이터, 두 가지 쓰기 규칙"이 된다.
+    # 4-2) 외주용역 상세 — 전용 저장 API(PUT /overseas/vendor-rows)와 같은 함수.
     replace_vendor_rows(
         db, year, state.vendor, lab_codes, state.yyyymm
     )
 
-    # 4-3) CP 계약 — 전용 저장 API(PUT /overseas/cp-rows)와 **같은 함수**를 부른다.
-    # 적용 시점은 연구소 기준정보와 같은 규칙이다(공통 RULE: 변경한 버전부터 적용, 지난 버전 무영향) —
-    # 지금 편성 중인 기준월부터 이 계약이 적용되고, 이미 마감한 버전은 바뀌기 전 세트를 계속 본다.
+    # 4-3) CP 계약 — 전용 저장 API와 같은 함수. 지금 편성 중인 달부터 적용되고 지난 버전은 그대로다.
     cp_effective_from = edit_month(db)
-    # 줄이는 교체는 확인 없이 지나가지 못한다 — 전용 API와 같은 규칙이다(services/cp.guard_cp_shrink).
+    # 줄이는 교체는 확인 없이 지나가지 못한다(전용 API와 같은 규칙).
     guard_cp_shrink(db, state.cp, cp_effective_from, state.confirm_cp_shrink)
     replace_cp_rows(db, state.cp, cp_effective_from)
     scenario_follow.follow(db, follow_snap)
@@ -640,10 +553,9 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"저장 실패 (제약조건 위반): {e.orig}") from e
 
-    # 저장 뒤 새 토큰을 같이 돌려준다 — 안 주면 화면이 들고 있는 토큰이 낡아서, 같은 화면에서
-    # 두 번째로 저장할 때 자기 자신과 충돌한 것처럼 409가 난다.
+    # 저장 뒤 새 토큰을 돌려준다 — 안 주면 두 번째 저장이 자기 자신과 충돌한다.
     out: dict[str, object] = {"status": "ok", "state_token": state_token(db)}
     if plan_skipped:
-        # 조용히 버리지 않는다 — 화면이 "저장됐다"고만 알리면 경영계획이 안 들어간 걸 아무도 모른다.
+        # 건너뛴 사실을 알린다 — 안 알리면 경영계획이 안 들어간 걸 아무도 모른다.
         out["plan_skipped"] = plan_skipped
     return out

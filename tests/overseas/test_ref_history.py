@@ -94,30 +94,19 @@ def test_deleted_lab_stays_in_past_months(db, basis):
     assert _lab(db, 202610).name == "되살림"
 
 
-# ---------- 인력 / 임금인상률 ----------
-def test_hr_version_is_editable_only_in_its_month(db, basis):
+# ---------- 인력 / 임금인상률: 연도만 탄다 ----------
+def test_hr_versions_ignore_month(db, basis):
     basis(202609)
-    v = create_lab_hr_metric_version(_hr("9월판", 10), db=db)
-    assert v.yyyymm == 202609 and v.editable
-    v = save_lab_hr_metric_version("headcount", 2026, v.version_code, _hr("9월판", 11), db=db)  # 같은 달 수정
-    assert v.rows[0].cur_year == 11
-
-    basis(202610)
-    with pytest.raises(HTTPException):
-        save_lab_hr_metric_version("headcount", 2026, v.version_code, _hr("9월판", 99), db=db)
-    with pytest.raises(HTTPException):
-        delete_lab_hr_metric_version("headcount", 2026, v.version_code, db=db)
-
-    listed = {x.version_code: x for x in list_lab_hr_metrics(category="headcount", as_of=202610, db=db)}
-    assert listed[v.version_code].rows[0].cur_year == 11 and not listed[v.version_code].editable
-
-
-def test_hr_as_of_hides_later_versions(db, basis):
-    basis(202610)
-    v = create_lab_hr_metric_version(_hr("10월판", 1), db=db)
-    before = {x.version_code for x in list_lab_hr_metrics(category="headcount", as_of=202609, db=db)}
-    after = {x.version_code for x in list_lab_hr_metrics(category="headcount", as_of=202610, db=db)}
-    assert v.version_code not in before and v.version_code in after
+    a = create_lab_hr_metric_version(_hr("9월판", 10), db=db)
+    basis(202611)
+    b = create_lab_hr_metric_version(_hr("11월판", 20), db=db)
+    # 11월에 등록한 버전도 그 해라면 같은 목록에 있다 — 월을 받지 않는다. 최근 등록이 앞.
+    assert [x.version_code for x in list_lab_hr_metrics(category="headcount", year=2026, db=db)][:2] == [b.version_code, a.version_code]
+    # 지난 달에 등록한 버전도 고치고 지울 수 있다.
+    a = save_lab_hr_metric_version("headcount", 2026, a.version_code, _hr("9월판", 99), db=db)
+    assert a.editable and a.rows[0].cur_year == 99 and a.yyyymm == 202609
+    delete_lab_hr_metric_version("headcount", 2026, a.version_code, db=db)
+    assert a.version_code not in {x.version_code for x in list_lab_hr_metrics(category="headcount", year=2026, db=db)}
 
 
 # ---------- CP 계약 ----------
@@ -133,6 +122,15 @@ def test_cp_sheet_is_read_only_in_past_months(db, basis):
     assert (sep.pocs[0].direct, sep.read_only, sep.yyyymm) == (200, True, 202609)
     assert (oct_.pocs[0].direct, oct_.read_only, oct_.yyyymm) == (400, False, 202610)
     assert get_cp_sheet(year=int(CP_YEAR), as_of=202608, db=db).pocs == []
+
+
+def test_cp_next_year_contract_shows_in_january(db, basis):
+    # 그 해 마지막으로 저장한 달(11월)에 다음 해 계약을 올려 두면, 다음 해 1월에 열어도 그 계약이 보인다.
+    basis((int(CP_YEAR) - 1) * 100 + 11)  # 전년 11월
+    save_cp_sheet(body=_sheet(300), db=db)
+    jan = get_cp_sheet(year=int(CP_YEAR), as_of=int(CP_YEAR) * 100 + 1, db=db)
+    assert (jan.pocs[0].direct, jan.yyyymm) == (300, (int(CP_YEAR) - 1) * 100 + 11)
+    assert str(int(CP_YEAR) - 1) not in jan.years  # 해가 바뀌면 지난 해 계약 연도는 칩에서 빠진다
 
 
 def test_ref_month_says_which_month_is_editable(db, basis):

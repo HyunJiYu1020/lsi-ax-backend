@@ -1,16 +1,7 @@
 """증감분석 시뮬레이션 — 아무 버전 두 개(A · B)를 골라 A − B를 본다(분석 › 시뮬레이션).
 
-증감분석은 "지금 버전 vs 전실행 · 전년 · 경영계획"처럼 비교 기준이 정해져 있다. 시뮬레이션은 결산
-작업용 버전 선택과 무관하게 두 버전을 직접 고른다(예: 26.09 속보 vs 26.06 속보, 26.09 실적 vs
-'27 경영계획 P02).
-
-**계산은 증감분석과 같은 함수를 쓴다**(variance_cells · variance_rows · extra_variance_rows) —
-두 화면이 같은 두 버전을 비교하면 같은 숫자가 나와야 한다. 다른 점은 비교 기준을 해석하는 단계
-(resolve_bases)가 없다는 것뿐이다.
-
-환율: 각 버전은 자기 슬롯의 적용 환율로 원화 환산한다(A는 A 버전 환율, B는 B 버전 환율). 경영계획이
-한쪽에라도 끼면 환차를 가를 근거가 없다는 증감분석 규칙(versions.fx_specs)을 그대로 따른다 — 그때는
-양쪽에 같은 환율(경영계획이 아닌 쪽 버전의 환율)을 써서 환차가 0이고 증감 전부가 환차外다.
+계산은 증감분석과 같은 함수를 쓰고, 비교 기준 해석(resolve_bases)만 없다.
+환율은 각 버전 자기 환율이다. 경영계획이 끼면 증감분석 규칙(versions.fx_specs)을 따른다.
 """
 
 
@@ -71,9 +62,8 @@ def _check_side(name: str, ym: int, version_type: str, version_code: str | None)
 def _slot_month(db: Session, spec: tuple, other: tuple) -> tuple[int, int]:
     """기준정보 · 추가 행 · 환율을 읽을 (연, 월). 속보 · 실적은 그 버전의 달이다.
 
-    경영계획은 달이 없다 — 상대가 속보 · 실적이면 그 버전의 (연, 월)을 빌리고(같은 환율을 써야
-    환차가 0으로 맞는다), 둘 다 경영계획이면 **적용 환율이 실제로 있는** 가장 최근 속보 달을 쓴다.
-    "가장 최근 속보 달"만 보면 다음 해 1월처럼 행은 있어도 환율이 아직 없는 달이 걸려 멈춘다.
+    경영계획은 달이 없다 — 상대가 속보 · 실적이면 그 (연, 월)을 빌리고, 둘 다 경영계획이면
+    **적용 환율이 실제로 있는** 가장 최근 속보 달을 쓴다.
     """
     year, month, version_type, _ = spec
     if version_type != "plan":
@@ -103,28 +93,24 @@ def _latest_forecast_with_rates(db: Session) -> tuple[int, int]:
 def _sim_setup(db: Session, a: tuple, b: tuple) -> tuple[_VarianceSetup, bool, bool]:
     """증감분석의 _variance_setup과 같은 준비물. 단 비교 기준 해석 없이 두 버전을 그대로 읽는다.
 
-    데이터가 없는 쪽이 있어도 404로 멈추지 않는다 — v3 목업처럼 "0으로 비교된다"고 알리고 계속
-    보여준다(has_a · has_b). 시뮬레이션은 "이 버전에 아직 값이 없다"는 것 자체를 확인하는 용도로도
-    쓰인다."""
+    데이터가 없는 쪽이 있어도 404로 멈추지 않고 "0으로 비교된다"고 알린다(has_a · has_b)."""
     a_year, a_month = _slot_month(db, a, b)
     b_year, b_month = _slot_month(db, b, a)
-    # 기준정보(통화 등)는 A 버전 시점 값 — 증감분석이 "지금 보고 있는 버전 시점"을 쓰는 것과 같다.
+    # 기준정보(통화 등)는 A 버전 시점 값이다.
     labs = active_labs(db, a_year * 100 + a_month)
     lab_pks = set(labs)
     a_load = (a[0], a_month, a[2], a[3])
     b_load = (b[0], b_month, b[2], b[3])
     cur_d = load_basis(db, a_load, lab_pks)
     base_d = load_basis(db, b_load, lab_pks)
-    # 추가 행은 그 버전이 저장된 슬롯에서 읽는다. 경영계획은 추가 행 슬롯이 없다 — 증감분석은 그때
-    # 보고 있는 속보의 행을 빌리지만, 시뮬레이션은 버전을 자유롭게 고르므로 빌려 올 "보고 있는 속보"가
-    # 없다. 아무 달 속보의 행을 붙이면 데이터 없는 경영계획 차수가 그 행만으로 "값 있음"이 된다.
+    # 추가 행은 그 버전 슬롯에서 읽는다. 경영계획은 슬롯이 없고 빌려 올 속보도 없어 추가 행을 붙이지 않는다.
     cur_extra_rows = [] if a[2] == "plan" else _extra_rows_at(db, a_load, a_year * 100 + a_month)
     base_extra_rows = [] if b[2] == "plan" else _extra_rows_at(db, b_load, b_year * 100 + b_month)
     cur_extras = extra_row_months(cur_extra_rows)
     base_extras = extra_row_months(base_extra_rows)
 
-    # 각 버전은 자기 환율로 원화 환산한다 — 경영계획은 경영 환율(services/fxcalc.plan_rate_arrays).
-    # 값이 없는 쪽은 0과 비교하므로 그쪽 환율은 쓰이지 않는다 — 다른 쪽 환율을 넣어 둔다(그 해 환율이 없다고 멈추지 않게).
+    # 각 버전은 자기 환율로 원화 환산한다(경영계획은 경영 환율).
+    # 값이 없는 쪽은 환율이 쓰이지 않으므로 다른 쪽 환율을 넣어 둔다(환율이 없다고 멈추지 않게).
     split_fx = True
     cur_fx, base_fx = (a[0], a[1], a[2]), (b[0], b[1], b[2])
     if not (base_d or base_extras):
@@ -132,8 +118,8 @@ def _sim_setup(db: Session, a: tuple, b: tuple) -> tuple[_VarianceSetup, bool, b
     elif not (cur_d or cur_extras):
         cur_fx = base_fx
     note = (
-        "증감 = A − B. 환차 = 환율이 움직여서 변한 몫, 환차外 = 증감 − $→원(현지→$ 효과 포함), "
-        "환차外(현지→$ 환차 포함) = 증감 − 환차 계. 각 버전은 자기 버전의 적용 환율로 "
+        "증감 = A − B. 환차 = 환율이 움직여서 변한 몫, 환차外 ($→원화 기준) = 증감 − $→원(현지→$ 효과 포함), "
+        "환차外 = 증감 − 환차 계. 각 버전은 자기 버전의 적용 환율로 "
         "원화 환산했다(경영계획은 경영 환율). 금액 단위는 원이다."
     )
     st = _VarianceSetup(
@@ -166,7 +152,7 @@ def compute_variance_sim(
         rb = rate_arrays(db, *st.base_fx, local_curs, ix) if st.split_fx else rc
         rates_by_period[period] = (rc, rb)
 
-    # 연구소별 요약: 맨 위 "전체 연구소" + 연구소(파트를 합친 연구소 단위) — 증감분석 연구소별 표와 같은 묶음.
+    # 연구소별 요약: 맨 위 "전체 연구소" + 연구소(파트를 합친 연구소 단위).
     by_code: dict[str, list[str]] = {}
     names: dict[str, str] = {}
     for pk in st.pks:
@@ -199,7 +185,7 @@ def compute_variance_sim(
             )
         lab_rows.append(VarianceLabRow(lab_code=code, lab_name=name, is_total=is_total, cells=cells))
 
-    # 계정별 상세: 고른 연구소(또는 전체) — 증감분석 계정별 표와 같은 45행 + 추가 행.
+    # 계정별 상세: 고른 연구소(또는 전체) — 45행 + 추가 행.
     periods = {
         period: variance_rows(
             variance_cells(

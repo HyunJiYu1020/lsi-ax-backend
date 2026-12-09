@@ -61,11 +61,21 @@ def test_extra_sheet_create_edit_delete(call):
     assert sid not in [x["id"] for x in call("list_extra_sheets")]
 
 
+def test_outs_row_create_edit_delete(call):
+    out = call("upsert_outs_row", category="Outsourcing", company="챗업체")
+    rid = next(x["id"] for x in out if x["company"] == "챗업체")
+    out = call("upsert_outs_row", row_id=rid, category="Consulting", company="챗업체")
+    assert next(x for x in out if x["id"] == rid)["category"] == "Consulting"
+    call("delete_outs_row", row_id=rid)
+    assert rid not in [x["id"] for x in call("list_outs_rows")]
+
+
 @pytest.mark.parametrize("name,write,destructive", [
     ("list_extra_sheets", False, False), ("list_form_cols", False, False),
     ("set_overseas_sheet", True, False), ("save_extra_sheet", True, False),
     ("upsert_form_col", True, False), ("set_form_col_order", True, False),
     ("delete_extra_sheet", True, True), ("delete_form_col", True, True), ("delete_lab_part", True, True),
+    ("list_outs_rows", False, False), ("upsert_outs_row", True, False), ("delete_outs_row", True, True),
 ])
 def test_approval_kind(name, write, destructive):
     assert _is_write_tool(name) is write and _is_destructive_tool(name) is destructive
