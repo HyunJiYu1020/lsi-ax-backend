@@ -186,6 +186,10 @@ def _screen_parts(context: dict[str, Any]) -> tuple[Screen | None, str, str, str
     return screen, "이 화면 규칙(중요, 반드시 지켜라):\n", overseas.join_rules(screen.rules), ""
 
 
+# 도구에만 넘기는 화면 값 — 대기 파일 요약 · 화면 실행 결과는 길어서 프롬프트에 찍지 않는다(upload_pending.inject).
+_TOOL_ONLY_KEYS = frozenset({"upload_preview", "upload_action"})
+
+
 def build_system_prompt(context: dict[str, Any], guidelines: str = "") -> str:
     """지금 보고 있는 화면 정보 + 그 화면이 하는 일 + 공통 규칙 + 그 화면의 규칙 + 담당자가 등록한
     업무 지침을 합쳐 시스템 프롬프트를 만든다.
@@ -193,7 +197,9 @@ def build_system_prompt(context: dict[str, Any], guidelines: str = "") -> str:
     guidelines는 guidelines_text()가 만든 블록이다. 이 함수는 DB를 모르는 순수 조립 함수다."""
     # version_type·yyyymm_api는 프론트(agChatCtx)가 계산해 보낸다 — 전실행은 "기준월-1"이라
     # 연도가 넘어갈 수 있어 서버가 context만 보고는 못 구한다.
-    ctx_lines = "\n".join(f"- {k}: {v}" for k, v in context.items() if v not in (None, ""))
+    ctx_lines = "\n".join(
+        f"- {k}: {v}" for k, v in context.items() if v not in (None, "") and k not in _TOOL_ONLY_KEYS
+    )
     screen, rules_title, rules, write_rules = _screen_parts(context)
     return (
         "너는 S.LSI 예산관리 플랫폼의 데이터 비서다. 숫자나 사실을 지어내지 말고, "

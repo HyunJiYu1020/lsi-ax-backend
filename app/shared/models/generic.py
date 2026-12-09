@@ -254,6 +254,35 @@ class VarianceDriver(Base):
     )
 
 
+class VarianceSimPattern(Base):
+    """분석 › 증감분석 › 시뮬레이션의 [빠른 선택]에 담당자가 추가한 비교 버튼 하나.
+
+    버전이나 금액은 담지 않고 "A 기준으로 B · 기간을 어떻게 고르는가"만 담는다 — 다음 달에 A만 바꾸고 누르면 같은
+    방식으로 다시 비교된다. 기본 버튼 다섯 개(전월비 · 전분기비 · 전년 동기비 · 전실행比 · 경영계획比)는 코드에 있고
+    여기에는 없다(services/variance_sim.BUILTIN_PATTERNS)."""
+
+    __tablename__ = "variance_sim_patterns"
+    __table_args__ = (
+        UniqueConstraint("account_key", "b_rel", "a_period_rel", "b_period_rel", name="uq_variance_sim_patterns_rule"),
+        CheckConstraint("b_rel IN ('same', 'prev', 'prior', 'plan')", name="ck_variance_sim_patterns_b_rel"),
+        {"comment": "시뮬레이션 [빠른 선택]에 추가한 비교 버튼. A 기준 관계(B 버전 · A/B 기간)만 담는다."},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_key: Mapped[str] = mapped_column(
+        String(30), ForeignKey("accounts.key"), index=True, comment="비용계정 키(accounts.key). 지금은 overseas만 쓴다",
+    )
+    name: Mapped[str] = mapped_column(String(60), comment="버튼 이름")
+    b_rel: Mapped[str] = mapped_column(
+        String(10), comment="B가 A의 무엇인가: same(같은 버전) | prev(전실행) | prior(전년) | plan(경영계획)",
+    )
+    a_period_rel: Mapped[str] = mapped_column(
+        String(20), comment="A 기간: all | y | cur(당월) | pm(전월) | cq(당분기) | pq(전분기) | ytd(1~당월 누적) | fix:<기간 키>",
+    )
+    b_period_rel: Mapped[str] = mapped_column(String(20), comment="B 기간 — a_period_rel과 같은 값들")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="추가한 시각")
+
+
 class AnomalyRule(Base):
     """이상 감지 기준. 급변 몇 % · 합계 오차 얼마 같은 값을 담는다.
 

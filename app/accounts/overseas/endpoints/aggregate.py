@@ -14,6 +14,7 @@ overseas.py(취합·기준정보·행/열)와 overseas_variance.py(증감분석)
 
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -22,7 +23,17 @@ from app.shared.core.values import n
 from app.accounts.overseas.services.fxcalc import rate_arrays
 from app.shared.services.fx_rates import APPLIED_MISSING_PREFIX
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, ALL_SCOPE, LabView, all_labs, lab_views
-from app.accounts.overseas.services.extra_rows import check_version_type, read_extra_rows
+from app.accounts.overseas.services.extra_rows import (
+    LAB_TABLE_PAIRS,
+    LAB_TABLE_SCOPES,
+    check_col_formula,
+    check_row_formula,
+    check_version_type,
+    months_by_category,
+    read_extra_rows,
+    scale_materials,
+    eval_row_formula,
+)
 from app.accounts.overseas.services.state import build_state
 from app.accounts.overseas.services.variance import compute_reason_check
 from app.accounts.overseas.services.versions import basis_yyyymm, table_inputs
@@ -31,6 +42,7 @@ from app.accounts.overseas.services.aggregate import (
     LabGroup,
     derived_columns,
     lab_monthly_krw,
+    lab_table_columns,
     labor_ratio_groups,
     pl_rows,
     lab_tables,
@@ -38,9 +50,13 @@ from app.accounts.overseas.services.aggregate import (
     TOT_TREE,
     cp_quarter_amounts,
     extra_row_months,
+    group_tree,
     krw_months,
+    pct_17,
     to_17,
 )
+from app.accounts.overseas import cost_groups
+from app.accounts.overseas.endpoints.agg_manual import anchored_months
 
 from app.accounts.overseas.endpoints.scenario_pick import scenario_pick
 from app.db.session import get_db
@@ -364,6 +380,15 @@ def get_lab_tables(
         inp.rate,
         (cp_total, cp_labor) if (cp_total or cp_labor) else None,
     )
+    # 연구소별 표에 붙인 계산 열(formula.table) — $ 표와 원화 표가 같은 열을 쓴다.
+    by_table: dict[str, list[tuple[str, str, list[int]]]] = {}
+    for c, f in _calc_cols(db, inp):
+        if f.get("table"):
+            by_table.setdefault(f["table"], []).append((c.label, f.get("op", "sum_months"), list(f["months"])))
+    for key, t in tables.items():
+        cols = by_table.get(LAB_TABLE_PAIRS.get(key, ""))
+        if cols:
+            t["derived_cols"] = lab_table_columns(cols, t["rows"])
     return LabTablesOut(
         yyyymm=inp.yyyymm,
         version=version,
@@ -404,6 +429,7 @@ def get_aggregate_table(
     inp = table_inputs(db, yyyymm, version, mode == "krw", version_type, plan_version_code)
     pks, rate = inp.pks, inp.rate
     rows = pl_rows(pks, inp.d, inp.extras, mode, rate)
+    _add_manual(rows, anchored_months(db, inp.yyyymm, version_type, plan_version_code, "t1:" + mode))
     unit = "K$" if mode == "usd" else "원"
     # 집계에서 추가한 파생 행(계산 행)은 **재료를 환산한 뒤** 계산한다(services/extra_rows.
     # scale_materials). 계산 결과에 환율을 곱하면 비율 행이 뜻 없는 숫자가 되기 때문이고, 그래서
@@ -447,6 +473,92 @@ def get_aggregate_table(
     )
 
 
+class _CalcRowPreviewIn(BaseModel):
+    formula: dict
+
+
+@router.post("/overseas/extra-rows/preview", dependencies=[Depends(scenario_pick)])
+def preview_calc_row(
+    body: _CalcRowPreviewIn,
+    yyyymm: int | None = None,
+    version: str = "cur",
+    mode: str = "krw",
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """집계 ④ [+ 행 추가]에서 계산 행을 [추가]할 때 저장 전에 값을 미리 계산한다 — 값을 보고 [저장]할지 정한다.
+    저장하지 않는다. 쿼리는 aggregate-table과 같고, 값도 그 표의 derived_rows와 같은 규칙(재료를 표 단위로
+    환산한 뒤 계산)으로 낸다."""
+    if mode not in ("usd", "krw"):
+        raise HTTPException(400, "mode는 usd | krw만 쓸 수 있다.")
+    formula = check_row_formula(body.formula)
+    inp = table_inputs(db, yyyymm, version, mode == "krw", version_type, plan_version_code)
+    materials = months_by_category(db, ALL_SCOPE, inp.api_version, inp.extras_yyyymm)
+    if mode == "krw":
+        materials = scale_materials(materials, inp.rate)
+    v, basis = eval_row_formula(materials, formula)
+    return {"formula": formula, "v": v, "basis": basis}
+
+
+@router.post("/overseas/extra-cols/preview", dependencies=[Depends(scenario_pick)])
+def preview_calc_col(
+    body: _CalcRowPreviewIn,
+    yyyymm: int | None = None,
+    version: str = "cur",
+    mode: str = "krw",
+    version_type: str = "forecast",
+    plan_version_code: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """집계 [+ 열 추가]에서 계산 열을 [추가]할 때 저장 전에 값을 미리 계산한다. 저장하지 않는다.
+
+    formula.table이 없으면 ④ 전체 계정 표의 열 — mode 표의 값을 행 키로 준다(aggregate-table의 derived_cols와 같은 모양).
+    있으면 연구소별 표의 열 — 짝인 $ 표 · 원화 표 둘 다의 값을 그 표의 줄 순서대로 준다(lab-tables의 derived_cols와 같은 모양)."""
+    formula = check_col_formula(body.formula)
+    op, months = formula["op"], list(formula["months"])
+    if formula.get("table"):
+        pair = formula["table"]
+        lab = get_lab_tables(yyyymm=yyyymm, version=version, version_type=version_type,
+                             plan_version_code=plan_version_code, db=db)
+        out = {}
+        for key, t in lab.tables.items():
+            if LAB_TABLE_PAIRS.get(key) == pair:
+                rows = [r.model_dump() for r in t.rows]
+                out[key] = lab_table_columns([("", op, months)], rows)[0]["values"]
+        return {"formula": formula, "tables": out}
+    if mode not in ("usd", "krw"):
+        raise HTTPException(400, "mode는 usd | krw만 쓸 수 있다.")
+    agg = get_aggregate_table(yyyymm=yyyymm, version=version, mode=mode, version_type=version_type,
+                              plan_version_code=plan_version_code, db=db)
+    inp = table_inputs(db, yyyymm, version, mode == "krw", version_type, plan_version_code)
+    rows = [r.model_dump() for r in agg.rows]
+    col = _derived_cols(db, inp, rows, mode, agg.derived_rows, cols=[("", op, months, formula.get("base"))])
+    return {"formula": formula, "values": col[0]["values"] if col else {}}
+
+
+def _add_manual(rows: list[dict], manual: dict[str, list[float | None]]) -> None:
+    """집계 ④에서 직접 입력한 행 중 자리를 정한 것을 그 자리를 품은 소계 줄에 더한다(이 표의 단위 그대로).
+    소계 월 칸에 더한 뒤 분기 · 연간을 다시 접고, 비율(%) 줄도 바뀐 MARK UP · 개발비(매출)로 다시 낸다."""
+    if not manual:
+        return
+    by_key = {r["key"]: r for r in rows}
+    for r in rows:
+        if r["format"] in ("pct", "hc"):
+            continue
+        hits = [ms for k, ms in manual.items() if k in group_tree(r["key"])]
+        if not hits:
+            continue
+        months = list(r["values"][:12])
+        for ms in hits:
+            for i, v in enumerate(ms):
+                if v is not None:
+                    months[i] = (months[i] or 0.0) + v
+        r["values"] = to_17(months, cost_groups.period_how(r["key"]))
+    for r in rows:
+        if r["format"] == "pct" and "B" in by_key and "tot" in by_key:
+            r["values"] = pct_17(by_key["B"]["values"], by_key["tot"]["values"])
+
 
 def _custom_label_rows(inp, mode: str) -> list[dict]:
     """취합에서 연구소가 추가한 원시 행을 **라벨로 합친 한 줄**씩 만든다 — 집계 ①에 끼워 넣는 줄이다.
@@ -470,7 +582,25 @@ def _custom_label_rows(inp, mode: str) -> list[dict]:
     return list(by_label.values())
 
 
-def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: list) -> list[dict]:
+def _calc_cols(db: Session, inp) -> list[tuple[ExtraCol, dict]]:
+    """그 버전의 집계 계산 열 — (열, 계산식). ④ 전체 계정 표의 열(범위 ALL)과 연구소별 표의 열(ALL:<표>,
+    formula.table)이 같이 온다. 달을 하나도 안 고른 열은 뺀다."""
+    return [
+        (c, c.formula)
+        for c in db.scalars(
+            select(ExtraCol).where(
+                ExtraCol.account_key == ACCOUNT_KEY,
+                ExtraCol.yyyymm == inp.extras_yyyymm,
+                ExtraCol.version_type == inp.api_version,
+                ExtraCol.scope_key.in_([ALL_SCOPE, *LAB_TABLE_SCOPES]),
+                ExtraCol.is_derived.is_(True),
+            ).order_by(ExtraCol.id)
+        )
+        if (c.formula or {}).get("months")
+    ]
+
+
+def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: list, cols: list | None = None) -> list[dict]:
     """집계 ① 표의 파생 열 값. 열 자체는 DB에 있고(extra_cols · formula) 칸 값은 저장하지 않아
     매번 계산한다.
 
@@ -480,19 +610,13 @@ def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: l
 
     취합에서 온 원시 열(사람이 칸마다 값을 넣는 열)은 여기서 다루지 않는다 — 그건 계산이 아니라
     저장된 값이고, 화면이 /overseas/cost-extras로 이미 받아 쓴다.
+
+    cols를 주면 DB의 열 대신 그 열만 계산한다(저장 전 미리 계산 — preview_calc_col).
     """
-    cols = [
-        (c.label, (c.formula or {}).get("op", "sum_months"), list((c.formula or {}).get("months") or []))
-        for c in db.scalars(
-            select(ExtraCol).where(
-                ExtraCol.account_key == ACCOUNT_KEY,
-                ExtraCol.yyyymm == inp.extras_yyyymm,
-                ExtraCol.version_type == inp.api_version,
-                ExtraCol.scope_key == ALL_SCOPE,
-                ExtraCol.is_derived.is_(True),
-            )
-        )
-        if (c.formula or {}).get("months")
+    cols = cols if cols is not None else [
+        (c.label, f.get("op", "sum_months"), list(f["months"]), f.get("base"))
+        for c, f in _calc_cols(db, inp)
+        if not f.get("table")  # table이 있으면 연구소별 표(①②③)의 열이다
     ]
     if not cols:
         return []
@@ -515,7 +639,9 @@ def _derived_cols(db: Session, inp, rows: list[dict], mode: str, derived_rows: l
         ratio = None
         if basis.get("op") == "div_elementwise" and len(operands) == 2:
             ratio = (operands[0].get("months") or [], operands[1].get("months") or [])
-        key_rows.append(("d:" + row.row_key, list((row.v or [])[:12]), fmt, ratio))
+        # 비중 행은 이미 %다 — 달을 묶거나 다시 비중을 낼 수 없어 빈칸으로 둔다(pct 행과 같은 취급).
+        row_fmt = "pct" if basis.get("op") == "share_elementwise" else fmt
+        key_rows.append(("d:" + row.row_key, list((row.v or [])[:12]), row_fmt, ratio))
 
     return derived_columns(cols, key_rows)
 

@@ -33,8 +33,13 @@ from app.shared.models.common import CostEntry
 from app.shared.models.generic import TextTranslation, VarianceDriver, VarianceReason
 from app.shared.models.plan import ManagementPlanEntry, ManagementPlanVersion
 from app.shared.models.version import Version
-from app.accounts.overseas.services.variance_sim import compute_variance_sim
+from app.accounts.overseas.services import variance_sim as sim
 from app.accounts.overseas.schemas import (
+    VarianceSimApplied,
+    VarianceSimHasData,
+    VarianceSimInferred,
+    VarianceSimPatternIn,
+    VarianceSimPatternOut,
     VarianceSimResult,
     ActualFirstIn,
     ActualFirstResult,
@@ -205,16 +210,72 @@ def get_variance_sim(
     a_version_code: str | None = None,
     b_version_code: str | None = None,
     lab_scope: str = "ALL",
+    a_period: str = "all",
+    b_period: str | None = None,
+    cm: str = "krw",
+    a_sc: str | None = None,
+    b_sc: str | None = None,
+    with_basis: bool = False,
     db: Session = Depends(get_db),
 ) -> VarianceSimResult:
-    """분석 › 증감분석 › **시뮬레이션** — 버전 두 개(A · B)를 직접 골라 A − B를 본다.
+    """분석 › 증감분석 › **시뮬레이션** — 버전 두 개(A · B)와 각자의 기간을 골라 A − B를 본다.
 
-    비교 기준을 풀지 않는 자유 비교다. 계산은 증감분석과 같은 함수다.
     version_type: forecast | actual | plan. a_yyyymm · b_yyyymm은 그 버전의 편성 기준연월(YYYYMM)이고,
     경영계획은 달이 없어 연도 자리만 쓴다(YYYY01) — 대신 차수(a_version_code · b_version_code)가 필요하다.
-    labs = 연구소별 요약(전체 + 연구소), periods · extras = lab_scope의 계정별 상세."""
-    return compute_variance_sim(
-        db, a_yyyymm, a_version_type, a_version_code, b_yyyymm, b_version_type, b_version_code, lab_scope
+    a_period · b_period: all(전 기간 — 같은 기간끼리 연간 · 반기 · 분기 · 월) | y | h1~h2 | q1~q4 | m1~m12 | r:<월>-<월>.
+    A가 all이면 B도 all, B를 비우면 A와 같다. 두 기간은 개월 수가 같아야 한다.
+    cm: 표시 통화 krw | usd | loc. a_sc · b_sc: 속보 · 실적 버전을 최종 대신 읽을 시나리오.
+    with_basis: 엑셀 '계산 근거' 줄(basis)과 합계 확인(checks)도 채운다.
+    labs = 연구소별 요약(전체 + 연구소, 연구소마다 증감사유 초안), periods = lab_scope의 계정별 상세."""
+    return sim.compute_variance_sim(
+        db, a_yyyymm, a_version_type, a_version_code, b_yyyymm, b_version_type, b_version_code, lab_scope,
+        a_period, b_period, cm, a_sc, b_sc, with_basis,
+    )
+
+
+@router.get("/overseas/variance-sim/has-data", response_model=VarianceSimHasData)
+def get_variance_sim_has_data(db: Session = Depends(get_db)) -> VarianceSimHasData:
+    """해외연구소 값이 있는 버전 — 시뮬레이션 버전 칸의 '(데이터 없음)' 표시용."""
+    return sim.versions_with_data(db)
+
+
+@router.get("/overseas/variance-sim/patterns", response_model=list[VarianceSimPatternOut])
+def list_variance_sim_patterns(db: Session = Depends(get_db)) -> list[VarianceSimPatternOut]:
+    """[빠른 선택] 버튼 — 기본 다섯 개(builtin) + 담당자가 추가한 것."""
+    return sim.list_patterns(db)
+
+
+@router.post("/overseas/variance-sim/patterns", response_model=VarianceSimPatternOut)
+def create_variance_sim_pattern(body: VarianceSimPatternIn, db: Session = Depends(get_db)) -> VarianceSimPatternOut:
+    """[빠른 선택에 추가] — 같은 조건의 버튼이 이미 있으면 409."""
+    return sim.create_pattern(db, body)
+
+
+@router.delete("/overseas/variance-sim/patterns")
+def delete_variance_sim_patterns(ids: str, db: Session = Depends(get_db)) -> dict:
+    """추가한 버튼 지우기(ids = 쉼표로 이은 id). 기본 버튼은 지울 수 없다."""
+    return {"deleted": sim.delete_patterns(db, [x.strip() for x in ids.split(",") if x.strip()])}
+
+
+@router.get("/overseas/variance-sim/pattern-apply", response_model=VarianceSimApplied)
+def apply_variance_sim_pattern(
+    pattern_id: str, a_yyyymm: int, a_version_type: str, a_version_code: str | None = None,
+    db: Session = Depends(get_db),
+) -> VarianceSimApplied:
+    """빠른 선택을 지금 A에 적용한 B 버전 · 두 기간. 찾을 비교 버전이 없으면 404."""
+    return sim.apply_pattern(db, pattern_id, a_yyyymm, a_version_type, a_version_code)
+
+
+@router.get("/overseas/variance-sim/pattern-infer", response_model=VarianceSimInferred)
+def infer_variance_sim_pattern(
+    a_yyyymm: int, a_version_type: str, b_yyyymm: int, b_version_type: str,
+    a_version_code: str | None = None, b_version_code: str | None = None,
+    a_period: str = "all", b_period: str | None = None,
+    db: Session = Depends(get_db),
+) -> VarianceSimInferred:
+    """지금 조건을 A 기준 관계(B 버전 · 기간)로 읽는다 — '이 조건' 줄과 [빠른 선택에 추가]가 쓴다."""
+    return sim.infer_pattern(
+        db, a_yyyymm, a_version_type, a_version_code, b_yyyymm, b_version_type, b_version_code, a_period, b_period,
     )
 
 

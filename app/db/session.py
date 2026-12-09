@@ -54,8 +54,9 @@ INCLUDE_SCENARIOS = "include_scenarios"
 # 시나리오가 cost_scenarios에서 최종"이 된다. 기본(원본)을 그대로 두는 이유: 업로드 · 취합 화면 · 행 추가처럼
 # **원본을 고치는** 쪽은 최종이 SV01이어도 늘 ORG를 찾고 고쳐야 한다(UPDATE · DELETE도 이 조건을 탄다).
 FINAL_VIEW = "final_view"
-# 집계 화면의 시나리오 셀렉트 · 증감분석의 전실행 시나리오 — 그 요청 동안 "이 달은 최종 대신 이 시나리오"로 읽는다.
-# Session.info[SCENARIO_PICK] = (account_key, yyyymm, version_type, scenario_code). 다른 달은 그대로 최종을 읽는다.
+# 집계 화면의 시나리오 셀렉트 · 증감분석의 전실행 시나리오 · 시뮬레이션의 A · B 시나리오 — 그 요청(또는 읽기 한 번) 동안 "이 달은 최종 대신
+# 이 시나리오"로 읽는다. Session.info[SCENARIO_PICK] = [(account_key, yyyymm, version_type, scenario_code), ...].
+# 목록에 없는 달은 그대로 최종을 읽는다.
 # 요청마다 세션이 새로 열리고 닫히므로(get_db) 다른 요청으로 새지 않는다.
 SCENARIO_PICK = "scenario_pick"
 
@@ -75,7 +76,7 @@ def _values_origin_only(state: ORMExecuteState) -> None:
     from app.shared.models.common import SCENARIO_ORIGIN, CostEntry, CostScenario
 
     final = bool(state.execution_options.get(FINAL_VIEW))
-    pick = state.session.info.get(SCENARIO_PICK) if final else None
+    picks = state.session.info.get(SCENARIO_PICK) if final else None
 
     def is_final(m):
         # 그 행의 시나리오(같은 계정 · 달 · 속보/실적 · 코드)가 cost_scenarios에서 최종인가
@@ -88,11 +89,16 @@ def _values_origin_only(state: ORMExecuteState) -> None:
     def crit(m):
         if not final:
             return m.scenario_code == SCENARIO_ORIGIN
-        if not pick:
+        if not picks:
             return is_final(m)
-        acct, ym, ver, code = pick
-        here = and_(m.account_key == acct, m.yyyymm == ym, m.version_type == ver)
-        return or_(and_(here, m.scenario_code == code), and_(~here, is_final(m)))
+        heres = [
+            (and_(m.account_key == acct, m.yyyymm == ym, m.version_type == ver), code)
+            for acct, ym, ver, code in picks
+        ]
+        return or_(
+            *(and_(here, m.scenario_code == code) for here, code in heres),
+            and_(*(~here for here, _ in heres), is_final(m)),
+        )
 
     state.statement = state.statement.options(
         *(with_loader_criteria(m, crit(m), include_aliases=True) for m in (CostEntry, OverseasReasonRow, OverseasVendorRow)),

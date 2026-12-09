@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.shared.core.version_lock import check_version_writable
@@ -33,7 +34,7 @@ from app.shared.core.enums import CodeGroup
 from app.shared.core.periods import PERIOD_IX, ym_year
 from app.shared.core.values import n
 from app.accounts.overseas.services import scenario_follow
-from app.accounts.overseas.services.aggregate import ANCHORABLE, NO_ANCHOR
+from app.accounts.overseas.services.aggregate import ANCHORABLE, NO_ANCHOR, TOP_ANCHORS
 from app.accounts.overseas.services import anomaly_rules as anomaly_rules_service
 from app.accounts.overseas.services import translate as translate_service
 from app.accounts.overseas.services.carry import carry_forward
@@ -56,7 +57,9 @@ from app.accounts.overseas.services.entries import (
 )
 from app.accounts.overseas.services.extra_rows import (
     block_duplicate_label,
+    LAB_TABLE_SCOPES,
     check_col_formula,
+    lab_table_scope,
     check_delete_step,
     check_lab_pk,
     check_row_formula,
@@ -75,6 +78,7 @@ from app.accounts.overseas.services.labor_split import (
 )
 from app.accounts.overseas.services.labs import (
     ACCOUNT_KEY,
+    ALL_SCOPE,
     LabView,
     all_labs,
     check_category,
@@ -1293,7 +1297,9 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
     follow_snap = None if body.is_derived else scenario_follow.snapshot(db, [(body.yyyymm, body.version_type)])
     # anchor_key는 고정 계정 코드(또는 합산 제외)만 받는다 — 다른 값은 조용히 기타경비로 떨어져
     # 숫자만 봐서는 자리가 틀린 걸 못 알아챈다. 인력(hc)은 명 단위라 빠진다.
-    if body.anchor_key is not None and body.anchor_key not in ANCHORABLE and body.anchor_key != NO_ANCHOR:
+    # 계산 행은 합계에 안 더해져 표 맨 위(TOP_ANCHORS)에도 둘 수 있다.
+    top_ok = body.is_derived and body.anchor_key in TOP_ANCHORS
+    if body.anchor_key is not None and body.anchor_key not in ANCHORABLE and body.anchor_key != NO_ANCHOR and not top_ok:
         raise HTTPException(
             status_code=400,
             detail=(
@@ -1412,6 +1418,60 @@ def delete_extra_row(
     return {"status": "ok", "state_token": state_token(db) if token_was_fresh else None}
 
 
+class _AnchorMove(BaseModel):
+    label: str | None = None    # 취합 추가 행 — 그 이름의 행 전부(모든 연구소)
+    row_key: str | None = None  # 집계 계산 행(ALL 범위)
+    anchor_key: str | None = None
+
+
+class _AnchorMoves(BaseModel):
+    yyyymm: int
+    version_type: str
+    moves: list[_AnchorMove]
+
+
+@router.put("/overseas/extra-rows/anchors")
+def move_extra_row_anchors(body: _AnchorMoves, db: Session = Depends(get_db)) -> dict[str, str | int | None]:
+    """집계 ④ 전체 계정 표에서 [수정] 중 끌어 옮긴 행의 자리(anchor_key)를 [저장] 때 한 번에 바꾼다.
+
+    - 취합 추가 행: 집계표는 같은 이름의 행을 연구소마다 합친 한 줄로 보여 준다 — 그 이름의 행을 모든
+      연구소에서 같이 옮기고, 바뀐 연구소마다 소계 줄을 다시 쓴다(sync_for_pk). 시나리오도 따라간다.
+    - 계산 행: 자리만 바꾼다. 계산 결과(비율일 수 있다)라 소계에는 더하지 않는다."""
+    check_version_type(body.version_type)
+    check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)
+    for m in body.moves:
+        top_ok = m.row_key is not None and m.anchor_key in TOP_ANCHORS  # 계산 행만 표 맨 위에 둘 수 있다
+        if m.anchor_key is not None and m.anchor_key not in ANCHORABLE and m.anchor_key != NO_ANCHOR and not top_ok:
+            raise HTTPException(400, f"'{m.anchor_key}'는 자리로 쓸 수 없습니다 — 계정 코드여야 합니다.")
+        if (m.label is None) == (m.row_key is None):
+            raise HTTPException(400, "label(추가 행)과 row_key(계산 행) 중 하나만 보내세요.")
+    rows = list(db.scalars(select(CostEntry).where(
+        CostEntry.account_key == ACCOUNT_KEY, CostEntry.yyyymm == body.yyyymm,
+        CostEntry.version_type == body.version_type, CostEntry.label.is_not(None),
+    )))
+    follow_snap = scenario_follow.snapshot(db, [(body.yyyymm, body.version_type)])
+    pks: set[str] = set()
+    n_rows = 0
+    for m in body.moves:
+        for e in rows:
+            if m.label is not None:
+                hit = not e.is_derived and e.scope_code != ALL_SCOPE and (e.label or "").strip() == m.label.strip()
+            else:
+                hit = e.is_derived and e.scope_code == ALL_SCOPE and e.category_code == m.row_key
+            if hit and e.anchor_key != m.anchor_key:
+                e.anchor_key = m.anchor_key
+                n_rows += 1
+                if not e.is_derived:
+                    pks.add(e.scope_code)
+    db.flush()
+    for pk in sorted(pks):
+        sync_for_pk(db, pk, body.yyyymm, body.version_type)
+    if pks:
+        scenario_follow.follow(db, follow_snap)
+    db.commit()
+    return {"status": "ok", "rows": n_rows, "state_token": state_token(db)}
+
+
 # 추가 열은 extra_cols가 관리하고, 원시 열의 칸 값은 cost_entry_details(CUSTOM, col_name=열 라벨)에 있다.
 # 파생 열은 조회 때마다 계산한다. label이 식별자라 열 이름 바꾸기는 없다.
 # 표시 형식(fmt)은 열마다 사람이 고른다 — 비율이 "0.825" · "82.5" 어느 모양인지 값만으로는 알 수 없다.
@@ -1447,6 +1507,18 @@ def upsert_extra_col(body: ExtraColIn, db: Session = Depends(get_db)) -> ExtraCo
     check_version_type(body.version_type)
     check_version_writable(db, body.yyyymm, body.version_type, ACCOUNT_KEY)  # 전실행 잠금(app/shared/core/version_lock.py)
     formula = check_col_formula(body.formula) if body.is_derived else None
+    # 연구소별 표(집계 ①②③)의 계산 열은 표마다 범위가 따로다 — formula.table과 lab_pk("ALL:<표>") 어느 쪽으로
+    # 와도 같은 자리에 저장한다.
+    if formula is not None:
+        if body.lab_pk in LAB_TABLE_SCOPES:
+            formula["table"] = body.lab_pk.split(":", 1)[1]
+            formula.pop("base", None)
+        elif formula.get("table"):
+            if body.lab_pk != ALL_SCOPE:
+                raise HTTPException(400, "formula.table은 전체 범위(lab_pk=ALL)의 계산 열에만 쓸 수 있다.")
+            body.lab_pk = lab_table_scope(formula["table"])
+    elif body.lab_pk in LAB_TABLE_SCOPES:
+        raise HTTPException(400, "연구소별 표 범위에는 계산 열만 둘 수 있다.")
     if body.fmt not in COL_FMTS:
         raise HTTPException(400, f"표시 형식은 {' | '.join(COL_FMTS)}만 쓸 수 있다.")
     stmt = pg_insert(ExtraCol).values(
@@ -1510,7 +1582,8 @@ def list_cost_extras(
         for entry in entries:
             entries_by_scope.setdefault((entry.scope_code, entry.version_type), []).append(entry)
         for col in derived_cols:
-            if not col.formula:
+            # 비중 열 · 연구소별 표의 열은 행 하나로는 계산할 수 없다 — 집계표 응답(derived_cols)이 값을 준다.
+            if not col.formula or col.formula.get("op") == "share_months" or col.formula.get("table"):
                 continue
             for entry in entries_by_scope.get((col.scope_key, col.version_type), []):
                 value, basis = eval_col_formula(col.formula, [n(v) for v in months_by_entry[entry.id]])

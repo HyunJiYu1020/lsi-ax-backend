@@ -2,7 +2,7 @@
 
 편성표는 월(1~12월 · 1~4Q · 연간)마다 세 칸이다 — **최종 = 원본 + 조정**(줄이려면 조정에 음수).
   원본 — 연구소가 엑셀로 올린 값(cost_entry_details.amount, MONTH)
-  조정 — 담당자가 [조정값 입력] 모달에서 넣은 값(cost_entry_details.adjust, MONTH)
+  조정 — 담당자가 시나리오 비용 표 [수정]에서 넣은 값(cost_entry_details.adjust, MONTH)
   최종 — 원본 + 조정. 집계 · 증감분석 · 챗봇은 이 값을 읽는다(entries.entry_months_bulk 기본값)
 
 조정은 **시나리오(SV01 · SV02 …)의 전망 달에만** 넣는다(forecast_months — 실적이 들어온 달은 조정하지 않는다) — 원본(ORG)은 연구소가 올린 값 그대로라 조정이 없다(최종 = 원본). 조정을 넣으려면
@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.orm import Session
 
+from app.accounts.overseas import cost_groups
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS, GROUP_CALC
 from app.accounts.overseas.models import OverseasLab
 from app.accounts.overseas.schemas import (
@@ -341,7 +342,7 @@ def adjust_table(
     pending_orig: dict[str, dict[int, float | None]] | None = None,
     pending_per: dict[str, dict[int, float | None]] | None = None,
 ) -> CostAdjustTable:
-    """한 범위의 편성표 — 원본 · 조정 · 최종(17칸 × 연도)과 조정 모달이 쓰는 1년차 월 값(12칸).
+    """한 범위의 편성표 — 원본 · 조정 · 최종(17칸 × 연도)과 조정 칸이 쓰는 1년차 월 값(12칸).
 
     비용 표의 **모든 계산 칸**(소계 · 분기 · 연간 · 비율 · 2년차 이후 열)은 이 값을 그린다 — 화면은 더하지 않는다.
     경영계획(version_type="plan", version_code)도 같은 표를 준다(조정은 없어서 최종 = 원본).
@@ -422,7 +423,8 @@ def adjust_table(
                 if bad:
                     mismatch[k] = bad
                 continue
-            if not p:
+            # 평균 계정(인력 등)은 파일 값을 쓰지 않고 월 평균으로 둔다 — 파일 분기 칸에 월 합을 적어 보내는 연구소가 있다.
+            if not p or (k.startswith("k:") and cat in cost_groups.PERIOD_AVG):
                 continue
             for q in range(5):
                 if p[q] is not None:
@@ -530,7 +532,7 @@ def _write_adjust(
 
 
 def save_adjust(db: Session, body: CostAdjustSaveIn) -> CostAdjustTable:
-    """[조정값 입력] 확인 — cells(행 키 → 12칸)로 그 연구소(파트)의 조정을 바꾼다(cost_adjustments).
+    """조정 저장 — cells(행 키 → 12칸)로 그 연구소(파트)의 조정을 바꾼다(cost_adjustments).
 
     보낸 행은 12칸 전체를 바꾼다(빈칸 · 0 = 조정 없음 → 행을 지운다). 안 보낸 행은 그대로 둔다. 원본이 없는
     달에도 넣을 수 있다(그 달 최종 = 0 + 조정). 그 시나리오에 줄(헤더)이 없는 고정 계정은 줄을 만들어 넣는다 —
@@ -551,7 +553,7 @@ def bulk_adjust(db: Session, body: CostAdjustBulkIn) -> CostAdjustBulkOut:
     """[값 일괄 수정] — 고른 계정 × 고른 월의 **최종이 value만큼 바뀌도록** 조정 칸을 다시 계산한다(저장 안 함).
 
     최종 = 원본 + 조정이라 조정에 d를 더한다. d는 mode=amt면 value($), pct면 그 칸 원본 × value%
-    (원본이 없는 칸은 0이라 건너뛴다). 모달의 저장 안 한 조정(adjust) 위에 얹는다. 하위 계정과 추가 행만 받는다 —
+    (원본이 없는 칸은 0이라 건너뛴다). 표에서 고쳐 놓고 저장 안 한 조정(adjust) 위에 얹는다. 하위 계정과 추가 행만 받는다 —
     소계 · 비율은 하위 합에서 나오는 값이고, 인력은 단위(명)가 금액과 달라 같은 값을 더할 수 없다."""
     if not body.keys or not body.months:
         raise HTTPException(status_code=400, detail="계정과 월을 하나 이상 골라 주세요.")

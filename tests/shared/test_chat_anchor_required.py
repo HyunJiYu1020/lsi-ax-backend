@@ -58,3 +58,18 @@ def test_write_block_hint_is_the_single_entry_point(db):
     dup = {"topic": "금액 표기", "text": "금액은 백만원으로 쓴다"}
     assert _write_block_hint("upsert_guideline", dup, {}, db) is not None
     assert _write_block_hint("upsert_guideline", {**dup, "confirm_new_topic": True}, {}, db) is None
+
+
+def test_derived_row_asks_which_table_first() -> None:
+    """집계의 계산 행은 자리를 안 정하면 위 표 · 아래 표 중 어디에 넣을지 먼저 묻게 한다."""
+    from app.shared.endpoints.chat import _derived_row_table_hint
+
+    derived = {**ROW, "is_derived": True}
+    hint = _derived_row_table_hint("upsert_extra_row", derived)
+    assert hint is not None and "'전체 계정'" in hint and "IT 관련 비용 · 외주용역비" in hint
+    assert "anchor_key='__top__'" in hint and "anchor_key='__top_ref__'" in hint
+    # 자리를 말했으면 그 계정이 표를 정한다 — 다시 묻지 않는다.
+    assert _derived_row_table_hint("upsert_extra_row", {**derived, "anchor_key": "labor"}) is None
+    # 원시 행 · 다른 도구는 이 판정의 대상이 아니다.
+    assert _derived_row_table_hint("upsert_extra_row", ROW) is None
+    assert _derived_row_table_hint("upsert_extra_col", {"is_derived": True}) is None

@@ -379,7 +379,7 @@ def test_scenario_pick_reads_that_scenario_for_that_month_only(db, lab_pk, sc):
     db.flush()
     _save(db, lab_pk, {"k:sal": [-100.0] + [None] * 11}, sc)
     assert load_cost_version(db, "forecast", YM, {lab_pk})[lab_pk]["sal"][0] == 1000.0  # 최종은 원본
-    db.info[SCENARIO_PICK] = ("overseas", YM, "forecast", sc)
+    db.info[SCENARIO_PICK] = [("overseas", YM, "forecast", sc)]
     try:
         assert load_cost_version(db, "forecast", YM, {lab_pk})[lab_pk]["sal"][0] == 900.0
         assert load_cost_version(db, "actual", YM, {lab_pk})[lab_pk]["sal"][0] == 800.0
@@ -400,11 +400,32 @@ def test_prev_scenario_pick_reads_chosen_prev_scenario(db, lab_pk):
                                                   cells={"k:sal": [None, -50.0] + [None] * 10}))
     try:
         prev_scenario_pick(yyyymm=203102, version_type="forecast", base_version="prev", prev_sc=a1, db=db)
-        assert db.info[SCENARIO_PICK] == ("overseas", YM, "actual", a1)
+        assert db.info[SCENARIO_PICK] == [("overseas", YM, "actual", a1)]
         assert load_cost_version(db, "actual", YM, {lab_pk})[lab_pk]["sal"][1] == 750.0
         assert load_cost_version(db, "forecast", YM + 1, {lab_pk})[lab_pk]["sal"][1] == 900.0  # 기준은 최종 그대로
     finally:
         db.info.pop(SCENARIO_PICK, None)
     # 비교 기준이 전실행이 아니면 아무것도 걸지 않는다
     prev_scenario_pick(yyyymm=203102, version_type="forecast", base_version="prior", prev_sc=a1, db=db)
+    assert SCENARIO_PICK not in db.info
+
+
+
+def test_sim_reads_each_side_scenario(db, lab_pk):
+    """시뮬레이션 A · B 시나리오 — 쪽마다 따로 읽어서 같은 버전의 원본과 시나리오도 맞댈 수 있다."""
+    from app.accounts.overseas.services.variance_sim import _read_side
+    from app.db.session import SCENARIO_PICK
+
+    bulk_upsert_cost_entries(db, [(lab_pk, "forecast", "sal", YM + 1, [900.0] * 12)])
+    db.flush()
+    f1 = scenarios.create_scenario(db, YM + 1, "forecast", "속보 v1").scenario_code
+    cost_adjust.save_adjust(db, CostAdjustSaveIn(yyyymm=YM + 1, version_type="forecast", scenario_code=f1, pk=lab_pk,
+                                                  cells={"k:sal": [None, 30.0] + [None] * 10}))
+    load = (2031, 2, "forecast", "")
+    org, _ = _read_side(db, load, "ORG", {lab_pk}, YM + 1)
+    sv, _ = _read_side(db, load, f1, {lab_pk}, YM + 1)
+    fin, _ = _read_side(db, load, None, {lab_pk}, YM + 1)
+    assert org[lab_pk]["sal"][1] == 900.0
+    assert sv[lab_pk]["sal"][1] == 930.0
+    assert fin[lab_pk]["sal"][1] == 900.0  # 최종은 원본
     assert SCENARIO_PICK not in db.info

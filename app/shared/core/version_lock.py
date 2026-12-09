@@ -9,6 +9,9 @@
    자유롭게 만들고 고치고 지울 수 있다(분석 › 증감분석 › 시뮬레이션용). 확정을 취소하면 이 잠금은 풀린다.
    전실행 잠금으로 잠긴 버전도 같은 규칙이다 — 잠긴 뒤에 만든 시나리오는 자유롭다.
 
+개발 모드(settings.app_mode == "dev")에서는 1)을 쓰지 않는다 — 업로드해도 잠그지 않고, DB에 남은 잠금도 없는 것으로 본다.
+2)는 모드와 상관없이 그대로다.
+
 둘 다 version_account_status 한 줄(버전 × 계정)에 있다 — locked_at(전실행 잠금) · confirmed_at(계정 확정).
 시나리오가 잠겼는지는 "그 시나리오를 만든 시각 ≤ 둘 중 늦은 시각"으로 정한다(scenario_cutoff).
 """
@@ -19,6 +22,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.shared.core.config import settings
 from app.shared.core.periods import ym_month, ym_year
 from app.shared.models.version import Version, VersionAccountStatus
 
@@ -47,6 +51,16 @@ def _version(db: Session, yyyymm: int, version_type: str) -> Version | None:
     )
 
 
+def upload_lock_on() -> bool:
+    """전실행 잠금을 쓰는 모드인가(운영)."""
+    return settings.app_mode == "prod"
+
+
+def locked_at(row: VersionAccountStatus | None) -> datetime | None:
+    """그 버전의 전실행 잠금 시각 — 개발 모드면 DB 값과 상관없이 None."""
+    return row.locked_at if row is not None and upload_lock_on() else None
+
+
 def _status(db: Session, yyyymm: int, version_type: str, account_key: str) -> VersionAccountStatus | None:
     v = _version(db, yyyymm, version_type)
     if v is None:
@@ -64,9 +78,9 @@ def lock_info(db: Session, yyyymm: int, version_type: str, account_key: str) -> 
     row = _status(db, yyyymm, version_type, account_key)
     confirmed = bool(row and row.status == "done" and row.confirmed_at)
     return {
-        "locked": bool(row and row.locked_at),
-        "locked_at": row.locked_at if row else None,
-        "locked_note": (row.locked_note if row else "") or "",
+        "locked": locked_at(row) is not None,
+        "locked_at": locked_at(row),
+        "locked_note": (row.locked_note if locked_at(row) else "") or "",
         "confirmed": confirmed,
         "cutoff": scenario_cutoff(db, yyyymm, version_type, account_key, row=row),
     }
@@ -80,7 +94,7 @@ def scenario_cutoff(
         row = _status(db, yyyymm, version_type, account_key)
     if row is None:
         return None
-    marks = [row.locked_at] + ([row.confirmed_at] if row.status == "done" else [])
+    marks = [locked_at(row)] + ([row.confirmed_at] if row.status == "done" else [])
     marks = [t for t in marks if t is not None]
     return max(marks) if marks else None
 
@@ -90,7 +104,7 @@ def check_version_writable(db: Session, yyyymm: int, version_type: str, account_
     if version_type not in VERSION_TYPE_LABEL or not yyyymm:
         return
     row = _status(db, yyyymm, version_type, account_key)
-    if row is not None and row.locked_at is not None:
+    if locked_at(row) is not None:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -102,8 +116,11 @@ def check_version_writable(db: Session, yyyymm: int, version_type: str, account_
 
 def lock_prev_of(db: Session, yyyymm: int, version_type: str, account_key: str) -> bool:
     """그 버전에 업로드를 반영했을 때 부른다 — 그 버전의 전실행을 잠근다(이미 잠겼으면 그대로). commit은 호출부.
+    개발 모드면 잠그지 않는다.
 
     전실행 버전이 열린 적이 없으면(versions 행이 없으면) 잠글 값도 없으니 아무것도 하지 않는다."""
+    if not upload_lock_on():
+        return False
     prev = prev_version(yyyymm, version_type)
     if prev is None:
         return False

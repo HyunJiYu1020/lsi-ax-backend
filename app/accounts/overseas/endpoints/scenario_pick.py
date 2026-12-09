@@ -1,7 +1,7 @@
 """집계 화면의 시나리오 셀렉트 — 요청 하나 동안 "보고 있는 달은 최종 대신 이 시나리오로 읽는다"(session.SCENARIO_PICK).
 
 집계 API(요약 카드 · 전체 계정 표 · 연구소별 표 · 인건비율 표)가 scenario_pick을, 증감분석 API(표 · 연구소별 요약)가
-prev_scenario_pick을 dependencies로 단다."""
+prev_scenario_pick을 dependencies로 단다. 시뮬레이션은 A · B를 쪽마다 따로 읽는다(services/variance_sim._read_side)."""
 
 from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -21,7 +21,7 @@ def scenario_pick(
         return
     if not is_scenario_code(sc):
         raise HTTPException(400, f"시나리오 코드가 올바르지 않습니다: {sc}")
-    db.info[SCENARIO_PICK] = (ACCOUNT_KEY, yyyymm, version_type, sc)
+    db.info[SCENARIO_PICK] = [(ACCOUNT_KEY, yyyymm, version_type, sc)]
 
 
 def prev_scenario_pick(
@@ -43,4 +43,5 @@ def prev_scenario_pick(
     b = next((x for x in resolve_bases(db, basis_yyyymm(db, yyyymm), version_type, plan_version_code).bases if x.key == "prev"), None)
     if b is None or b.version_type not in ("forecast", "actual") or not b.yyyymm:
         return
-    db.info[SCENARIO_PICK] = (ACCOUNT_KEY, b.yyyymm, b.version_type, prev_sc)
+    db.info[SCENARIO_PICK] = [(ACCOUNT_KEY, b.yyyymm, b.version_type, prev_sc)]
+

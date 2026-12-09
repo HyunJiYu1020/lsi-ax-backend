@@ -314,7 +314,8 @@ class ExtraColIn(BaseModel):
     # True면 월을 가로로 묶어 계산한 파생 열(집계 전용). 칸 값을 저장하지 않고 formula로 매번 계산한다.
     is_derived: bool = False
     # 파생 열의 계산식. 월을 가로로 묶는다 — {"op":"sum_months","months":[7,8,9]}는 3분기 합계.
-    # op: sum_months | avg_months. 원시 열은 None.
+    # op: sum_months | avg_months | share_months(비중 %, base=기준 계정 키). table(t2u · t5u · t6u · t7u · t3)을
+    # 주면 그 연구소별 표(집계 ①②③)의 열이고, 없으면 ④ 전체 계정 표의 열이다. 원시 열은 None.
     formula: dict | None = None
     # 표시 형식(값은 그대로). raw | pct_ratio(0.825 → 82.5%) | pct_plain(82.5 → 82.5%).
     fmt: str = "raw"
@@ -968,21 +969,153 @@ class VarianceSimSide(BaseModel):
     has_data: bool = True  # False면 그 버전 값이 없어 0으로 비교된 것이다 — 증감을 "줄었다"로 읽지 마라
 
 
-class VarianceSimResult(BaseModel):
-    """분석 › 증감분석 › 시뮬레이션 — 아무 버전 두 개(A · B)를 골라 A − B를 본다.
+class VarianceSimCell(BaseModel):
+    """시뮬레이션 한 칸(연구소 · 기간 또는 계정 · 기간). cur = A, base = B, diff = A − B.
 
-    칸의 뜻은 증감분석과 같다: cur = A, base = B, diff = A − B. 계산도 같은 함수(variance_cells)를
-    쓴다. labs는 연구소별 요약(17기간 × 연구소, 맨 위가 전체), periods · extras는 lab_scope의
-    계정별 상세(17기간 × 계정)다."""
+    금액 단위는 표시 통화(cm)를 따른다 — krw면 원, usd면 $, loc면 연구소 현지통화(환율이 없으면 $).
+    None = 그 통화에서는 낼 수 없는 값이라 화면이 '–'로 그린다: 현지통화 표의 환차 칸 전부, 그리고
+    통화가 섞이는 합계(전체 연구소)의 현지통화 금액."""
+
+    base: float | None = 0
+    cur: float | None = 0
+    diff: float | None = 0
+    fx: float | None = 0  # 환차 계 = fx_local + fx_usd
+    fx_local: float | None = 0  # 환차 현지→$
+    fx_usd: float | None = 0  # 환차 $→원 (usd 표는 0)
+    fx_outside: float | None = 0  # 환차外 계
+    labor_outside: float | None = 0
+    non_labor_outside: float | None = 0
+    fx_outside_usd_basis: float | None = 0  # 환차外 ($→원화 기준) = 환차外 + 현지→$
+    labor_outside_usd_basis: float | None = 0
+    non_labor_outside_usd_basis: float | None = 0
+
+
+class VarianceSimPeriod(BaseModel):
+    """표의 기간 한 묶음. 기간을 '전 기간'으로 두면 연간 · 반기 · 분기 · 월 19개, 하나를 고르면 sel 한 개다."""
+
+    key: str  # y | h1 | q3 | m9 … | sel
+    label: str  # "연간 (1~12월)" · "3Q" · "A 3Q vs B 2Q"
+    a_months: list[int]  # A 쪽 달(1~12)
+    b_months: list[int]  # B 쪽 달 — 같은 순서 달끼리 짝을 짓는다
+
+
+class VarianceSimLabRow(BaseModel):
+    lab_code: str
+    lab_name: str
+    is_total: bool = False
+    currency: str = ""  # 통화 열(연구소 통화). 전체 연구소는 빈 값
+    cells: dict[str, VarianceSimCell]
+    # 증감사유 초안(규칙으로 만든 문장, 저장하지 않는다). 기간 하나를 골랐으면 그 기간, 전 기간이면 연간 기준.
+    reason_draft: str = ""
+
+
+class VarianceSimRow(BaseModel):
+    """계정별 상세 한 줄의 한 기간. 인력(hc)은 명이고 환차 칸은 None이다."""
+
+    category_key: str
+    unit: str = ""  # "" = 금액 | hc
+    cur: float | None = 0
+    base: float | None = 0
+    diff: float | None = 0
+    fx_local: float | None = 0
+    fx_usd: float | None = 0
+    fx_outside: float | None = 0
+    fx_outside_usd_basis: float | None = 0
+
+
+class VarianceSimBasisRow(BaseModel):
+    """엑셀 '계산 근거' 한 줄 — 연구소 × 인건비/인건비外 × (A 달, B 달). 금액은 $(K$ 아님), 환율은 그 달 적용 환율."""
+
+    lab_code: str
+    lab_name: str
+    currency: str
+    part: str  # 인건비 | 인건비外
+    a_month: int
+    b_month: int
+    a_usd: float
+    b_usd: float
+    a_krw_rate: float  # 원/$
+    b_krw_rate: float
+    a_loc_rate: float  # 현지/$ (USD 연구소 · 환율 없음은 1)
+    b_loc_rate: float
+
+
+class VarianceSimCheck(BaseModel):
+    """엑셀 '계산 근거' 합계 확인 — 연구소(ALL = 전체) × 계/인건비/인건비外의 요약 값(표시 통화)."""
+
+    lab_code: str
+    part: str  # 계 | 인건비 | 인건비外
+    diff: float | None = None
+    fx_local: float | None = None
+    fx_usd: float | None = None
+    fx_outside: float | None = None
+
+
+class VarianceSimResult(BaseModel):
+    """분석 › 증감분석 › 시뮬레이션 — 버전 A · B와 각자의 기간을 골라 A − B를 본다.
+
+    칸의 뜻은 증감분석과 같다: cur = A, base = B, diff = A − B. 계산도 같은 함수(variance_cells)를 쓴다.
+    labs는 연구소별 요약(맨 위가 전체), periods는 lab_scope의 계정별 상세(기간 키 → 행)다."""
 
     a: VarianceSimSide
     b: VarianceSimSide
-    split_fx: bool = True  # 늘 True — 경영계획도 경영 환율로 환차를 가른다(받는 쪽 호환용으로 남긴 칸)
+    cm: str = "krw"  # 표시 통화 krw | usd | loc
+    a_period: str = "all"
+    b_period: str = "all"
+    period_list: list[VarianceSimPeriod]
     lab_scope: str = "ALL"
-    labs: list[VarianceLabRow]
-    periods: dict[str, list[VarianceRow]]
-    extras: list[VarianceExtraRow] = []
+    labs: list[VarianceSimLabRow]
+    periods: dict[str, list[VarianceSimRow]]
+    # with_basis=true일 때만 채운다(엑셀 '계산 근거' · 합계 확인).
+    basis: list[VarianceSimBasisRow] = []
+    checks: list[VarianceSimCheck] = []
     note: str = ""
+
+
+class VarianceSimPatternIn(BaseModel):
+    """빠른 선택에 추가할 비교 패턴 — A 기준 관계만 담는다(버전 · 숫자는 담지 않는다).
+
+    b_rel: B가 A의 무엇인가 — same(같은 버전) | prev(전실행) | prior(전년) | plan(경영계획).
+    a_period_rel · b_period_rel: all | y | cur(당월) | pm(전월) | cq(당분기) | pq(전분기) | ytd(1~당월 누적) | fix:<기간 키>."""
+
+    name: str
+    b_rel: str
+    a_period_rel: str
+    b_period_rel: str
+
+
+class VarianceSimPatternOut(VarianceSimPatternIn):
+    id: str  # 기본 버튼은 mom · qoq · yoy · exe · plan, 추가한 버튼은 숫자 문자열
+    builtin: bool = False
+    tip: str = ""  # "A 기준 → B : 전실행, 기간 : A 전 기간 vs B 전 기간"
+
+
+class VarianceSimApplied(BaseModel):
+    """빠른 선택을 지금 A에 적용한 결과 — B 버전과 두 기간."""
+
+    b_yyyymm: int = 0
+    b_version_type: str
+    b_version_code: str = ""
+    a_period: str
+    b_period: str
+
+
+class VarianceSimInferred(BaseModel):
+    """지금 고른 조건을 A 기준 관계로 읽은 것. ok=false면 빠른 선택에 추가할 수 없고 why에 까닭이 있다."""
+
+    ok: bool
+    why: str = ""
+    b_rel: str = ""
+    a_period_rel: str = ""
+    b_period_rel: str = ""
+    text: str = ""  # "A 기준 → B : 전실행, 기간 : A 전 기간 vs B 전 기간"
+    default_name: str = ""
+
+
+class VarianceSimHasData(BaseModel):
+    """해외연구소 값이 있는 버전 — 버전 고르는 칸의 '(데이터 없음)' 표시에 쓴다."""
+
+    versions: list[str]  # "202609|forecast" · "2027|plan|P01"
 
 
 class VarianceReasonOut(VarianceReasonKey):
@@ -1228,9 +1361,20 @@ class AggregateDerivedCol(BaseModel):
     """
 
     label: str
-    op: str # sum_months | avg_months
+    op: str # sum_months | avg_months | share_months(비중 % — 그 행 ÷ base 행 × 100)
     months: list[int] # 1~12
+    base: str | None = None  # share_months의 기준 행(계정 키). 다른 op는 None
     values: dict[str, float | None]
+
+
+class LabTableDerivedCol(BaseModel):
+    """연구소별 표(집계 ①②③)의 계산 열 하나. values는 그 표 rows와 같은 순서 · 같은 길이다.
+    share_months의 기준은 그 표의 합계 줄이다. null은 묶을 수 없는 줄(환율)이거나 값이 없는 줄이다."""
+
+    label: str
+    op: str
+    months: list[int]
+    values: list[float | None]
 
 
 class AggregateCustomRow(BaseModel):
@@ -1292,6 +1436,7 @@ class LabTable(BaseModel):
     caption: str
     note: str
     rows: list[LabTableRow]
+    derived_cols: list[LabTableDerivedCol] = []
 
 
 class LabTablesOut(BaseModel):
@@ -2107,7 +2252,7 @@ class CostAdjustTable(BaseModel):
 
 
 class CostAdjustSaveIn(BaseModel):
-    """[조정값 입력] 확인. cells: 행 키("k:sal" · "x:행키") → 12칸(빈칸 = 조정 없음). 보낸 행만 바꾼다."""
+    """조정 저장(시나리오 비용 표 [수정]의 [저장]). cells: 행 키("k:sal" · "x:행키") → 12칸(빈칸 = 조정 없음). 보낸 행만 바꾼다."""
 
     yyyymm: int
     version_type: str = "forecast"
@@ -2134,7 +2279,7 @@ class CostAdjustPreviewIn(BaseModel):
 
 class CostAdjustBulkIn(BaseModel):
     """[값 일괄 수정] — 고른 계정 × 고른 월의 최종을 value만큼 바꾸도록 조정 칸을 다시 계산한다(저장은 안 함).
-    adjust는 모달 그리드의 저장 안 한 조정(미리보기와 같은 모양) — 그 위에 더한다.
+    adjust는 표에서 고쳐 놓고 저장 안 한 조정(미리보기와 같은 모양) — 그 위에 더한다.
     mode=amt면 value는 저장 단위($) 금액, pct면 칸마다 원본의 value%."""
 
     yyyymm: int
@@ -2185,7 +2330,7 @@ class CostAdjustLoadAllOut(BaseModel):
 
 
 class CostAdjustBulkOut(BaseModel):
-    # 고른 계정의 새 조정 12칸(조정 없음 = None) — 모달이 그 줄 칸을 이 값으로 바꾼다
+    # 고른 계정의 새 조정 12칸(조정 없음 = None) — 화면이 표의 그 줄 조정 칸을 이 값으로 바꾼다
     cells: dict[str, list[float | None]]
     # 값이 바뀐 칸 수(비중 방식에서 원본이 없는 칸은 건너뛴다)
     n: int

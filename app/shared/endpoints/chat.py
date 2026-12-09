@@ -30,8 +30,8 @@ from app.shared.core.guidelines import (
 )
 from app.accounts.overseas.cost_groups import GROUP_CALC, resolve_leaves
 from app.accounts.overseas.schemas import AnomalyRuleIn
-from app.accounts.overseas.services import anomaly_rules
-from app.accounts.overseas.services.aggregate import NO_ANCHOR
+from app.accounts.overseas.services import anomaly_rules, upload_pending
+from app.accounts.overseas.services.aggregate import NO_ANCHOR, TOP_ANCHOR, TOP_REF_ANCHOR
 from app.mcp_server import ANCHOR_KEYS, ANCHOR_REF_ONLY, CATEGORY_LABELS, mcp
 
 router = APIRouter()
@@ -47,6 +47,10 @@ SAFE_NON_PREFIXED_TOOLS = {
     "scan_anomalies",
     # 입력칸에 값을 채워 둘 뿐이고 창의 [저장]이 승인이다.
     "stage_scenario_edit",
+    # [임금인상률] · [인력] 화면의 [+ 버전추가] · [저장]을 누른다 — 사용자가 화면 버튼을 누르는 것과 같다.
+    "open_hr_version", "save_hr_version",
+    # [업로드 미리보기] 창의 답 고르기 · 탭 열기 — 저장은 [원본 저장]이 한다.
+    *upload_pending.SAFE_TOOLS,
 }
 # 데이터를 지우는 도구 — 되돌릴 방법이 없어서 쓰기 승인 위에 "정말 지울까요?"를 한 번 더 받는다.
 DESTRUCTIVE_PREFIXES = ("delete_",)
@@ -221,6 +225,27 @@ def _anchor_missing_hint(name: str, args: dict[str, Any]) -> str | None:
         f"사용자가 '어느 합계에도 넣지 마라'·'참고로만 둬라'라고 하면 anchor_key='{NO_ANCHOR}'다 — "
         "표에는 '참고'로 그려지고 개발비 합계에도, 어느 소계에도 안 들어간다. 금액이 합계에서 빠지는 "
         "자리라 사용자가 그렇게 말했을 때만 쓰고, 넣을 때 '이 행은 어느 합계에도 안 잡힌다'고 알려라."
+    )
+
+
+def _derived_row_table_hint(name: str, args: dict[str, Any]) -> str | None:
+    """집계의 계산 행을 어느 표 어디에 넣을지 정하지 않고 만들려 할 때 막는다.
+
+    집계 ④ 전체 계정 화면은 표가 둘이다 — 위 표(전체 계정)와 아래 표(참고: IT 관련 비용 · 외주용역비).
+    자리를 비우면 행이 어느 표에 생기는지 사용자가 알 수 없어서, 화면의 [+ 행 추가]처럼 표와 자리를 먼저 받는다.
+    계산 행은 어느 합계에도 안 더해지므로 자리는 보이는 위치만 정한다."""
+    if name != "upsert_extra_row" or not args.get("is_derived"):
+        return None
+    if str(args.get("anchor_key") or "").strip():
+        return None
+    return (
+        "도구 실행 실패: 계산 행을 어느 표의 어디에 넣을지(anchor_key) 정하지 않았다. 집계 ④ 전체 계정 화면에는 "
+        "표가 둘 있다 — '전체 계정' 표와 'IT 관련 비용 · 외주용역비' 표(참고 표). 재시도하지 말고 사용자에게 "
+        "''전체 계정'과 'IT 관련 비용 · 외주용역비' 중 어느 표에, 어느 상위 계정의 하위 행으로 넣을까요? (말하지 않으면 그 표 맨 위)'를 **한 번에** 물어라 — 사용자에게는 '위 표 · 아래 표'가 아니라 이 표 이름으로 말해라(표 따로, 자리 따로 두 번 "
+        "묻지 마라). 계산 행은 어느 합계에도 더해지지 않으니 자리는 보이는 위치만 정한다고 같이 알려라.\n"
+        f"'IT 관련 비용 · 외주용역비' 표의 상위 계정: {ANCHOR_REF_ONLY}. 그 밖의 유효값은 '전체 계정' 표의 계정이다 — 유효값: {ANCHOR_KEYS}.\n"
+        f"표만 말하고 상위 계정을 말하지 않았으면 그 표의 맨 위다 — '전체 계정' 표는 anchor_key='{TOP_ANCHOR}', "
+        f"'IT 관련 비용 · 외주용역비' 표는 anchor_key='{TOP_REF_ANCHOR}'."
     )
 
 
@@ -435,8 +460,10 @@ def _write_block_hint(
     공급자별 턴 루프가 각자 호출하므로 입구를 하나로 모은다."""
     return (
         _screen_write_hint(name, context)
+        or upload_pending.write_hint(name, args, context.get("upload_preview"))
         or _derived_row_block_hint(name, args, context)
         or _anchor_missing_hint(name, args)
+        or _derived_row_table_hint(name, args)
         or _group_category_hint(name, args)
         or _guideline_dup_hint(name, args, db)
         or _anomaly_empty_hint(name, args)
@@ -502,12 +529,33 @@ def _to_stored_dollar(name: str, args: dict[str, Any], context: dict[str, Any]) 
     return out
 
 
+def _hr_screen_hint(name: str, args: dict[str, Any], context: dict[str, Any]) -> str | None:
+    """[임금인상률] · [인력] 화면 버튼 도구를 누르기 전에 화면 상태로 막을 것."""
+    ver = context.get("hr_version") or ""
+    if name == "open_hr_version" and context.get("hr_unsaved") and not args.get("discard_unsaved"):
+        return (
+            f"도구 실행 실패: 지금 열린 버전 '{ver}'에 저장 안 한 변경이 있다. 재시도하지 말고 먼저 저장할지 "
+            "버릴지 물어라. 버리겠다고 하면 discard_unsaved=true로 다시 불러라."
+        )
+    if name == "save_hr_version":
+        if not ver:
+            return "도구 실행 실패: 화면에 열린 버전이 없다. 먼저 버전을 추가해 달라고 안내해라."
+        if not context.get("hr_rows"):
+            return f"도구 실행 실패: '{ver}' 표가 비어 있다. 엑셀 내용을 붙여넣은 뒤 다시 저장해 달라고 안내해라."
+        if not context.get("hr_unsaved"):
+            return f"도구 실행 실패: '{ver}'에 바뀐 내용이 없어 저장할 것이 없다. 사용자에게 그렇게 말해라."
+    return None
+
+
 async def _tool_result_text(name: str, args: dict[str, Any], context: dict[str, Any]) -> tuple[str, bool]:
     if name == "stage_scenario_edit":
         hint = _stage_block_hint(context) or _stage_group_row_hint(name, args)
         if hint:
             return hint, True
-    args = _inject_scenario(name, args, context)
+    hint = _hr_screen_hint(name, args, context)
+    if hint:
+        return hint, True
+    args = upload_pending.inject(name, _inject_scenario(name, args, context), context)
     args = _force_all_scope(name, _to_stored_dollar(name, _inject_step(name, args, context), context))
     try:
         result = await mcp.call_tool(name, args)
@@ -573,6 +621,13 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
             # 파생 행은 계산식을 저장하므로 무엇으로 계산하는지 한글명으로 보여준다.
             formula = g("formula") or {}
             materials = " · ".join(CATEGORY_LABELS.get(k, k) for k in formula.get("operands", []))
+            if formula.get("op") == "share_elementwise":
+                base = CATEGORY_LABELS.get(formula.get("base") or "tot", formula.get("base") or "tot")
+                return (
+                    f"전체 연구소 합산 기준 {v}({g('yyyymm')})에 '{g('label')}' 행을 추가합니다{where} — "
+                    f"{materials}이(가) {base}에서 차지하는 비중(%)을 월별로 계산합니다"
+                    "(원본이 바뀌면 자동으로 다시 계산됩니다)."
+                )
             how = "합계" if formula.get("op") == "sum_elementwise" else "나눈 값"
             return (
                 f"전체 연구소 합산 기준 {v}({g('yyyymm')})에 '{g('label')}' 행을 추가합니다{where} — "
@@ -585,6 +640,13 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
             months = formula.get("months", [])
             how = "합계" if formula.get("op") == "sum_months" else "평균"
             when = "+".join(f"{m}월" for m in months)
+            where_tbl = "집계 연구소별 표" if formula.get("table") else "집계 전체 계정 표"
+            if formula.get("op") == "share_months":
+                base = "그 표의 합계 줄" if formula.get("table") else CATEGORY_LABELS.get(formula.get("base") or "tot", formula.get("base") or "tot")
+                return (
+                    f"{where_tbl}({v} {g('yyyymm')})에 '{g('label')}' 열을 추가합니다 — "
+                    f"각 행의 {when} 합이 {base}에서 차지하는 비중(%)을 계산합니다(원본이 바뀌면 자동으로 다시 계산됩니다)."
+                )
             return (
                 f"전체 연구소 합산 기준 {v}({g('yyyymm')})에 '{g('label')}' 열을 추가합니다 — "
                 f"각 행의 {when}을 {how}으로 계산합니다(원본이 바뀌면 자동으로 다시 계산됩니다)."
@@ -652,6 +714,10 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
         return f"외주용역 시트 양식 Total 줄 위에 '{what}' 줄을 붙입니다 — 지금 편성 중인 달 양식부터 적용됩니다."
     if name == "delete_outs_row":
         return f"외주용역 시트 양식 줄(id {g('row_id')})을 지금 편성 중인 달 양식부터 뺍니다. 지난달 양식은 남습니다."
+    if name == "upsert_lab" and (g("new_parts") or g("part_names")):
+        what = [f"파트 '{q.get('name')}' 추가" for q in g("new_parts") or []]
+        what += [f"파트 {code} 이름을 '{nm}'(으)로 변경" for code, nm in (g("part_names") or {}).items()]
+        return f"{g('name')}({g('lab_code')}) 연구소: " + " · ".join(what) + " — 지금 편성 중인 달부터 적용되고, 파트명이 업로드 양식의 파트 시트명이 됩니다."
     if name == "delete_lab_part":
         return f"파트 {g('pk')}를 지금 편성 중인 달부터 뺍니다 — 양식의 파트 시트와 연구소 목록의 파트가 같이 빠지고, 지난달 · 올린 값은 남습니다."
     if name == "upsert_common_code":
@@ -745,13 +811,17 @@ async def _run_turn(
         return ChatResponse(
             messages=[ChatMessage(**m) for m in messages],
             reply=(
-                _anomaly_write_note(name, args, db)
+                upload_pending.write_note(name, args, context.get("upload_preview"))
+                or _anomaly_write_note(name, args, db)
                 or _guideline_write_note(name, args, db)
                 or turn.text
                 or _default_write_note(name, args)
             ),
             pending=PendingTool(
-                tool_use_id=call_id, name=name, input=args, destructive=_is_destructive_tool(name)
+                tool_use_id=call_id,
+                name=name,
+                input=upload_pending.pin_file(name, args, context.get("upload_preview")),
+                destructive=_is_destructive_tool(name),
             ),
         )
 

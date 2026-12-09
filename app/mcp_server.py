@@ -11,9 +11,10 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-from app.accounts.overseas.services.aggregate import ANCHORABLE, TOT_TREE
+from app.accounts.overseas.services.aggregate import ANCHORABLE, TOP_ANCHOR, TOP_REF_ANCHOR, TOT_TREE
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS, COST_GROUP_DEFS, GROUP_CALC, resolve_leaves
 from app.accounts.overseas.services.cost_adjust import forecast_months
+from app.accounts.overseas.services import upload_pending
 
 API_BASE = os.environ.get("SLSI_API_BASE", "http://localhost:8000/api/v1")
 
@@ -107,11 +108,30 @@ async def list_labs(as_of: int) -> Any:
         "통화 환율이 있는지 확인하고, 없으면 연구소 등록안과 함께 '환율도 같이 입력해야 한다'고 "
         "알려라. 저장 후 응답에 fx_warning이 들어 있으면(서버가 확인한 사실이다) 그 내용을 반드시 "
         "사용자에게 전하고 환율 입력을 요청해라 — 받은 값은 upsert_fx_rate로 넣는다. 연구소 등록 "
-        "자체는 환율이 없어도 성공하니, 등록에 실패했다고 말하지 마라."
+        "자체는 환율이 없어도 성공하니, 등록에 실패했다고 말하지 마라.\n"
+        "(파트) 파트 추가 · 파트명 변경도 이 도구다. 먼저 list_labs로 그 연구소 행들을 봐라 — part_code가 "
+        "TOTAL이 아닌 행이 있으면 파트가 나뉜 연구소이고, part_code가 비어 있는 한 행뿐이면 파트가 없는 "
+        "연구소다. 파트가 없는 연구소에는 파트를 붙일 수 없다(그 연구소 비용이 어느 파트 것인지 나눌 수 "
+        "없어서다) — 호출하지 말고 그렇게 설명해라. 파트를 붙일 때는 lab_code · name · currency · "
+        "is_active를 list_labs에 나온 지금 값 그대로 넣고 new_parts=[{\"name\": 파트명, \"is_active\": true}]를 "
+        "더한다. 파트코드는 서버가 P1 · P2 …로 만든다. 파트명을 바꿀 때는 part_names={파트코드: 새 파트명}. "
+        "파트명은 업로드 양식의 파트 비용 시트명이 되므로 같은 연구소의 다른 파트명 · 시트명과 겹치면 거부된다. "
+        "파트를 빼는 것은 delete_lab_part다."
     )
 )
-async def upsert_lab(name: str, currency: str, lab_code: str | None = None, is_active: bool = True) -> Any:
+async def upsert_lab(
+    name: str,
+    currency: str,
+    lab_code: str | None = None,
+    is_active: bool = True,
+    new_parts: list[dict[str, Any]] | None = None,
+    part_names: dict[str, str] | None = None,
+) -> Any:
     body: dict[str, Any] = {"lab_code": lab_code, "name": name, "currency": currency, "is_active": is_active}
+    if new_parts:
+        body["new_parts"] = new_parts
+    if part_names:
+        body["part_names"] = part_names
     return await _put("/overseas/labs/one", body)
 
 
@@ -644,7 +664,11 @@ async def list_extra_rows(
         'formula 모양: {"op":"div_elementwise","operands":["labor","hc"]} — operands는 계정 키 목록이고 '
         "월별로(같은 달끼리) 계산한다. op: sum_elementwise(2개 이상을 더함) | sub_elementwise"
         "(정확히 2개, [피감수, 감수] — 예: '인건비외' = [A, labor]) | mul_elementwise(정확히 2개, "
-        "[피승수, 승수]) | div_elementwise(정확히 2개, [분자, 분모]). "
+        "[피승수, 승수]) | div_elementwise(정확히 2개, [분자, 분모]) | share_elementwise(비중 % — "
+        "operands(1개 이상)를 더한 값 ÷ base × 100. formula에 base(100%로 삼을 기준 행의 계정 키, "
+        "생략하면 tot=개발비(매출))를 같이 넣는다. 예: '인건비 비중' = "
+        '{"op":"share_elementwise","operands":["labor"],"base":"tot"}. 분기 · 연간 칸도 그 기간의 '
+        "합끼리 나눈다. 금액 계정만 쓴다 — 인력(hc)은 비중의 재료가 아니다). "
         "operands에는 집계 그룹 키(labor=인건비, A=개발비 등)도 쓸 수 있고 "
         "서버가 리프까지 알아서 전개한다. 파생 행은 '개발비(A)' 합계에 더해지지 않는다. "
         "is_derived=True는 사용자가 지금 '집계' 탭을 보고 있을 때만 받아준다 — 다른 탭이면 거부되니 "
@@ -662,7 +686,11 @@ async def list_extra_rows(
         "list_extra_rows로 찾아라.\n"
         "row_key는 처음 만들 때는 새 id를 하나 지어서 쓰면 된다. "
         'yyyymm: "현재 화면" 정보의 편성 기준 연월(YYYYMM 6자리 정수)을 그대로 써라. '
-        f"anchor_key(원시 행에 필수): 그 행이 어느 항목 아래에 들어가는지 — 유효값: {ANCHOR_KEYS}. "
+        "anchor_key(원시 행 · 파생 행 모두 필수): 파생 행은 집계 ④ 전체 계정 화면의 두 표 — '전체 계정' 표와 "
+        f"'IT 관련 비용 · 외주용역비' 표(참고 표, 자리: {ANCHOR_REF_ONLY}) — 중 어디에 보일지를 이 값이 정한다(합계에는 안 더해진다). "
+        f"그 표의 맨 위는 '{TOP_ANCHOR}'(전체 계정 표) · '{TOP_REF_ANCHOR}'(IT 관련 비용 · 외주용역비 표)이고, 상위 계정(그룹 키)을 넣으면 "
+        "그 계정의 하위 행으로 놓인다. "
+        f"원시 행은 그 행이 어느 항목 아래에 들어가는지 — 유효값: {ANCHOR_KEYS}. "
         "사용자가 '~계정 아래에'라고 말하면 그 키를 넣어라. **말하지 않았으면 비워 두지 말고 "
         "먼저 어디에 넣을지 물어라** — 비워서 호출하면 거부된다. 비어 있는 행은 표에서는 맨 "
         "끝에 붙지만 집계에서는 기타경비로 합산돼서, 사용자는 자기가 생각한 자리에 들어간 "
@@ -741,7 +769,14 @@ async def list_cost_extras(yyyymm: int, version_type: str | None = None, lab_pk:
         "칸 값은 upsert_cost_extra로 따로 넣는다.\n"
         "② 파생 열(is_derived=True): 월을 가로로 묶어 계산하는 열(예: '3분기 합계' = 7+8+9월). "
         'formula를 넣어라 — {"op":"sum_months","months":[7,8,9]}. op: sum_months(그 달들을 더함) | '
-        "avg_months(그 달들의 평균). 칸 값은 저장하지 않고 각 행의 월별 값에서 조회할 때마다 다시 "
+        "avg_months(그 달들의 평균) | share_months(비중 % — 각 행의 그 달들 합 ÷ 기준 행의 그 달들 합 × 100. "
+        "④ 전체 계정 표에서는 formula.base(기준 행의 계정 키, 생략하면 tot=개발비(매출))로 기준을 고르고, "
+        "연구소별 표에서는 그 표의 합계 줄이 기준이라 base를 넣지 않는다). "
+        "어느 표의 열인지는 formula.table로 정한다 — 비우면 집계 ④ 전체 계정 표의 열이고, 연구소별 표"
+        "(집계 ① 개발비 · ② 개발비(CP_PL) · ③ 인건비(CP_PL))의 열이면 '현재 화면'의 agg_table 값을 "
+        '그대로 넣는다(예: 연구소별 연간 비중 = {"op":"share_months","months":[1,2,3,4,5,6,7,8,9,10,11,12],'
+        '"table":"t2u"}). 연구소별 표의 열은 달러 표 · 원화 표에 같이 보인다. '
+        "칸 값은 저장하지 않고 각 행의 월별 값에서 조회할 때마다 다시 "
         "계산하므로, 원본이 업로드로 바뀌면 자동으로 따라 바뀐다(네가 미리 더한 숫자를 넣지 마라). "
         "파생 열에는 upsert_cost_extra로 칸 값을 직접 넣을 수 없다(거부된다). is_derived=True는 "
         "사용자가 '집계' 탭을 보고 있을 때만 받아준다.\n"
@@ -791,7 +826,9 @@ async def upsert_cost_extra(
     description=(
         "추가 열을 삭제한다 — 그 열(label)이 달린 모든 행의 칸을 한꺼번에 지운다(열 자체가 없어진다). "
         "원시 열은 '취합' 탭에서만, 파생 열은 '집계' 탭에서만 지울 수 있다 — 지금 탭이 맞지 않으면 "
-        "거부되니 거부 사유를 그대로 사용자에게 설명해라."
+        "거부되니 거부 사유를 그대로 사용자에게 설명해라. 집계의 파생 열은 lab_pk로 어느 표의 열인지 "
+        "가린다: ④ 전체 계정 표의 열은 'ALL', 연구소별 표의 열은 'ALL:<표 키>'(예: 'ALL:t2u' — "
+        "list_extra_cols가 돌려준 lab_pk를 그대로 써라)."
     )
 )
 async def delete_extra_col(
@@ -1023,9 +1060,37 @@ async def delete_outs_row(row_id: int) -> Any:
     return r.json()
 
 
+@mcp.tool(
+    description=(
+        "기준정보 › 연구소 › [임금인상률] · [인력] 화면에서 [+ 버전추가]를 누른 것과 같다 — 빈 새 버전을 화면에 연다. "
+        "저장은 하지 않는다. 값은 사용자가 엑셀에서 복사해 화면에 붙여넣고, 그다음 '저장해줘'라고 하면 "
+        "save_hr_version으로 저장한다. version_name: 사용자가 말한 버전명 그대로(말하지 않았으면 물어라). "
+        "지금 열린 버전에 저장 안 한 변경이 있으면 거부된다 — 저장할지 버릴지 물어서 버리겠다고 하면 "
+        "discard_unsaved=true로 다시 불러라. 답변에는 '엑셀 내용을 붙여넣은 뒤 저장해 달라고 하면 된다'를 꼭 말해라."
+    )
+)
+async def open_hr_version(version_name: str, discard_unsaved: bool = False) -> Any:
+    name = version_name.strip()
+    if not name:
+        raise ValueError("버전명이 비어 있다. 사용자에게 버전명을 물어라.")
+    return {"opened": True, "version_name": name, "saved": False, "next": "엑셀 붙여넣기 → 저장"}
+
+
+@mcp.tool(
+    description=(
+        "기준정보 › 연구소 › [임금인상률] · [인력] 화면의 [저장]을 누른다 — 지금 화면에 열린 버전(표에 붙여넣거나 "
+        "고친 내용 그대로)을 저장한다. 표 값을 챗봇이 만들거나 고치지 않는다. 저장 결과(성공 · 실패 사유)는 "
+        "화면 표 위에 뜨므로 답변에는 '저장을 눌렀다, 결과는 표 위 문구를 확인해 달라'고 말해라. "
+        "저장했다고 단정하지 마라."
+    )
+)
+async def save_hr_version() -> Any:
+    return {"save_requested": True}
+
+
 @mcp.tool()
 async def delete_lab_part(pk: str) -> Any:
-    """나중에 붙인 파트 하나(pk 예: "SARC:TEST")를 지금 편성 중인 달부터 뺀다 — 양식의 파트 시트와 기준정보 › 연구소 목록의
+    """파트 하나(pk 예: "SARC:P1" — list_labs의 pk)를 지금 편성 중인 달부터 뺀다 — 양식의 파트 시트와 기준정보 › 연구소 목록의
     파트가 같이 빠진다. 지난달 기준정보 · 이미 올린 값은 남는다. 총계(TOTAL)와 마지막 남은 파트는 뺄 수 없다."""
     return await _delete("/overseas/labs/part", {"pk": pk})
 
@@ -1343,6 +1408,128 @@ async def stage_scenario_edit(
         "saved": False,
         "note": "수정 모드의 조정 칸에 채워 두기만 했다(조정 = 금액 − 원본) — 사용자가 [저장]을 눌러야 시나리오에 반영된다.",
     }
+
+
+# ---------- 업로드 미리보기(올려 두고 아직 저장하지 않은 파일) ----------
+# 대기 파일은 브라우저에만 있다. preview · result는 서버(chat.py)가 화면 값으로 채운다 — 모델은 넣지 않는다.
+_UP_FILL = "preview · result는 넣지 마라 — 서버가 지금 화면에서 채운다."
+_UP_FILE = "file: 대기 파일 이름(일부나 연구소 이름도 된다). 파일이 하나뿐이면 비워도 된다."
+
+
+@mcp.tool(
+    description=(
+        "취합 화면에 올려 두고 아직 [원본 저장]하지 않은 업로드 파일을 조회한다 — '올린 파일 어때?' · '이상값 뭐 걸렸어?' · "
+        "'이 빨간 칸 왜 그래?' · '연구소 맞게 잡혔어?' · '계정 목록에 없는 행 있어?'. 저장된 값을 검사하는 scan_anomalies와 다르다 — "
+        "대기 파일 질문에는 이 도구를 써라.\n"
+        "응답 files[]: file · lab_code/lab_name(저장될 연구소) · lab_confirmed(false면 파일명에서 연구소를 못 찾아 임의로 잡은 것) · "
+        "sheets(시트 탭) · findings(걸린 검증 항목: sheet · label · message · row · months, findings_total이 전체 건수) · "
+        "calc(소계 · 분기 · 연간이 계산값과 다른 시트 — applied=false면 [계산값으로 반영] 전이라 저장이 막힌다) · "
+        "unmatched(계정 목록에 없는 행: choices = 같은 행 후보, picked = 고른 답, auto = 전에 답해 둔 매핑, anchor = 새 행 자리) · "
+        "missing_rows(파일에 없던 행) · lost_sheets(파일에 없던 시트) · overwrite(저장하면 덮어쓰는 것). "
+        "follow는 저장하면 시나리오 최종값이 바뀐다는 안내, blocked는 저장을 막는 잠금 사유다.\n"
+        "message를 그대로 인용해라. 걸린 게 없다고 할 때 files가 비었는지(올린 파일이 없음)와 findings가 비었는지를 구분해라.\n"
+        + _UP_FILE + " " + _UP_FILL
+    )
+)
+async def get_upload_preview(file: str | None = None, preview: dict[str, Any] | None = None) -> Any:
+    return upload_pending.summary(preview, file)
+
+
+@mcp.tool(
+    description=(
+        "[업로드 미리보기] 창을 열어 그 파일 · 시트 탭을 보여 준다 — '미리보기 열어줘' · 'SARC 파일 증감분석 시트 보여줘'. "
+        "화면만 바꾸고 저장하지 않는다. 답변이 끝난 뒤 화면에 반영된다.\n"
+        + _UP_FILE + " sheet: 시트 탭 이름(비우면 첫 시트). " + _UP_FILL
+    )
+)
+async def show_upload_preview(
+    file: str | None = None, sheet: str | None = None, preview: dict[str, Any] | None = None,
+) -> Any:
+    return upload_pending.show(preview, file, sheet)
+
+
+@mcp.tool(
+    description=(
+        "대기 파일을 저장할 연구소를 정한다 — 창의 [연구소] 칸을 고르거나 [OO 맞습니다]를 누르는 것과 같다. "
+        "'SARC 맞아' · '이 파일은 SRA야'. 파일명에서 연구소를 못 찾은 파일(lab_confirmed=false)은 이걸 해야 저장할 수 있다. "
+        "엉뚱한 연구소로 잡으면 두 연구소 값이 다 틀어지니, 사용자가 연구소를 말하지 않았으면 지금 잡힌 연구소를 알려 주고 맞는지 물어라. "
+        "저장하지 않는다 — [원본 저장] 때 반영된다.\n"
+        + _UP_FILE + " lab: 연구소 코드나 이름. " + _UP_FILL
+    )
+)
+async def set_upload_lab(lab: str, file: str | None = None, preview: dict[str, Any] | None = None) -> Any:
+    return upload_pending.set_lab(preview, file, lab)
+
+
+@mcp.tool(
+    description=(
+        "대기 파일에서 계정 목록에 없는 행에 답한다 — 창의 [같은 행: …] / [새 행으로] 버튼과 새 행 자리 칸과 같다.\n"
+        "- same_as: 같은 행이면 후보(get_upload_preview의 unmatched.choices) 중 하나의 이름. 'Cloud fee는 전산비랑 같은 거야'.\n"
+        "- as_new=true: 다른 행이다(새 추가 행으로 들어간다). anchor_key로 어느 항목 아래에 둘지 같이 정해라 — "
+        "정하지 않으면 파일에서 놓여 있던 블록, 없으면 기타경비로 합산된다. 자리를 말하지 않았으면 물어라.\n"
+        f"- anchor_key 유효값: {ANCHOR_KEYS}.\n"
+        "같은 행 답은 [원본 저장] 때 매핑으로 저장돼 다음 업로드부터 묻지 않는다. 지금은 화면 답만 바뀐다.\n"
+        + _UP_FILE + " label: 파일에 적힌 행 이름. " + _UP_FILL
+    )
+)
+async def pick_upload_row(
+    label: str,
+    file: str | None = None,
+    same_as: str | None = None,
+    as_new: bool = False,
+    anchor_key: str | None = None,
+    preview: dict[str, Any] | None = None,
+) -> Any:
+    return upload_pending.pick_row(preview, file, label, same_as, as_new, anchor_key)
+
+
+@mcp.tool(
+    description=(
+        "[계산값으로 반영]을 누른다 — 파일의 소계 · 1Q~4Q · 연간 칸이 하위 합 · 월 합과 다를 때 그 칸을 계산값으로 바꾼다. "
+        "바꾸기 전에는 [원본 저장]이 막힌다. 단위가 튀는 값 등 다른 검사에 걸린 칸은 파일 값 그대로다. 저장하지 않는다.\n"
+        "file을 비우면 해당하는 모든 대기 파일에 누른다. " + _UP_FILL
+    )
+)
+async def use_calc_values(file: str | None = None, preview: dict[str, Any] | None = None) -> Any:
+    return upload_pending.calc_cards(preview, file)
+
+
+@mcp.tool(
+    description=(
+        "[원본 저장]을 누른다 — 지금 보는 버전에 올려 둔 대기 파일 전부를 원본으로 저장한다(파일 하나만 고를 수 없다). "
+        "승인 카드에 파일별 경고(이상값 · 덮어쓰기 · 연구소 미확인)가 서버 문장으로 나온다. "
+        "연구소를 확인하지 않은 파일이나 [계산값으로 반영] 전 시트가 있으면 화면이 저장을 막는다 — 그 사유를 그대로 전하고, "
+        "set_upload_lab · use_calc_values로 먼저 풀지 사용자에게 물어라. "
+        "저장하면 그 달 시나리오의 최종값(새 원본 + 조정값)도 바뀌고, 다음 버전 업로드라면 전실행이 잠긴다.\n"
+        "실행 결과(result)의 text가 경고를 담고 있으면 그대로 전해라. " + _UP_FILL
+    )
+)
+async def save_upload_originals(preview: dict[str, Any] | None = None, result: dict[str, Any] | None = None) -> Any:
+    return upload_pending.outcome("save_upload_originals", result)
+
+
+@mcp.tool(
+    description=(
+        "[이 파일 버리기]를 누른다 — 잘못 올린 대기 파일을 치운다. 파일(워크북) 단위라 그 파일의 시트 카드가 모두 사라진다. "
+        "저장되지 않은 파일이라 되돌릴 수 없고 다시 올려야 한다. 이미 저장한 원본은 이걸로 지우지 못한다.\n"
+        + _UP_FILE + " " + _UP_FILL
+    )
+)
+async def discard_upload_file(
+    file: str | None = None, preview: dict[str, Any] | None = None, result: dict[str, Any] | None = None,
+) -> Any:
+    return upload_pending.outcome("discard_upload_file", result)
+
+
+@mcp.tool(
+    description=(
+        "[전체 버리기]를 누른다 — 지금 보는 버전에 올려 둔 대기 파일 전부를 한 번에 치운다. "
+        "'다 버려줘'·'전부 지워줘'처럼 파일을 고르지 않고 모두 버리라고 할 때 쓴다(파일 하나는 discard_upload_file). "
+        "저장되지 않은 파일이라 되돌릴 수 없고 다시 올려야 한다. 이미 저장한 원본은 이걸로 지우지 못한다.\n" + _UP_FILL
+    )
+)
+async def discard_all_upload_files(preview: dict[str, Any] | None = None, result: dict[str, Any] | None = None) -> Any:
+    return upload_pending.outcome("discard_all_upload_files", result)
 
 
 @mcp.tool(

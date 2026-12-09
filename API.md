@@ -45,7 +45,7 @@ Base URL: `http://localhost:8000/api/v1`
 | GET | `/overseas/version-lock` | 그 버전(`yyyymm` · `version_type`)의 잠금 상태 — `locked`(전실행 잠금: 원본 · 추가 행/열 · 비고 · 증감사유 · 외주용역을 고칠 수 없다) · `locked_note` · `confirmed`(계정 확정) · `cutoff`(이 시각까지 만든 시나리오는 잠김). 시나리오별 잠금은 `cost-scenarios` 목록의 `locked`. 규칙은 `app/shared/core/version_lock.py` | 화면 |
 | POST | `/overseas/version-lock/upload` | 엑셀 업로드를 [원본 저장]으로 반영한 순간 화면이 부른다(본문 `yyyymm` · `version_type`) — 그 버전의 전실행(속보 M → 실적 M-1, 실적 M → 속보 M)을 잠근다. 풀 수 없다. 이미 잠긴 버전에는 반영할 수 없다. 응답은 `prev_yyyymm` · `prev_version_type` · `newly_locked` + 잠긴 쪽의 잠금 상태 | 화면 |
 | GET | `/overseas/cost-adjust` | 비용 표의 계산 칸 전부 — 범위(`pk`: 연구소(파트) · 연구소 코드(총계) · `ALL`)의 줄마다 원본 · 조정 · 최종 17칸 × 연도, 소계 불일치(`mismatch`), 모달용 1년차 원본 · 조정 12칸, 조정을 넣을 수 있는 달 `months`(전망 달, 원본이면 빈 목록). `version_type=plan&version_code=`이면 경영계획 원본 표(조정 없음). 최종 = 원본 + 조정 | 화면 |
-| PUT | `/overseas/cost-adjust` | [조정값 입력] · [값 일괄 수정]의 조정 저장(`cost_adjustments`). **시나리오(SV01 · SV02 …)의 전망 달에만**(속보 M → M~12월, 실적 M → M+1~12월) — 원본(ORG) · 실적 달은 400. 보낸 줄만 12칸 전체 교체(빈칸 = 조정 없음). 그 시나리오에 고정 계정 줄이 없으면 만든다(원본 0). 리프 계정 · 인력 · 추가 행만 — 소계 · 비율은 400 | 화면 |
+| PUT | `/overseas/cost-adjust` | 시나리오 비용 표 [수정]의 조정 저장(`cost_adjustments`). **시나리오(SV01 · SV02 …)의 전망 달에만**(속보 M → M~12월, 실적 M → M+1~12월) — 원본(ORG) · 실적 달은 400. 보낸 줄만 12칸 전체 교체(빈칸 = 조정 없음). 그 시나리오에 고정 계정 줄이 없으면 만든다(원본 0). 리프 계정 · 인력 · 추가 행만 — 소계 · 비율은 400 | 화면 |
 | POST | `/overseas/cost-adjust/preview` | 저장 없이 다시 계산 — 고친 원본 · 조정 · 최종(`orig` · `adjust` · `final`: 행 키 → {월: 값})을 얹은 표. 최종을 고친 칸은 조정을 역산(조정 = 최종 − 원본), 원본은 최종 고침으로 바뀌지 않는다 | 화면 |
 | POST | `/overseas/cost-adjust/bulk` | [값 일괄 수정] — 고른 계정(`keys`, 하위 계정 · 추가 행만) × 고른 월(`months` 0~11)의 조정에 `value`를 더한 새 조정 12칸(`mode=amt`: 금액 $, `pct`: 칸마다 원본의 %, 원본 없는 칸은 건너뜀). 모달의 저장 안 한 조정(`adjust`) 위에 얹는다. 저장하지 않는다 — 소계 · 비율 · 인력은 400 | 화면 |
 | GET | `/overseas/cost-adjust/sources` · `/overseas/cost-adjust/load` | [조정값 불러오기] 창 — 고를 수 있는 버전 `versions`(값이 올라온 버전, 최근 것부터) · 기본 버전 `default`(속보 M ← 실적 M-1, 실적 M ← 속보 M) · 고른 버전(`src_yyyymm` · `src_version_type`)의 시나리오 목록 `items`(맨 앞 원본은 `origin` — 조정이 없어 고를 수 없음, 시나리오마다 전망 달 조정 칸 수 `n`(그 연구소) · `n_all` · 연구소 수 `labs` · 만든 날 `created`, 지금 넣는 시나리오 `scenario_code` 자신은 뺌) · 가져올 달 `months` / 고른 시나리오의 그 연구소 조정값 — `cells`는 **전망 달만**(`yyyymm` · `version_type`은 불러 넣을 달), `src`는 미리보기용 1~12월 그대로 | 화면 |
@@ -71,6 +71,10 @@ Base URL: `http://localhost:8000/api/v1`
 | GET/PUT/DELETE | `/overseas/row-aliases` | 사람이 답한 "같은 행 / 별개 행" 저장·조회·삭제 (`row_aliases`(account_key='overseas')) | 화면+챗봇 |
 | POST | `/overseas/row-merge` | **이미 적재된** 추가 행의 금액을 다른 행으로 합쳐 옮긴다(`dry_run` 미리보기 필수) | 챗봇만 |
 | GET/PUT/DELETE | `/overseas/extra-rows` | 사용자 추가 행 조회/저장/삭제 (값은 `cost_entries`에 저장). `per`로 파일에 적혀 온 1Q~4Q·연간도 받는다 — `None`은 안 건드림, 리스트는 전체 교체(`[]`는 지움) | 화면+챗봇 |
+| PUT | `/overseas/extra-rows/anchors` | 집계 ④ [수정] 중 끌어 옮긴 행의 자리(`anchor_key`)를 [저장] 때 한 번에 바꾼다. `moves`: `{label, anchor_key}`(취합 추가 행 — 그 이름의 행을 모든 연구소에서) · `{row_key, anchor_key}`(계산 행). 추가 행이 옮겨진 연구소는 소계 줄을 다시 쓴다 | 화면 |
+| POST | `/overseas/extra-rows/preview` | 집계 ④ [+ 행 추가]에서 계산 행을 [추가]할 때 **저장 없이** 값을 미리 계산한다. 쿼리는 `aggregate-table`과 같고(`mode` usd · krw), 본문은 `{formula}`. 응답 `{formula, v, basis}` — 저장 뒤 `derived_rows`와 같은 규칙 | 화면 |
+| POST | `/overseas/extra-cols/preview` | 집계 [+ 열 추가]에서 계산 열을 [추가]할 때 **저장 없이** 값을 미리 계산한다. 본문 `{formula}`. `formula.table`이 없으면 ④ 전체 계정 표의 열 — 응답 `values`(행 키 → 값, `mode` 표 기준). 있으면 연구소별 표의 열 — 응답 `tables`(짝인 $ · 원화 표 키 → 그 표 줄 순서의 값) | 화면 |
+| GET/PUT | `/overseas/agg-manual` | 집계 ①~④ 표의 **직접 입력 행 · 열** — (버전, 표) 하나당 문서 1건을 통째로 읽고 쓴다(`table`: `t1:usd` · `t1:krw` · `t2u` …). 행은 `id` · `label` · `v`(1~12월) · `anchor_key`. ④ 전체 계정 화면은 표가 둘(위: 전체 계정, 아래: 참고 — IT 관련 비용 · 외주용역비)이다: `anchor_key`가 계정이면 그 계정의 하위 행으로 놓이고 그 계정을 품은 소계에 더해지며(어느 표인지는 그 계정이 정한다), `__top__`(위 표 맨 위) · `__top_ref__`(아래 표 맨 위) · 빈값(위 표 맨 위)이면 어느 합계에도 안 들어간다. 집계의 계산 행(`extra-rows`, `is_derived`)도 같은 두 맨 위 자리를 받는다 | 화면 |
 | GET/PUT/DELETE | `/overseas/extra-cols` | 추가 열(라벨) 목록 조회/등록/삭제. `fmt`로 **그 열을 그리는 방법**을 함께 저장한다 — `raw`(그대로 · 기본) · `pct_ratio`(0.825 → 82.5%) · `pct_plain`(82.5 → 82.5%). 값이 아니라 표시만 바꾼다 | 화면+챗봇 |
 | GET/PUT | `/overseas/cost-extras` | 추가 열의 칸 값 조회/저장. 숫자와 글자를 다 받는다 — 숫자로 읽히면 number, 나머지는 원문 그대로 text(`cost_entry_details.data_type`+`value`). 응답의 JSON 타입이 곧 저장된 타입이다 | 화면+챗봇 |
 | GET/PUT | `/overseas/cost-headers` | 연구소 비용 시트의 **기간 열 머리글 원문**(1월…12월 · 1Q~4Q · 연간) 조회/저장. 업로드 한 번이 그 시트(연구소×버전×기준월) 머리글 전체를 교체한다 — 빈 `labels`를 보내면 지워진다. 취합 비용 표가 코드 머리글("1월") 대신 이 글자를 쓴다(집계·증감분석 표는 쓰지 않는다) | 화면+챗봇 |
@@ -92,7 +96,11 @@ Base URL: `http://localhost:8000/api/v1`
 | GET | `/overseas/variance` | 계정별 증감분석 (기준·당월·증감·환차 현지→$/$→원·환차外), 기간 하나. 챗봇이 "왜 늘었어?"에 답할 때 쓰는 근거 데이터 | 화면+챗봇 |
 | GET | `/overseas/variance-table` | 증감분석 화면 표 전체 — 17기간 × 계정 전부를 한 번에(`variance`와 같은 함수) | 화면 |
 | GET | `/overseas/variance-labs` | 증감분석 **연구소별** 요약(19행 × 17기간) — 계정별 표(`variance-table`)의 짝이다. 축이 반대다: 계정별은 "한 연구소의 계정들", 이쪽은 "개발비(매출)의 연구소들". 두 표가 같은 숫자를 보여야 하므로 같은 계산을 쓴다. 줄마다 증감사유 칸의 `[분석 초안]`(`reason_draft`)을 같이 준다 | 화면 |
-| GET | `/overseas/variance-sim` | 분석 › 증감분석 › **시뮬레이션** — 버전 두 개(A · B)를 직접 골라 A − B. `a_yyyymm` · `a_version_type`(forecast·actual·plan) · 경영계획이면 `a_version_code`(달이 없어 `a_yyyymm`은 `YYYY01`), `b_*` 같은 모양, `lab_scope`(계정별 상세 범위, 기본 ALL). 응답: `labs`(연구소별 요약 17기간, 칸은 variance-labs와 같은 모양) · `periods` · `extras`(lab_scope의 계정별 상세) · `a`/`b`(라벨 · `has_data`) · `split_fx`. 계산은 증감분석과 같은 함수라 26.09 속보 vs 26.08 실적 = 증감분석 전실행 대비. 경영계획이 끼면 환차 0(증감분석과 같은 규칙), 값이 없는 버전은 404가 아니라 `has_data=false`로 0과 비교 | 화면 |
+| GET | `/overseas/variance-sim` | 분석 › 증감분석 › **시뮬레이션** — 버전 두 개(A · B)와 각자의 기간을 골라 A − B. `a_yyyymm` · `a_version_type`(forecast·actual·plan) · 경영계획이면 `a_version_code`(달이 없어 `a_yyyymm`은 `YYYY01`), `b_*` 같은 모양, `a_period` · `b_period`(all = 전 기간: 같은 기간끼리 연간 · 반기 · 분기 · 월 19개 | y | h1~h2 | q1~q4 | m1~m12 | r:<월>-<월>; A가 all이면 B도 all, B를 비우면 A와 같음, 두 기간 개월 수가 다르면 400 — 같은 순서 달끼리 짝), `cm`(표시 통화 krw · usd · loc — 금액 단위가 원 · $ · 연구소 현지통화, loc는 환차 칸과 통화가 섞이는 합계가 null), `a_sc` · `b_sc`(속보 · 실적 버전을 최종 대신 읽을 시나리오, 쪽마다 따로 읽어 같은 버전의 두 시나리오도 비교 가능), `lab_scope`(계정별 상세 범위), `with_basis`(엑셀 '계산 근거' 줄 `basis` · 합계 확인 `checks`). 응답: `period_list`(기간 키 · 이름 · A/B 달) · `labs`(연구소별 요약, 칸은 cur=A · base=B · diff, 연구소마다 `currency` · `reason_draft` = 규칙으로 만든 [증감사유 초안], 저장 안 함) · `periods`(lab_scope의 계정별 상세) · `a`/`b`(라벨 · `has_data`). 같은 기간 · 같은 버전 쌍은 증감분석 전실행 대비와 같은 숫자 | 화면 |
+| GET | `/overseas/variance-sim/has-data` | 해외연구소 값이 있는 버전 목록(`"202609|forecast"` · `"2027|plan|P01"`) — 버전 칸의 '(데이터 없음)' 표시 | 화면 |
+| GET/POST/DELETE | `/overseas/variance-sim/patterns` | 시뮬레이션 [빠른 선택] 버튼. GET = 기본 5개(builtin: mom · qoq · yoy · exe · plan) + 추가한 것, POST `{name, b_rel, a_period_rel, b_period_rel}`(같은 조건이 있으면 409), DELETE `?ids=1,2`(기본 버튼은 못 지움). 버전 · 금액은 담지 않고 A 기준 관계만 담는다(`variance_sim_patterns`) | 화면 |
+| GET | `/overseas/variance-sim/pattern-apply` | 빠른 선택을 지금 A에 적용 — `pattern_id` · `a_*` → B 버전(`b_yyyymm` · `b_version_type` · `b_version_code`)과 `a_period` · `b_period`. 찾을 비교 버전이 없으면 404 | 화면 |
+| GET | `/overseas/variance-sim/pattern-infer` | 지금 조건(`a_*` · `b_*` · `a_period` · `b_period`)을 A 기준 관계로 읽기 — '이 조건' 줄과 [빠른 선택에 추가]. 관계로 설명 안 되면 `ok=false` + `why` | 화면 |
 | GET/PUT | `/overseas/variance-reasons` | 증감사유 한 칸의 전체 상태 조회/저장 (회신 원문·번역·AI 초안·확정 문장 + 저장 시점 증감액). GET `all_labs=true`면 `lab_scope`와 상관없이 그 조합의 **모든 연구소** 사유를 한 번에 준다(`current_diff`는 비움 — 연구소별 요약 표가 연구소마다 증감 계산을 돌리지 않게). PUT은 칸 하나 — 해외연구소 [증감사유 저장]은 연구소마다 한 건(`lab_scope`=연구소 코드, `category_key="tot"`, `period="y"`, 실적이면 `stage="second"`). 경영계획 행은 `version_type=plan`, `yyyymm`=계획 연도*100+1(2027년 계획 → 202701), `version_code`=차수(P00 · P02) — GET은 `version_code`가 없으면 `plan_version_code`를 차수로 읽고, P00 사유와 P02 사유는 따로 저장된다 | 화면+챗봇 |
 | POST | `/overseas/variance-reason-draft` | 회신 원문 → 번역 + 보고용 사유 초안 생성 (확정 사유는 건드리지 않음). 초안에 붙는 증감액·증감률은 **서버가 그 칸의 자리로 계산**한다(`diff_by_category` — 증감분석 표와 같은 함수). 요청에 `diff`·`diff_pct`를 받지 않는다. 칸의 자리는 `variance-reasons`와 같다(경영계획은 `version_type=plan` + `version_code`) | 화면 |
 | GET | `/overseas/variance-reason-check` | 증감이 기준치를 넘었는데 사유가 없거나 재확인이 필요한 항목 — 확정 직전 경고. 기준은 `threshold_pct`(기본 10%)와 `threshold_amount`(원, 기본 0=안 씀)이고 **둘 다 넘을 때만** 걸린다(`threshold_pct=0`으로 비율 조건을 끌 수 있다). 경영계획은 `version_type=plan` + `version_code`(또는 `plan_version_code`) | 화면+챗봇 |
@@ -840,7 +848,13 @@ PUT /versions/202609/forecast/accounts/overseas
 파트다(SARC는 CPU · GPU 두 워크북이고 전표는 과제코드로 갈린다). 집계표 ① 원화 표는 연구소 묶음이라
 파트가 없고 `summary`는 합계 하나뿐이라, 둘 다 이 화면이 쓸 모양이 아니다.
 
-**파생 열(계산 열)의 값도 서버가 낸다** (`aggregate-table`의 `derived_cols`).
+**파생 열(계산 열)의 값도 서버가 낸다** (`aggregate-table`의 `derived_cols`). 열 계산식(`formula.op`)은
+`sum_months`(합) · `avg_months`(평균) · `share_months`(비중 % — 각 행의 그 달들 합 ÷ 기준 행의 그 달들 합
+× 100, 기준은 `formula.base`, 생략 시 `tot`) 셋이다. **연구소별 표(집계 ①②③)의 계산 열**은
+`formula.table`(`t2u` · `t5u` · `t6u` · `t7u` · `t3` — 원화 표 키를 주면 짝인 달러 표 키로 맞춘다)로 만들고
+`extra_cols.scope_code`가 `ALL:<표 키>`가 된다(조회 · 삭제의 `lab_pk`도 이 값). 값은
+`/overseas/lab-tables` 응답의 표마다 `derived_cols[].values`로 오며 **그 표의 `rows`와 같은 순서**다.
+비중의 기준은 그 표의 합계 줄(`total`)이고, 비율 · 환율 줄은 `null`이다. 달러 표와 원화 표는 같은 열을 쓴다.
 열 자체(이름·계산식)는 `extra_cols`에 저장되고 칸 값은 저장하지 않는다 — 계산식으로 매번
 계산하는 값이다. 값은 순서가 아니라 **행 키**로 준다:
 `k:계정키`(고정 45행) · `l:라벨`(취합에서 추가한 원시 행 — 집계표에서는 라벨로 합쳐진 한 줄) ·
@@ -863,7 +877,9 @@ PUT /versions/202609/forecast/accounts/overseas
 
 **파생 행(계산 행)의 연산은 사칙연산 네 개다** (`formula.op`). `sum_elementwise`(재료
 2개 이상) · `sub_elementwise`(`[피감수, 감수]`) · `mul_elementwise`(`[피승수, 승수]`) ·
-`div_elementwise`(`[분자, 분모]`) — 전부 같은 달끼리 계산한다. 연간 칸은 연산마다 규칙이 다르다:
+`div_elementwise`(`[분자, 분모]`) — 전부 같은 달끼리 계산한다. 다섯째로 **비중** `share_elementwise`
+(`operands` 1개 이상의 합 ÷ `base` × 100, `base` 생략 시 `tot`=개발비(매출))가 있다 — 분기 · 연간 칸도
+그 기간의 합끼리 나누고, 근거(`basis.share`)에 월별 분자 · 분모를 같이 준다. 화면은 %로 그린다. 연간 칸은 연산마다 규칙이 다르다:
 합·차는 재료의 연간합으로, 곱은 **월별 결과의 합**으로(연간합끼리 곱하면 12배 규모가 된다),
 나누기는 "분자 연간합 ÷ 분모 연간합"으로 낸다. 말로 한 번 계산할 때 쓰는 `combine_series` ·
 `calculate`(MCP 도구)도 같은 네 연산을 받는다 — 표에 남길 행은 숫자가 아니라 계산식을 저장한다.

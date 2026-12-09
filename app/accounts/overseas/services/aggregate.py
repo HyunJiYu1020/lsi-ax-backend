@@ -47,6 +47,11 @@ ANCHORABLE = cost_groups.derived_set("ANCHORABLE")
 #: None은 "아직 안 골랐다"라서 기타경비로 떨어지고, 이건 "골라서 뺐다"라 어느 합계에도 안 들어간다.
 #: 계정 코드와 섞이지 않게 밑줄 두 개로 감싼다(공통코드에 이런 코드는 만들 수 없다).
 NO_ANCHOR = "__none__"
+#: 집계 ④ 전체 계정 화면의 두 표 맨 윗줄 — 위 표(전체 계정) · 아래 표(참고: IT 관련 비용 · 외주용역비).
+#: 계산 행 · 직접 입력 행처럼 어느 합계에도 더하지 않는 행만 쓴다(보이는 자리만 정한다).
+TOP_ANCHOR = "__top__"
+TOP_REF_ANCHOR = "__top_ref__"
+TOP_ANCHORS = (TOP_ANCHOR, TOP_REF_ANCHOR)
 
 
 def _rebuild_trees() -> None:
@@ -688,19 +693,54 @@ def derived_col_value(
     return total
 
 
+def share_value(months: list[float | None], base: list[float | None], ix: list[int]) -> float | None:
+    """비중 한 칸 = 그 행의 고른 달 합 ÷ 기준 행의 같은 달 합 × 100. 기준 합이 0이면 낼 수 없어 빈칸이다."""
+    top = sum(n(months[j]) for j in ix if j < len(months))
+    bottom = sum(n(base[j]) for j in ix if j < len(base))
+    return (top / bottom * 100) if bottom else None
+
+
 def derived_columns(
-    cols: list[tuple[str, str, list[int]]],
+    cols: list[tuple[str, str, list[int], str | None]],
     rows: list[tuple[str, list[float | None], str, tuple | None]],
 ) -> list[dict]:
-    """[{label, op, months, values:{행키: 값|None}}].
+    """[{label, op, months, base, values:{행키: 값|None}}].
 
-    cols: (라벨, op, 월 1~12) · rows: (행키, 12개월, format, 비율근거|None)
+    cols: (라벨, op, 월 1~12, 비중의 기준 행 키|None) · rows: (행키, 12개월, format, 비율근거|None)
+    비중(share_months)은 금액 행만 낸다 — 인력 · 비율 · 환율 행과 비율 계산 행은 빈칸이다.
     """
+    by_key = {key: mon for key, mon, _fmt, _ratio in rows}
+    out = []
+    for label, op, months, base in cols:
+        ix = [m - 1 for m in months if 1 <= m <= 12]
+        if op == "share_months":
+            base_months = by_key.get("k:" + (base or ""))
+            values = {
+                key: share_value(mon, base_months, ix)
+                if base_months is not None and fmt in ("usd", "krw") and ratio is None else None
+                for key, mon, fmt, ratio in rows
+            }
+        else:
+            values = {key: derived_col_value(mon, fmt, op, ix, ratio) for key, mon, fmt, ratio in rows}
+        out.append({"label": label, "op": op, "months": list(months), "base": base, "values": values})
+    return out
+
+
+def lab_table_columns(cols: list[tuple[str, str, list[int]]], rows: list[dict]) -> list[dict]:
+    """연구소별 표(집계 ①②③) 한 장의 계산 열 — [{label, op, months, values:[행 순서대로 값|None]}].
+
+    비중의 기준은 그 표의 합계 줄(total)이다. 환율 줄은 묶을 수 없어 빈칸이다."""
+    total = next((r["values"][:12] for r in rows if r.get("total")), None)
     out = []
     for label, op, months in cols:
         ix = [m - 1 for m in months if 1 <= m <= 12]
-        values = {
-            key: derived_col_value(mon, fmt, op, ix, ratio) for key, mon, fmt, ratio in rows
-        }
+        values: list[float | None] = []
+        for r in rows:
+            mon, fmt = r["values"][:12], r["format"]
+            if op == "share_months":
+                ok = total is not None and fmt in ("usd", "krw") and any(mon[j] is not None for j in ix if j < len(mon))
+                values.append(share_value(mon, total, ix) if ok else None)
+            else:
+                values.append(derived_col_value(mon, fmt, op, ix))
         out.append({"label": label, "op": op, "months": list(months), "values": values})
     return out

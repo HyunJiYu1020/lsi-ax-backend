@@ -271,7 +271,7 @@ class CostAdjustment(Base):
     )
     year: Mapped[int] = mapped_column(SmallInteger, comment="이 조정이 속한 연도")
     month: Mapped[int] = mapped_column(SmallInteger, comment="월(1~12)")
-    amount: Mapped[float] = mapped_column(Numeric(14, 2), comment="조정값(저장 단위 $). 최종 = 원본 + 이 값")
+    amount: Mapped[float] = mapped_column(Numeric(20, 6), comment="조정값(저장 단위 $, 반올림 없이). 최종 = 원본 + 이 값")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
     )
@@ -306,10 +306,10 @@ class CostEntryDetail(Base):
     col_name: Mapped[str] = mapped_column(
         String(100), default="", comment='CUSTOM일 때만 그 열의 라벨, 나머지는 ""'
     )
-    amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0, comment="금액")
+    amount: Mapped[float] = mapped_column(Numeric(20, 6), default=0, comment="금액($). 계정 값은 반올림 없이, 소계는 하위 합을 소수 넷째 자리로 반올림")
     # 추가 열(CUSTOM) 칸은 연구소가 뭘 적어 보낼지 모른다 — 금액일 수도, 사용률(0.825)일 수도,
-    # "환율 반영" 같은 글자일 수도 있다. 숫자를 amount에만 담으면 Numeric(14,2)가 소수 2자리에서
-    # 깎고(0.825 → 0.83) 글자는 담을 자리가 없어서, 원문은 value에 글자 그대로 두고 어느 쪽인지를
+    # "환율 반영" 같은 글자일 수도 있다. 숫자를 amount에만 담으면 소수 자릿수 밖은 깎이고
+    # 글자는 담을 자리가 없어서, 원문은 value에 글자 그대로 두고 어느 쪽인지를
     # data_type으로 박아 둔다. 타입 판정(숫자로 읽히는가)은 쓰는 쪽 한 곳(services/extra_rows.
     # classify_extra_value)에서만 하고, 읽는 쪽은 저장된 data_type을 믿고 분기만 한다 — 숫자면
     # 계산에 쓰고 글자면 그대로 그린다. 검증 대상 기간 행(MONTH·QUARTER·YEAR)은 지금처럼 amount가

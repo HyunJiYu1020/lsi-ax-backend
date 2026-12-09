@@ -10,15 +10,14 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.services.labs import ACCOUNT_KEY
-from app.shared.core.version_lock import _status, scenario_cutoff, version_label
+from app.shared.core.version_lock import _status, locked_at, scenario_cutoff, version_label
 from app.shared.models.common import SCENARIO_ORIGIN, CostScenario
 
 
 def _why(db: Session, yyyymm: int, version_type: str) -> str:
     row = _status(db, yyyymm, version_type, ACCOUNT_KEY)
-    if row is not None and row.locked_at is not None and (
-        row.status != "done" or row.confirmed_at is None or row.locked_at >= row.confirmed_at
-    ):
+    at = locked_at(row)
+    if at is not None and (row.status != "done" or row.confirmed_at is None or at >= row.confirmed_at):
         return row.locked_note or "다음 버전 업로드"
     return "계정 확정"
 

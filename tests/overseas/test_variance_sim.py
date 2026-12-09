@@ -46,7 +46,8 @@ def test_same_pair_matches_the_variance_screen(db):
         ref = {x.category_key: x for x in table.periods[period]}
         for x in sim.periods[period]:
             assert x.diff == pytest.approx(ref[x.category_key].diff, **MONEY), f"{period}/{x.category_key}"
-            assert x.fx_usd == pytest.approx(ref[x.category_key].fx_usd, **MONEY)
+            if x.unit != "hc":  # 인력 행은 환차 칸이 없다(None)
+                assert x.fx_usd == pytest.approx(ref[x.category_key].fx_usd, **MONEY)
 
 
 def test_lab_rows_add_up_and_split_is_consistent(db):
@@ -86,7 +87,6 @@ def test_plan_side_splits_fx_with_plan_rates(db):
         sim = _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202601, b_version_type="plan", b_version_code="P02")
     except HTTPException as e:
         pytest.skip(f"경영계획 데이터 · 경영 환율이 없어 스킵: {e.detail}")
-    assert sim.split_fx is True
     c = next(r for r in sim.labs if r.is_total).cells["y"]
     assert c.fx_outside == pytest.approx(c.diff - c.fx, **MONEY)
 
@@ -106,3 +106,76 @@ def test_plan_without_month_needs_version_code(db):
     with pytest.raises(HTTPException) as e:
         ov.get_variance_sim(a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202601, b_version_type="plan", db=db)
     assert e.value.status_code == 400
+
+
+def test_all_period_has_halves_and_sums_add_up(db):
+    """'전 기간'은 연간 · 반기 · 분기 · 월 19개이고, 반기 = 두 분기 합 · 연간 = 두 반기 합이다."""
+    sim = _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual")
+    assert [p.key for p in sim.period_list][:3] == ["y", "h1", "h2"] and len(sim.period_list) == 19
+    tot = next(r for r in sim.labs if r.is_total).cells
+    for f in ("diff", "fx_local", "fx_usd", "fx_outside"):
+        assert getattr(tot["h1"], f) == pytest.approx(getattr(tot["q1"], f) + getattr(tot["q2"], f), **MONEY)
+        assert getattr(tot["y"], f) == pytest.approx(getattr(tot["h1"], f) + getattr(tot["h2"], f), **MONEY)
+
+
+def test_paired_periods_match_month_by_month(db):
+    """A 3Q vs B 2Q = 같은 순서 달끼리(7↔4, 8↔5, 9↔6). 같은 버전이면 A 금액 = 그 버전의 3Q, B 금액 = 2Q."""
+    sim = _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202609, b_version_type="forecast",
+               a_period="q3", b_period="q2")
+    whole = _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual")
+    assert [p.key for p in sim.period_list] == ["sel"]
+    assert sim.period_list[0].a_months == [7, 8, 9] and sim.period_list[0].b_months == [4, 5, 6]
+    s, w = next(r for r in sim.labs if r.is_total), next(r for r in whole.labs if r.is_total)
+    assert s.cells["sel"].cur == pytest.approx(w.cells["q3"].cur, **MONEY)
+    assert s.cells["sel"].base == pytest.approx(
+        _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual",
+             a_period="q2", b_period="q2").labs[0].cells["sel"].cur, **MONEY)
+
+
+def test_period_lengths_must_match(db):
+    with pytest.raises(HTTPException) as e:
+        ov.get_variance_sim(a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual",
+                            a_period="q3", b_period="m2", db=db)
+    assert e.value.status_code == 400 and "개월 수" in e.value.detail
+
+
+def test_currency_modes(db):
+    """달러 표: $→원 환차 0, 증감 = 현지→$ + 환차外. 현지통화 표: 환차 칸 없음, 통화가 섞이는 전체 줄은 비운다."""
+    usd = _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual", cm="usd")
+    for r in usd.labs:
+        c = r.cells["y"]
+        assert c.fx_usd == 0
+        assert c.diff == pytest.approx(c.fx_local + c.fx_outside, abs=0.01)
+    loc = _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual", cm="loc")
+    total = next(r for r in loc.labs if r.is_total).cells["y"]
+    assert total.cur is None and total.diff is None
+    for r in loc.labs:
+        if not r.is_total:
+            c = r.cells["y"]
+            assert c.fx is None and c.fx_local is None and c.diff == pytest.approx(c.fx_outside, abs=0.01)
+
+
+def test_basis_rows_rebuild_summary(db):
+    """엑셀 '계산 근거' 줄로 다시 계산한 증감 · 환차가 요약 값(checks)과 같다."""
+    sim = _sim(db, a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual", with_basis=True)
+    for c in sim.checks:
+        rows = [b for b in sim.basis if (c.lab_code == "ALL" or b.lab_code == c.lab_code)
+                and (c.part == "계" or b.part == c.part)]
+        diff = sum(b.a_usd * b.a_krw_rate - b.b_usd * b.b_krw_rate for b in rows)
+        fx_usd = sum(b.a_usd * (b.a_krw_rate - b.b_krw_rate) for b in rows)
+        assert diff == pytest.approx(c.diff, **MONEY), (c.lab_code, c.part)
+        assert fx_usd == pytest.approx(c.fx_usd, **MONEY), (c.lab_code, c.part)
+
+
+def test_quick_select_patterns(db):
+    """기본 빠른 선택: 26.09 속보 기준 전월비 = 같은 버전 9월 vs 8월, 1월이면 전년 12월 실적의 12월."""
+    from app.accounts.overseas.services import variance_sim as sim
+
+    mom = sim.apply_pattern(db, "mom", 202609, "forecast", None)
+    assert (mom.b_yyyymm, mom.b_version_type, mom.a_period, mom.b_period) == (202609, "forecast", "m9", "m8")
+    jan = sim.apply_pattern(db, "mom", 202701, "forecast", None)
+    assert (jan.b_yyyymm, jan.b_version_type, jan.b_period) == (202612, "actual", "m12")
+    yoy = sim.apply_pattern(db, "yoy", 202609, "forecast", None)
+    assert (yoy.a_period, yoy.b_period) == ("r:1-9", "r:1-9")
+    inf = sim.infer_pattern(db, 202609, "forecast", None, 202609, "forecast", None, "q3", "q2")
+    assert inf.ok and (inf.b_rel, inf.a_period_rel, inf.b_period_rel) == ("same", "cq", "pq")
