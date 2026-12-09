@@ -1,11 +1,6 @@
-"""외주용역 상세 저장 — 연구소×버전 단위 전체 교체.
+"""외주용역 상세 저장 — 연구소×버전 단위 전체 교체(전용 API와 `PUT /overseas/state`가 같이 쓴다).
 
-전용 저장 API와 `PUT /overseas/state`가 **같은 함수를 부른다** — 쓰기 규칙이 두 벌이 되면
-"같은 데이터, 두 가지 쓰기 규칙"이 된다.
-
-왜 upsert가 아니라 전체 교체인가: 업로드마다 행 수가 달라진다. upsert만 하면 지워진 행이 남아서
-"연구소가 뺀 항목"이 화면에 계속 보인다. 보내지 않은 연구소·버전은 건드리지 않는다 — 한 연구소
-시트를 올렸을 때 다른 연구소 자료가 사라지면 안 되기 때문이다.
+upsert가 아니라 전체 교체다 — 연구소가 뺀 행이 남지 않게. 보내지 않은 연구소·버전은 건드리지 않는다.
 """
 
 from fastapi import HTTPException
@@ -39,27 +34,19 @@ def replace_vendor_rows(
 ) -> int:
     """rows에 등장하는 (연구소, 기준월, 경영계획 차수) 조합을 통째로 바꿔 넣는다. 바뀐 조합 수를 돌려준다.
 
-    기준월까지 조합에 넣는 이유: 넣지 않으면 11월 회신을 저장할 때 9월 회신이 같은 (연구소, 버전)
-    이라는 이유로 **지워진다**. 월이 다르면 다른 자료다.
-
     default_yyyymm은 행에 기준월이 없을 때 채울 값이다 — 둘 다 없으면 400.
-
-    commit은 하지 않는다 — 호출부가 다른 쓰기와 한 트랜잭션으로 묶을 수 있어야 한다
-    (`PUT /overseas/state`는 commit 1회로 원자성을 보장한다).
+    commit은 호출부가 한다(다른 쓰기와 한 트랜잭션으로 묶는다).
     """
     unknown = {r.lab_code for r in rows if r.lab_code not in known_lab_codes}
     if unknown:
         raise HTTPException(status_code=400, detail=f"알 수 없는 연구소 코드(외주용역): {sorted(unknown)}")
 
     key_of = resolve_row_keys(db, rows, default_yyyymm, "외주용역")
-    # 마감된 연도(core/plan_lock)의 경영계획 자리는 건너뛴다 — 화면이 받아 둔 모든 자리를 같이 다시 보내므로 막지 않는다.
+    # 마감된 연도의 경영계획 자리는 막지 않고 건너뛴다 — 화면이 모든 자리를 같이 다시 보낸다.
     rows = [r for r in rows if not (r.version_type == "plan" and plan_year_closed(key_of[id(r)][0] // 100))]
 
-    # 교체 단위는 (연구소, 기준월, 경영계획 차수)다 — version_type은 키가 아니다(모델 주석 참고).
-    # 차수(version_code)가 들어가는 이유: 경영계획 행은 yyyymm이 계획 연도*100+1이라, 차수를 빼면 P00을 다시
-    # 올릴 때 P02 행과 그해 1월 속보 행까지 지운다.
-    # 같은 자료가 두 자리(cur·prev)로 내려올 수 있어(보는 달에 따라) 키가 겹치면 뒤엣것만 남긴다 —
-    # 안 그러면 한 INSERT 안에 같은 키가 두 번 들어가 유니크 키 충돌로 저장 전체가 깨진다.
+    # 교체 단위는 (연구소, 기준월, 경영계획 차수)다 — 차수를 빼면 다른 차수·1월 속보 행까지 지운다.
+    # 같은 자료가 cur·prev 두 자리로 올 수 있어 키가 겹치면 뒤엣것만 남긴다(유니크 키 충돌 방지).
     rows = list({(r.lab_code, *key_of[id(r)], r.row_no): r for r in rows}.values())
     units = {(r.lab_code, *key_of[id(r)]) for r in rows}
     for lab_code, ym, code in units:
@@ -82,7 +69,7 @@ def replace_vendor_rows(
                     "yyyymm": key_of[id(r)][0], "version_code": key_of[id(r)][1],
                     "row_no": r.row_no, "category": r.category,
                     "project": r.project, "company": r.company, "description": r.description,
-                    "source_file": r.source_file,
+                    "source_file": r.source_file, "extra": r.extra,
                 }
                 for r in rows
             ],
@@ -90,7 +77,7 @@ def replace_vendor_rows(
         .scalars()
         .all()
     )
-    # 경영계획 행의 월 금액은 그 계획 연도의 것이다 — 2027년 계획을 2026년 화면에서 다시 보내도 2027년으로 담는다.
+    # 경영계획 행의 월 금액은 그 계획 연도의 것이다(다른 해 화면에서 보내도 계획 연도로 담는다).
     details = [
         {
             "vendor_row_id": new_id, "year": key_of[id(r)][0] // 100 if key_of[id(r)][1] else basis_year,
@@ -105,26 +92,18 @@ def replace_vendor_rows(
 
 
 # ---------- 외주용역비 과제별 집계 ----------
-# "과제 기준으로 분석해줘"는 비용 본체로는 할 수 없다 — cost_entries의 키는 연월·계정과목·연구소·
-# 버전·계정이고 과제 칸이 없다. 과제명이 붙어 있는 건 외주용역 시트(overseas_vendor_rows.project)와
-# CP 계약뿐이라, 과제 기준 분석은 외주용역비 범위에서만 가능하다.
+# cost_entries에는 과제 칸이 없어 과제 기준 분석은 외주용역비 범위에서만 가능하다.
 def vendor_period_sums(
     db: Session, version_type: str, lab_code: str | None, ix: tuple[int, ...], yyyymm: int | None = None,
     version_code: str = "",
 ) -> dict[int, tuple[OverseasVendorRow, float]]:
     """그 버전의 외주용역 행별 (행, 조회 기간 합계).
 
-    version_type은 **저장값**(forecast | actual)이다 — 화면 역할 이름(cur · prev · prior)이 아니다.
-    두 어휘를 섞으면 cur를 그대로 넣어 조회하게 되고, 행이 있는데도 늘 "데이터가 없다"로 404가
-    난다. 역할 → (연월, 저장값) 변환은 부르는 쪽
-    (vendor_by_project)이 비용 쪽과 **같은 해석기**로 한다.
-
-    yyyymm(편성 기준 연월)을 반드시 걸러야 한다. 안 걸면 그 버전에 올라온 **모든 달**의 업로드가
-    한 덩어리로 더해져서, 두 달치 외주용역이 한 달 금액으로 보고된다.
-
-    version_code는 경영계획 차수다(속보·실적은 '') — 같은 연도의 P00 · P02가 갈린다.
+    version_type은 저장값(forecast | actual)이지 화면 역할 이름(cur · prev)이 아니다.
+    yyyymm을 반드시 건다 — 안 걸면 여러 달 업로드가 한 달 금액으로 더해진다.
+    version_code는 경영계획 차수다(속보·실적은 '').
     """
-    # 분석 · 챗봇이 읽는 값 — 그 달 최종 시나리오(cost_scenarios.is_final)의 행.
+    # 그 달 최종 시나리오(cost_scenarios.is_final)의 행을 읽는다.
     q = select(OverseasVendorRow).where(
         OverseasVendorRow.version_type == version_type, OverseasVendorRow.version_code == version_code
     ).execution_options(**{FINAL_VIEW: True})
@@ -151,11 +130,8 @@ def vendor_period_sums(
 def vendor_slot(db: Session, yyyymm: int, version_type: str, version: str, plan_version_code: str | None):
     """화면 역할(cur · prev · prior · plan) → 외주용역을 읽을 (편성연월, 저장 version_type, 경영계획 차수, 라벨).
 
-    비용 쪽(versions.table_inputs)과 **같은 해석기**(resolve_bases)를 쓴다 — 갈리면 같은 화면의
-    비용 시트와 외주용역 시트가 서로 다른 달을 본다.
-
-    경영계획 자리는 (계획 연도*100+1, 'plan', 차수)다 — 경영계획 버전에 올린 외주용역이 그 자리에 저장된다
-    (models.OverseasVendorRow). 속보·실적 자리의 차수는 ''.
+    비용 쪽과 같은 해석기(resolve_bases)를 써야 두 시트가 같은 달을 본다.
+    경영계획 자리는 (계획 연도*100+1, 'plan', 차수)다.
     """
     resolved = resolve_bases(db, yyyymm, version_type, plan_version_code)
     if version == "cur":
@@ -181,8 +157,7 @@ def vendor_by_project(
 ) -> VendorByProjectResult:
     """과제별 외주용역 금액(+base_version을 주면 증감·상태까지).
 
-    version · base_version은 화면 역할 이름이고, 저장값(forecast | actual)과 편성 연월로는
-    vendor_slot이 바꿔 준다 — 역할 이름을 저장값 자리에 그대로 넣으면 늘 404가 난다.
+    version · base_version은 화면 역할 이름이고, 저장값으로는 vendor_slot이 바꿔 준다.
     """
     cur_ym, cur_kind, cur_code, cur_label = vendor_slot(db, yyyymm, version_type, version, plan_version_code)
     cur = vendor_period_sums(db, cur_kind, lab_code, ix, cur_ym, cur_code)
@@ -253,13 +228,8 @@ def vendor_by_project(
 
 
 # ---------- 외주용역 증감: 환차 / 환차外 분해 ----------
-# 왜 서버가 하나: 같은 식이 비용 증감분석(variance.fx_amounts)에도 있다. 화면과 서버에 두 벌을
-# 두면 한쪽만 고쳐질 수 있고, 그러면 "같은 화면의 두 표가 다른 규칙"이 된다.
-#
-# CP 특례는 넣지 않는다 — 화면은 CP에 'cp 환율'을 쓰는 것처럼 생겼지만(ovFxSplit의 cp 분기)
-# 그 자리에 들어가는 값이 std와 **같은 배열**이다(core.js ovCache: {std:ovRateOV(ver), cp:ovRateOV(ver)}).
-# 즉 지금은 아무 효과가 없는 분기다. 효과 없는 분기를 서버에 베껴 적으면 "CP는 다른 환율을 쓴다"는
-# 잘못된 사실이 코드에 하나 더 생긴다.
+# 분해 식은 비용 증감분석(variance.fx_amounts)과 같은 함수를 쓴다.
+# CP 특례 환율은 없다 — CP도 일반 환율과 같은 배열을 쓴다.
 
 
 def vendor_month_rows(
@@ -290,18 +260,12 @@ def vendor_month_rows(
 
 
 def _item_key(row: OverseasVendorRow) -> tuple[str, str, str]:
-    """건을 짝지을 키 — 과제 · 업체 · 내용(화면 ovOKey와 같다). 업체가 같은 과제를 두 줄로 보내도
-    같은 건으로 묶인다: 연구소가 줄을 쪼개 보내는 일이 흔하고, 쪼개진 줄을 따로 두면 신규·종료가
-    짝마다 생겨서 "신규 1건 · 종료 1건"으로 보고된다(실제로는 같은 건이 한 줄 늘어난 것)."""
+    """건을 짝지을 키 — 과제 · 업체 · 내용. 쪼개 보낸 줄도 같은 건으로 묶어 가짜 신규·종료를 막는다."""
     return ((row.project or "").strip(), (row.company or "").strip(), (row.description or "").strip())
 
 
 def vendor_variance_periods() -> list[tuple[str, str, tuple[int, ...]]]:
-    """기간 17칸 — 다른 엔드포인트와 **같은 어휘**(PERIOD_IX: y · q1~q4 · m1~m12)다.
-
-    화면이 쓰는 묶음(연간 · 당월 · 이후 월 요약 / 건별 상세의 17칸)이 표마다 다르므로, 서버는
-    전부 주고 고르는 건 화면이 한다 — 기간 목록을 화면 사정에 맞춰 자르면 같은 응답을 다른 표가
-    못 쓰고 엔드포인트가 표마다 하나씩 생긴다."""
+    """기간 17칸(PERIOD_IX: y · q1~q4 · m1~m12). 서버는 전부 주고 고르는 건 화면이 한다."""
     label = {"y": "연간"} | {f"q{q}": f"{q}분기" for q in range(1, 5)} | {f"m{m}": f"{m}월" for m in range(1, 13)}
     return [(key, label[key], ix) for key, ix in PERIOD_IX.items()]
 
@@ -310,14 +274,10 @@ def vendor_variance(
     db: Session, yyyymm: int, version_type: str,
     version: str, base_version: str, lab_code: str | None, plan_version_code: str | None,
 ) -> VendorVarianceResult:
-    """외주용역 증감을 환차 / 환차外로 나눈 표 — 화면 ovOutsAnalysis · ovOutsDetail이 쓰는 값.
+    """외주용역 증감을 환차 / 환차外로 나눈 표.
 
-    분해 식은 비용 증감분석과 **같은 함수**(variance.fx_amounts)다. 두 벌로 두면 "합계의 환차"와
-    "그 합계를 이루는 행들의 환차 합"이 갈린다.
-
-    짝이 없는 건은 한쪽이 0인 건으로 둔다(신규 · 종료) — 빼면 연구소 합계와 건들의 합이 안 맞는다.
-    비교 버전에 그 연구소 상세가 아예 없으면 labs_without_base에 담아 밝힌다: 그 연구소는 증감
-    열이 "당월 전액 증가"로 보이는데, 그건 실제 증감이 아니라 **비교할 자료가 없다는 뜻**이다.
+    짝이 없는 건은 한쪽이 0인 건(신규 · 종료)으로 둔다 — 빼면 연구소 합계와 안 맞는다.
+    비교 버전에 그 연구소 상세가 없으면 labs_without_base에 담는다(전액 증가는 실제 증감이 아니다).
     """
     cur_ym, cur_kind, cur_code, cur_label = vendor_slot(db, yyyymm, version_type, version, plan_version_code)
     base_ym, base_kind, base_code, base_label = vendor_slot(db, yyyymm, version_type, base_version, plan_version_code)
@@ -328,8 +288,7 @@ def vendor_variance(
         where = f"{lab_code} 연구소의 " if lab_code else ""
         raise HTTPException(404, f"{where}{cur_label} 외주용역 데이터가 없다.")
 
-    # 기준정보는 **보고 있는 버전 시점** 값으로 읽는다(공통 RULE) — 통화를 지금 값으로 보면 지난달
-    # 보고서를 다시 띄웠을 때 환차 분해가 소급해서 달라진다.
+    # 기준정보는 보고 있는 버전 시점 값으로 읽는다 — 지금 값을 쓰면 지난 보고서의 환차가 소급해서 바뀐다.
     labs = {
         lab.lab_code: lab
         for lab in lab_views(db, yyyymm)
@@ -339,7 +298,7 @@ def vendor_variance(
     all_ix = tuple(range(12))
     # 환율은 12개월 전부 필요하다(연간 기간이 있다). 현지통화는 연구소 통화에서 모은다.
     currencies = {(lab.currency or "USD").upper() for lab in labs.values()} - {"USD", "KRW"}
-    # 경영계획 쪽은 속보/실적 환율 기준이 없어 비용 증감분석과 같은 규칙(versions.fx_specs)으로 고른다.
+    # 경영계획 쪽 환율은 비용 증감분석과 같은 규칙(versions.fx_specs)으로 고른다.
     cur_fx, base_fx = fx_specs(
         (ym_year(cur_ym), ym_month(cur_ym), cur_kind, cur_code), (ym_year(base_ym), ym_month(base_ym), base_kind, base_code)
     )
@@ -383,11 +342,12 @@ def vendor_variance(
         paired: dict[tuple[str, str, str], dict] = {}
         for src, field in ((cur_rows.get(code, []), "cur"), (base_rows.get(code, []), "base")):
             for row, months in src:
-                p = paired.setdefault(_item_key(row), {"category": "", "cur": [0.0] * 12, "base": [0.0] * 12})
-                # Category는 당월 행 값을 쓴다 — 짝짓기 키가 아니라서 두 버전이 다를 수 있고,
-                # 화면이 보여주는 건 "지금 올라온 건"의 구분이다.
+                p = paired.setdefault(_item_key(row), {"category": "", "extra": {}, "cur": [0.0] * 12, "base": [0.0] * 12})
+                # Category는 짝짓기 키가 아니라 두 버전이 다를 수 있어 당월 값을 쓴다.
                 if field == "cur" or not p["category"]:
                     p["category"] = (row.category or "").strip()
+                if field == "cur" or not p["extra"]:
+                    p["extra"] = dict(row.extra or {}) or p["extra"]
                 for j in range(12):
                     p[field][j] += months[j]
         items: list[VendorVarianceItem] = []
@@ -398,7 +358,7 @@ def vendor_variance(
                 tot_cur[j] += p["cur"][j]
                 tot_base[j] += p["base"][j]
             items.append(VendorVarianceItem(
-                project=key[0], company=key[1], description=key[2], category=p["category"],
+                project=key[0], company=key[1], description=key[2], category=p["category"], extra=p["extra"],
                 status=status(sum(p["cur"]), sum(p["base"])),
                 cells=cells(p["cur"], p["base"], lc),
             ))
@@ -436,9 +396,8 @@ def vendor_variance(
 def vendor_reconcile(db: Session, version_type: str, yyyymm: int, lab_codes: list[str]) -> list[dict]:
     """취합 › 외주용역비 내역의 대사 — 연구소마다 외주용역 상세 합계 vs 비용 시트 외주용역비(17칸), 차이.
 
-    둘 다 **원본(ORG)** 이다: 같은 파일로 온 두 시트가 같은 말을 하는지 보는 대사라, 담당자 조정(버전 · 조정값)이
-    섞이면 파일끼리의 어긋남이 가려진다. 비용 쪽은 외주용역비(outs) 줄 + 그 줄에 붙은 추가 행(화면 비용 표의
-    외주용역비와 같은 합), 파트가 있는 연구소는 파트(합계 시트 제외) 합이다. 분기 · 연간은 월 합."""
+    둘 다 원본(ORG)으로 본다 — 조정이 섞이면 파일끼리의 어긋남이 가려진다.
+    비용 쪽은 outs 줄 + 그 줄에 붙은 추가 행, 파트가 있으면 파트(합계 시트 제외) 합. 분기 · 연간은 월 합."""
     from app.accounts.overseas.services.aggregate import extra_row_months, to_17
     from app.accounts.overseas.services.entries import entry_months_bulk
     from app.accounts.overseas.services.extra_rows import read_extra_rows

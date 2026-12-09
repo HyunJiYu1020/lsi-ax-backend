@@ -139,3 +139,24 @@ def test_stale_token_is_rejected(db, lab_code):
     with pytest.raises(HTTPException) as e:
         save_reason_rows(body=ReasonRowsIn(rows=[_row(lab_code, "edu")], state_token=stale), db=db)
     assert e.value.status_code == 409
+
+
+def test_extra_cols_roundtrip(db, lab_code):
+    """양식에 붙인 열의 값(extra)이 저장되고 GET /state로 돌아온다 — 화면은 연간(y) 행에만 담고 월별(m)은 {}다.
+    같은 키를 다시 보내면 extra도 덮어쓴다."""
+    y = _row(lab_code, "sal", block="y")
+    y.extra = {"담당자": "Lee"}
+    save_reason_rows(body=ReasonRowsIn(rows=[y, _row(lab_code, "sal", block="m")]), db=db)
+    stored = {r.block: r.extra for r in db.scalars(select(OverseasReasonRow).where(
+        OverseasReasonRow.lab_code == lab_code, OverseasReasonRow.yyyymm == YM, OverseasReasonRow.category_key == "sal"))}
+    assert stored == {"y": {"담당자": "Lee"}, "m": {}}
+
+    state = get_overseas_state(yyyymm=YM, db=db)
+    mine = [r for r in state.reason if r.lab_code == lab_code and r.yyyymm == YM and r.category_key == "sal" and r.block == "y"]
+    assert mine and all(r.extra == {"담당자": "Lee"} for r in mine)
+
+    y.extra = {"담당자": "Park"}
+    save_reason_rows(body=ReasonRowsIn(rows=[y]), db=db)
+    assert db.scalar(select(OverseasReasonRow.extra).where(
+        OverseasReasonRow.lab_code == lab_code, OverseasReasonRow.yyyymm == YM, OverseasReasonRow.category_key == "sal",
+        OverseasReasonRow.block == "y").execution_options(populate_existing=True)) == {"담당자": "Park"}

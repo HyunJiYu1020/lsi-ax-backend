@@ -14,6 +14,7 @@ from app.shared.endpoints.chat import (
     _is_write_tool,
     _screen_write_hint,
     _stage_block_hint,
+    _stage_group_row_hint,
     _tool_result_text,
 )
 
@@ -70,3 +71,14 @@ def test_blocked_stage_never_reaches_the_tool():
         "stage_scenario_edit", {"row": "sal", "months": [3], "amounts": [1]}, {**CHUI, "scenario_code": ""}
     ))
     assert is_error and "시나리오" in text
+
+
+def test_subtotal_row_is_stopped_before_the_tool():
+    """'인건비'는 급여 · 상여 · 복리후생을 더한 소계 줄이라 채우지 않고, 어느 항목인지 묻게 돌려보낸다."""
+    text, is_error = asyncio.run(_tool_result_text(
+        "stage_scenario_edit", {"row": "인건비", "months": [3], "amounts": [2000]}, {**CHUI, "scenario_code": "SV01"}
+    ))
+    assert is_error and "급여" in text
+    # 하위 항목이 하나뿐인 소계(외주용역비)는 그 항목을 고치면 되므로 막지 않는다.
+    assert _stage_group_row_hint("stage_scenario_edit", {"row": "외주용역비"}) is None
+    assert _stage_group_row_hint("stage_scenario_edit", {"row": "sal"}) is None

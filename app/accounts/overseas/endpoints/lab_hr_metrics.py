@@ -1,11 +1,8 @@
 """연구소 기준정보의 [임금인상률] · [인력] 토글 — 버전 단위로 읽고 쓴다.
 
-한 테이블(overseas_lab_hr_metrics)을 category로 갈라 쓴다. 버전 하나 = (구분, 연도, 버전코드)가 같은 행 묶음이라
-"버전 목록"을 따로 저장하지 않고 행을 묶어서 만든다. 저장은 버전 통째로 받는다 — 엑셀을 붙여넣으면
-행이 한꺼번에 바뀌므로 칸 단위 PATCH보다 그 편이 화면과 어긋날 일이 적다.
-
-버전코드는 차수 "V01", "V02" … "V99"다(시나리오 SV01과 같은 두 자리 — 글자 순 정렬이 차수 순과 같다). 구분 · 연도마다 따로 세고, 해가 바뀌면 V01부터 다시 센다. 그래서 버전코드
-하나만으로는 버전이 정해지지 않고 경로도 /{category}/{year}/{version_code}로 받는다.
+버전 하나 = (구분, 연도, 버전코드)가 같은 행 묶음이고, 저장은 버전 통째로 받는다(엑셀 붙여넣기 단위).
+버전코드(V01 …)는 구분 · 연도마다 따로 세므로 경로도 /{category}/{year}/{version_code}다.
+조회 조건은 연도뿐이다 — yyyymm은 등록한 편성 기준월을 적어 두는 칸일 뿐이다.
 """
 
 import re
@@ -17,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.accounts.overseas.models import OverseasLabHrMetric
 from app.accounts.overseas.schemas import LabHrMetricRowOut, LabHrMetricVersionIn, LabHrMetricVersionOut
-from app.accounts.overseas.services.labs import current_basis_yyyymm, edit_month, to_yyyymm, ym_label
+from app.accounts.overseas.services.labs import edit_month
 from app.db.session import get_db
 from app.shared.core.enums import CodeGroup, OverseasHrMetricType as HrMetricType
 from app.shared.models.system import CommonCode
@@ -31,8 +28,7 @@ VALUE_COLS = ("prev_year", "plan", "cur_year")
 
 
 def column_total(category: str, values: list[float | None]) -> float | None:
-    """표 맨 아래 "전체" 한 칸. 인력은 사람 수라 더하고, 임금인상률은 비율이라 더하면 뜻이 없어서
-    연구소 단순 평균을 낸다(인원 가중이 아니다 — 인력 표와 버전이 따로 놀아서 짝을 정할 수 없다).
+    """표 맨 아래 "전체" 한 칸. 인력은 합, 임금인상률은 연구소 단순 평균(인력 표와 버전 짝이 없어 가중 못 한다).
     빈칸은 빼고, 값이 하나도 없으면 None."""
     vs = [v for v in values if v is not None]
     if not vs:
@@ -62,8 +58,7 @@ def _check_body(db: Session, body: LabHrMetricVersionIn) -> None:
         raise HTTPException(status_code=400, detail="버전명을 입력하세요.")
     if not body.rows:
         raise HTTPException(status_code=400, detail="행이 하나 이상 있어야 합니다.")
-    # 연구소명은 연구소 목록과 대조하지 않는다(엑셀에 적힌 그대로 저장). 비었거나 한 버전에 두 번
-    # 나오는 것만 막는다 — 같은 이름이 둘이면 어느 줄이 그 연구소 값인지 정해지지 않는다.
+    # 연구소명은 목록과 대조하지 않는다. 비었거나 한 버전에 두 번 나오는 것만 막는다.
     for r in body.rows:
         r.lab_name = r.lab_name.strip()
         if not r.lab_name:
@@ -74,17 +69,6 @@ def _check_body(db: Session, body: LabHrMetricVersionIn) -> None:
     dup = sorted({r.lab_name for r, k in zip(body.rows, keys) if keys.count(k) > 1})
     if dup:
         raise HTTPException(status_code=400, detail=f"같은 연구소가 두 번 들어 있습니다: {', '.join(dup)}")
-
-
-def _check_editable(db: Session, ym: int, verb: str) -> None:
-    """지난 달에 저장된 버전은 고치거나 지울 수 없다 — 그 달 기준정보 조회에 그대로 남아야 한다."""
-    cur = current_basis_yyyymm(db)
-    if ym != cur:
-        raise HTTPException(
-            status_code=400,
-            detail=f"{ym_label(ym)}에 저장된 버전은 {verb} 수 없습니다 — 지금 편성 기준월({ym_label(cur)})에 "
-            f"저장된 버전만 {verb} 수 있습니다. 바꾸려면 [+ 버전추가]로 새 버전을 만드세요.",
-        )
 
 
 def _seq(code: str) -> int:
@@ -106,7 +90,7 @@ def _next_code(db: Session, category: str, year: int) -> str:
     return f"V{n:02d}"
 
 
-def _versions(rows: list[OverseasLabHrMetric], current: int) -> list[LabHrMetricVersionOut]:
+def _versions(rows: list[OverseasLabHrMetric]) -> list[LabHrMetricVersionOut]:
     by_key: dict[tuple[int, str], list[OverseasLabHrMetric]] = defaultdict(list)
     for r in rows:
         by_key[(r.year, r.version_code)].append(r)
@@ -119,7 +103,7 @@ def _versions(rows: list[OverseasLabHrMetric], current: int) -> list[LabHrMetric
         out.append(
             LabHrMetricVersionOut(
                 category=rs[0].category, year=rs[0].year, yyyymm=rs[0].yyyymm, month=rs[0].yyyymm % 100,
-                editable=rs[0].yyyymm == current,
+                editable=True,
                 version_code=code, version_name=rs[0].version_name,
                 created_at=first.created_at, updated_at=last.updated_at,
                 rows=[
@@ -132,8 +116,8 @@ def _versions(rows: list[OverseasLabHrMetric], current: int) -> list[LabHrMetric
                 total={c: column_total(rs[0].category, [v[c] for v in vals]) for c in VALUE_COLS},
             )
         )
-    # 최근 버전이 위로 — 연도 → 차수 순(V10이 V2보다 뒤에 오게 숫자로 비교한다).
-    out.sort(key=lambda v: (v.year, _seq(v.version_code)), reverse=True)
+    # 가장 최근에 등록한 버전이 맨 앞 — 화면은 맨 앞 버전을 열어 둔다.
+    out.sort(key=lambda v: (v.created_at, _seq(v.version_code)), reverse=True)
     return out
 
 
@@ -145,24 +129,19 @@ def _where(category: str, year: int, version_code: str):
     )
 
 
-def _read(db: Session, category: str, year: int | None = None, version_code: str | None = None) -> list[LabHrMetricVersionOut]:
-    stmt = select(OverseasLabHrMetric).where(OverseasLabHrMetric.category == category)
-    if version_code is not None and year is not None:
-        stmt = stmt.where(*_where(category, year, version_code))
-    return _versions(list(db.scalars(stmt)), current_basis_yyyymm(db))
+def _read(db: Session, category: str, year: int, version_code: str | None = None) -> list[LabHrMetricVersionOut]:
+    stmt = select(OverseasLabHrMetric).where(OverseasLabHrMetric.category == category, OverseasLabHrMetric.year == year)
+    if version_code is not None:
+        stmt = stmt.where(OverseasLabHrMetric.version_code == version_code)
+    return _versions(list(db.scalars(stmt)))
 
 
 @router.get("/overseas/lab-hr-metrics", response_model=list[LabHrMetricVersionOut])
-def list_lab_hr_metrics(
-    category: str, as_of: int | None = None, db: Session = Depends(get_db)
-) -> list[LabHrMetricVersionOut]:
-    """구분(wage_rate | headcount)의 버전 목록 — 최근 버전이 앞이고, 각 버전에 연구소별 행이 붙는다.
-
-    as_of(YYYYMM)를 주면 그 달까지 저장된 버전만 준다 — 기준정보 화면의 년/월 필터로 "그 달에
-    있던 버전"을 본다. 지금 편성 기준월에 저장된 버전만 editable=true다."""
+def list_lab_hr_metrics(category: str, year: int, db: Session = Depends(get_db)) -> list[LabHrMetricVersionOut]:
+    """구분(wage_rate | headcount) · 연도의 버전 목록 — 가장 최근에 등록한 버전이 앞이고, 각 버전에
+    연구소별 행이 붙는다. 월은 받지 않는다(그 해 버전은 어느 달에 봐도 같다)."""
     _check_category(db, category)
-    ym = to_yyyymm(as_of)
-    return [v for v in _read(db, category) if ym is None or v.yyyymm <= ym]
+    return _read(db, category, year)
 
 
 @router.post("/overseas/lab-hr-metrics", response_model=LabHrMetricVersionOut)
@@ -200,7 +179,6 @@ def save_lab_hr_metric_version(
     }
     if not existing:
         raise HTTPException(status_code=404, detail=f"없는 버전입니다: {year} {version_code}")
-    _check_editable(db, next(iter(existing.values())).yyyymm, "고칠")
     keep = {r.lab_name.casefold() for r in body.rows}
     for key, row in existing.items():
         if key not in keep:
@@ -235,11 +213,7 @@ def save_lab_hr_metric_version(
 
 @router.delete("/overseas/lab-hr-metrics/{category}/{year}/{version_code}")
 def delete_lab_hr_metric_version(category: str, year: int, version_code: str, db: Session = Depends(get_db)) -> dict[str, str]:
-    """지금 편성 기준월에 저장된 버전만 지울 수 있다 — 지난 달 버전은 그 달 조회에 남아 있어야 한다."""
-    ym = db.scalar(select(OverseasLabHrMetric.yyyymm).where(*_where(category, year, version_code)).limit(1))
-    if ym is None:
-        raise HTTPException(status_code=404, detail=f"없는 버전입니다: {year} {version_code}")
-    _check_editable(db, ym, "지울")
+    """버전 하나를 통째로 지운다."""
     res = db.execute(delete(OverseasLabHrMetric).where(*_where(category, year, version_code)))
     if not res.rowcount:
         raise HTTPException(status_code=404, detail=f"없는 버전입니다: {year} {version_code}")

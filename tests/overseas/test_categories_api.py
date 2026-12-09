@@ -194,6 +194,23 @@ def test_period_agg_is_saved_and_used(db):
     assert "sal" not in cost_groups.PERIOD_AVG
 
 
+def test_new_account_without_code_gets_an_abbreviation(db):
+    """코드를 비워 보내면 Cost Element로 약자를 만든다 — 기존 코드와 겹치면 숫자를 붙인다."""
+    R = _rows(db)
+    new = lambda name, desc: CategoryEditIn(code="", name=name, description=desc, parent_code="gen",
+                                            sort_order=R["tel"].sort_order + 1, is_new=True)
+    out = save_categories([new("클라우드 이용료", "Cloud Fee"), new("IT 지원", "IT Support Expense"),
+                           new("통신 장비", "Telecommunication Exp"), new("통신 장비2", "Telecommunication Gear"),
+                           new("클라우드 요금", "Cloud Fees"), new("교육 장비", "Education")], db=db)
+    by = {r.name: r.code for r in out}
+    assert by["클라우드 이용료"] == "cf"
+    assert by["IT 지원"] == "is"
+    assert by["통신 장비"] == "telec"
+    assert by["통신 장비2"] == "tg"
+    assert by["클라우드 요금"] == "cf2"  # 같은 저장에 들어온 cf와 겹친다
+    assert by["교육 장비"] == "educa"
+
+
 def test_new_account_takes_its_period_agg(db):
     R = _rows(db)
     body = [CategoryEditIn(code="cloudx", name="클라우드 사용료", description="Cloud Fee X", parent_code="itx",

@@ -47,3 +47,22 @@ def test_flag_marks_test_part_only(db):
     if "SARC:TEST" not in now:
         pytest.skip("TEST 파트가 없는 DB")
     assert now["SARC:TEST"].added and not now["SARC:CPU"].added and not now["SARC:TOTAL"].added
+
+
+def test_deleted_part_stays_deleted_when_lab_is_edited(db):
+    """지운 파트는 연구소 이름 · 통화를 고쳐도 되살아나지 않는다 — 되살아나면 목록 · 업로드 양식에 다시 선다."""
+    ym = edit_month(db)
+    now = _sarc(db, ym)
+    if not now:
+        pytest.skip("SARC가 없는 DB")
+    first = next(iter(now.values()))
+    upsert_lab(LabIn(lab_code="SARC", name=first.lab_name, currency=first.currency,
+                     new_parts=[NewPartIn(name="ZZ지울파트")]), db=db)
+    gone = next(v.pk for v in lab_views(db, ym) if v.lab_code == "SARC" and v.part_name == "ZZ지울파트")
+    delete_lab_part(gone, db=db)
+
+    upsert_lab(LabIn(lab_code="SARC", name="SARC 이름바꿈", currency=first.currency), db=db)
+
+    after = _sarc(db, ym)
+    assert gone not in after, "이름만 바꿨는데 지운 파트가 되살아났다"
+    assert all(r.lab_name == "SARC 이름바꿈" for r in after.values())

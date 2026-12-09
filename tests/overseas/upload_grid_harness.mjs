@@ -147,6 +147,20 @@ try {
   await page.waitForTimeout(1500);
   // 1단계(취합) · 비용 시트 · 대상 연구소를 세워 둔다. 파일명으로도 연구소가 잡히지만(SIRC),
   // 그 판정 자체는 js_upload_harness 쪽에서 보므로 여기서는 화면 상태를 분명히 해 둔다.
+  // 파일 이름의 버전(M2611 = 26.11 속보)을 고른다 — 사람도 그 달 버전을 골라 놓고 올린다. 화면은 가장 늦게 연
+  // 버전으로 뜨는데, 개발 DB에 다음 달 버전이 열려 있으면 파일보다 뒤 버전이라 업로드가 거절된다.
+  const fm = path.basename(FILE).match(/M(\d{2})(\d{2})/);
+  if (fm) {
+    const picked = await page.evaluate(([y, m]) => {
+      const v = verPickTo(y, 'forecast', m);
+      if (!v || v.m !== m) return null;
+      verSelect(v.id);
+      return v.id;
+    }, [2000 + Number(fm[1]), Number(fm[2])]);
+    if (!picked) throw new Error('파일 이름의 버전(' + fm[0] + ')이 버전 목록에 없다');
+    await page.waitForLoadState('networkidle');
+    await page.waitForTimeout(1500);
+  }
   await page.evaluate((lab) => { S.ov.step = 0; S.ov.sheet = 'cost'; S.ov.lab = lab; render(); }, LAB);
   await page.waitForTimeout(800);
 

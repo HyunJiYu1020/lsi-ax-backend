@@ -42,6 +42,20 @@ try {
     const ok = await page.evaluate(() => typeof OV_EL !== 'undefined' && OV_EL.length > 5 && OV_EL.every((e) => OV_ELK[e.k]) && OV_EL.every((e) => !e.calc || e.calc.every((k) => OV_ELK[k])));
     if (ok) break; await page.waitForTimeout(500); } };
   await ready();
+  // 26.11 속보를 고른다 — 연구소 값이 올라와 있는 버전이라 시나리오 표가 연구소마다 선다. 화면은 가장 늦게 연 버전으로
+  // 뜨는데, 막 연 버전은 값이 비어 있어 시나리오 표가 그려지지 않는다(그건 이 테스트가 보려는 게 아니다).
+  const pick = async () => {
+    const id = await page.evaluate(() => {
+      const v = verPickTo(2026, 'forecast', 11);
+      if (!v || v.m !== 11) return null;
+      if (S.vers.sel !== v.id) { verSelect(v.id); save(); }
+      return v.id;
+    });
+    if (!id) throw new Error('26.11 속보 버전이 버전 목록에 없다');
+    await page.waitForLoadState('networkidle');
+    await ready();
+  };
+  await pick();
   ({ ym, ver } = await page.evaluate(() => ({ ym: ovYyyymmApi('cur'), ver: ovVerApi('cur') })));
   // 1) 업로드처럼 A 연구소(SARC CPU) 원본에 행을 넣는다 — 1월 7 K$(저장은 $라 7000), 나머지 달은 빈칸.
   //    화면을 다시 띄워 서버에서 새로 읽게 한다(업로드한 뒤 화면을 다시 여는 것과 같다).
@@ -51,6 +65,7 @@ try {
   out.put = put.status;
   await page.reload({ waitUntil: 'networkidle', timeout: 30000 });
   await ready();
+  await pick();   // 다시 띄우면 가장 늦게 연 버전으로 돌아갈 수 있다
   // 원본 표(시나리오 칩 '원본')를 본다 — 추가 행은 원본에 있다.
   const go = async (lab, part) => { await page.evaluate(([l, p]) => { S.ov.step = 0; S.ov.lab = l; if (p) S.ov.part = p; OV_SC.sel = ''; render(); }, [lab, part]); await page.waitForTimeout(2500); };
   const rowsOf = () => page.evaluate((nm) => [...document.querySelectorAll('table.ovt tbody tr')]

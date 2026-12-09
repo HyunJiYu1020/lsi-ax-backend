@@ -1,7 +1,5 @@
 """해외연구소 증감분석 화면의 HTTP 엔드포인트 — 파라미터 검증 → services 호출 → 응답.
-
-계산·판정은 app/accounts/overseas/services/variance.py에 있다. 여기 남은 건 라우트 핸들러
-14개뿐이다 — 다른 화면(집계·결산)이 이 모듈의 내부 이름을 꺼내 쓰던 걸 끊기 위해 갈랐다.
+계산·판정은 services/variance.py에 있다.
 """
 
 from datetime import datetime, timezone
@@ -129,18 +127,10 @@ def get_variance_basis(
     plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> VarianceBasisResult:
-    """증감분석 화면의 비교 기준 세 칸이 "실제로 무엇과 비교하는지".
-
-    화면이 직접 계산하지 않고 서버에 묻는 이유: 직전 버전이 무엇인지는 DB에 어떤 버전이 열려
-    있고 어디에 데이터가 들어왔는지에 달려 있다. 브라우저가 "기준월 - 1"로 추측하면 1월(연도 넘어감)
-    과 데이터가 비어 있는 달에서 틀린 라벨을 보여준다.
-
-    plan_version_code는 이 파일의 증감분석 엔드포인트 전부에서 같은 뜻이다: 속보 · 실적이면 "경영계획
-    대비"에 쓸 차수, version_type=plan이면 **지금 보고 있는 차수**(그때 경영계획 자리는 그 이전 차수다).
-    안 주면 ★ 기본 차수.
+    """증감분석 화면의 비교 기준 세 칸이 실제로 무엇과 비교하는지 — 직전 버전은 DB 상태에 달려 있어 서버가 정한다.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
-    지금 보는 차수다. 안 주면 ★ 기본 차수."""
+    지금 보는 차수다(그때 경영계획 자리는 그 이전 차수). 안 주면 ★ 기본 차수."""
     check_version_type_with_plan(version_type)
     return resolve_bases(db, basis_yyyymm(db, yyyymm), version_type, plan_version_code)
 
@@ -156,12 +146,8 @@ def get_variance(
     stage: str = "",
     db: Session = Depends(get_db),
 ) -> VarianceResult:
-    """계정별 증감분석 표 — 화면이 보여주는 것과 같은 값. 챗봇이 "SARC 인건비 왜 늘었어?"에 답할 때
-    쓰는 근거 데이터이기도 하다.
-
-    왜 챗봇이 list_cost_entries로 직접 계산하면 안 되는가: 그 값에는 환율이 움직여서 변한 몫이 섞여
-    있다. 두 버전의 금액을 각자의 환율로 환산해 빼면 "실제로 비용이 늘어난 몫"과 "환율 때문에 늘어난
-    몫"이 뭉개져서, 사용자가 보는 표와 다른 답이 나온다. 이 엔드포인트는 그 둘을 갈라서 준다.
+    """계정별 증감분석 표(한 기간) — 화면과 같은 값. 환차와 환차外를 갈라 준다
+    (금액을 직접 빼면 환율로 변한 몫이 섞인다).
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
@@ -182,14 +168,7 @@ def get_variance_table(
     stage: str = "",
     db: Session = Depends(get_db),
 ) -> VarianceTable:
-    """증감분석 화면 표 전체 — 17기간(월 12 + 분기 4 + 연간) × 계정 전부를 한 번에.
-
-    (수식 백엔드 단일화). 화면은 이 표를 그리기만 한다.
-    기간을 하나씩 받는 `/overseas/variance`는 그대로 둔다 — 챗봇이 "SARC 인건비 왜 늘었어?"에
-    답할 때는 기간 하나만 필요하고, 17기간을 다 계산해 보낼 이유가 없다.
-
-    둘은 같은 함수(`variance_cells`)를 쓴다 — 쓰기 규칙이 두 벌이 되면 화면과 챗봇이 다른 숫자를
-    말하게 된다.
+    """증감분석 화면 표 전체 — 17기간 × 계정 전부. 한 기간용 `/overseas/variance`와 같은 함수(`variance_cells`)를 쓴다.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
@@ -209,13 +188,8 @@ def get_variance_labs(
     stage: str = "",
     db: Session = Depends(get_db),
 ) -> VarianceLabsResult:
-    """증감분석 **연구소별 요약** 표 — 17기간 × 연구소를 한 번에.
-
-    계정별 표(`/overseas/variance-table`)와 축이 반대인 짝이다. 두 표가 같은 화면에 같이 떠 있어서,
-    한쪽만 서버가 계산하면 같은 자리에서 다른 숫자가 나온다.
-
-    lab_scope를 받지 않는다: 이 표는 **연구소가 행**이라 전부 필요하다(한 곳만 보려면 그 줄을
-        고르면 된다). 전체 합계는 맨 윗줄(is_total)로 같이 내려간다.
+    """증감분석 연구소별 요약 표 — 17기간 × 연구소(계정별 표와 축이 반대인 짝). 연구소가 행이라
+    lab_scope를 받지 않고, 전체 합계는 맨 윗줄(is_total)로 같이 내려간다.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
@@ -237,8 +211,7 @@ def get_variance_sim(
 ) -> VarianceSimResult:
     """분석 › 증감분석 › **시뮬레이션** — 버전 두 개(A · B)를 직접 골라 A − B를 본다.
 
-    증감분석과 달리 비교 기준(전실행 · 전년 · 경영계획)을 풀지 않는다. 결산 작업용 버전 선택과
-    무관한 자유 비교라서다. 계산은 증감분석과 같은 함수다(services/variance_sim.py).
+    비교 기준을 풀지 않는 자유 비교다. 계산은 증감분석과 같은 함수다.
     version_type: forecast | actual | plan. a_yyyymm · b_yyyymm은 그 버전의 편성 기준연월(YYYYMM)이고,
     경영계획은 달이 없어 연도 자리만 쓴다(YYYY01) — 대신 차수(a_version_code · b_version_code)가 필요하다.
     labs = 연구소별 요약(전체 + 연구소), periods · extras = lab_scope의 계정별 상세."""
@@ -262,12 +235,8 @@ def list_variance_reasons(
 ) -> list[VarianceReasonOut]:
     """그 화면 조합(비교 기준 · 기간 · 연구소)의 사유 전부 + 지금 증감액.
 
-    current_diff를 같이 내려주는 이유: 화면이 "저장 시점 ▲12억 → 지금 ▲19억"처럼 두 값을 나란히
-    보여줘야 담당자가 무엇을 다시 봐야 하는지 안다. needs_recheck 플래그만으로는 얼마나 바뀐 건지
-    알 수 없다.
-
-    all_labs=true면 lab_scope와 상관없이 그 조합의 모든 연구소 사유를 한 번에 준다(연구소별 요약 표가 쓴다).
-    이때 current_diff는 비운다 — 연구소마다 증감 계산을 돌리면 연구소 수만큼 느려진다.
+    current_diff는 저장 시점 증감액과 나란히 보여 얼마나 바뀌었는지 알리려고 준다.
+    all_labs=true면 모든 연구소 사유를 한 번에 주고 current_diff는 비운다(연구소마다 계산하면 느리다).
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수.
@@ -347,8 +316,7 @@ def upsert_variance_reason(body: VarianceReasonIn, db: Session = Depends(get_db)
         current_diff = pair[0] if pair else None
 
     if body.commit and body.reason_text is not None:
-        # [저장]을 누른 순간을 기준점으로 다시 잡는다 — 재확인 딱지는 여기서 지워지고, 다음 업로드로
-        # 금액이 또 바뀌면 그때 다시 켜진다.
+        # [저장] 시점을 기준점으로 다시 잡는다 — 재확인 표시는 지워지고 금액이 또 바뀌면 다시 켜진다.
         row.saved_diff = current_diff
         row.saved_at = datetime.now(timezone.utc)
         row.needs_recheck = False
@@ -360,13 +328,8 @@ def upsert_variance_reason(body: VarianceReasonIn, db: Session = Depends(get_db)
     return reason_out(row, current_diff)
 
 
-# 담당자가 AI 초안을 실제로 어떻게 고쳐 썼는지 몇 건 뽑아 다음 초안의 예시로 넘긴다(AI-18 수정 반영).
-# 말로 등록하는 지침(guidelines)과 하는 일이 다르다 — 지침은 "환율 변동폭을 넣어라"처럼 담당자가
-# 의식해서 말할 수 있는 것이고, 이건 "매번 같은 식으로 고치지만 말로 적어 본 적은 없는" 말투·생략
-# 습관을 전한다. 둘 다 넘기는 이유가 그것이다.
-#
-# 초안과 확정 문장이 같은 건(담당자가 그대로 쓴 것)은 제외한다 — 고친 게 없으면 배울 것도 없고,
-# 예시 자리를 차지해서 실제로 고친 사례가 밀려난다.
+# 담당자가 AI 초안을 고쳐 쓴 사례 몇 건을 다음 초안의 예시로 넘긴다 — 지침(guidelines)으로 적지 않는
+# 말투·생략 습관을 전한다. 초안 그대로 쓴 건은 배울 게 없어 뺀다.
 PAST_EDIT_LIMIT = 5
 
 
@@ -391,14 +354,9 @@ def past_draft_edits(db: Session, account_key: str, limit: int = PAST_EDIT_LIMIT
 async def make_variance_reason_draft(
     body: VarianceReasonDraftIn, db: Session = Depends(get_db)
 ) -> VarianceReasonDraftResult:
-    """회신 원문 → 번역 + 보고용 사유 초안. 확정 사유(reason_text)는 건드리지 않는다 — 초안은
-    담당자가 고쳐 쓰는 출발점이고, 저장은 [저장]을 눌렀을 때만 일어난다.
-
-    번역은 캐시(text_translations)를 쓰고 초안은 캐시하지 않는다 — 같은 원문이라도
-    증감액이 달라지면 초안 문장이 달라져야 한다(재업로드가 바로 그 경우다).
-
-    실패해도 200으로 돌려주고 error에 이유를 담는다. 여기서 4xx/5xx를 던지면 사유 칸 하나 때문에
-    화면이 통째로 에러로 바뀐다 — 번역이 안 되면 원문으로 그려지는 게 맞다.
+    """회신 원문 → 번역 + 보고용 사유 초안. 확정 사유(reason_text)는 건드리지 않는다.
+    번역은 캐시하고 초안은 캐시하지 않는다(증감액이 바뀌면 초안도 달라져야 한다).
+    실패해도 200으로 돌려주고 error에 이유를 담는다 — 사유 칸 하나로 화면이 에러가 되면 안 된다.
 
     경영계획 칸은 version_type=plan + version_code(차수)로 가리킨다(PUT /overseas/variance-reasons와 같은 자리)."""
     check_version_type_with_plan(body.version_type)
@@ -417,8 +375,7 @@ async def make_variance_reason_draft(
     cached = db.scalar(
         select(TextTranslation).where(TextTranslation.source_hash == source_hash(source))
     )
-    # 다른 지침으로 만들어진 캐시는 쓰지 않는다 — /overseas/reason-translate와 같은 규칙이어야
-    # 두 경로가 같은 원문에 서로 다른 번역을 보여주지 않는다.
+    # 다른 지침으로 만들어진 캐시는 쓰지 않는다(/overseas/reason-translate와 같은 규칙).
     fresh_enough = bool(cached and cached.ko_text and cached.guide_hash == gh)
     source_ko = cached.ko_text if fresh_enough else ""
     error = ""
@@ -431,8 +388,7 @@ async def make_variance_reason_draft(
             if source_ko and not fresh_enough:
                 cache_translation(db, source, source_ko, engine, gh)
 
-    # 초안에 붙일 증감액·증감률은 서버가 그 칸(기준 · 비교 기준 · 기간 · 연구소 · 계정)으로 계산한다 —
-    # 증감분석 표 · 사유 재확인 판정과 같은 함수(diff_by_category)라 셋이 어긋나지 않는다. 증감을 낼 수 없는 조합(비교 기준 미존재)이면 숫자 없이 쓴다.
+    # 초안의 증감액·증감률은 증감분석 표와 같은 함수(diff_by_category)로 계산한다. 비교 기준이 없으면 숫자 없이 쓴다.
     diff, diff_pct = diff_by_category(db, body, None).get(body.category_key, (None, None))
 
     ai_draft = ""
@@ -480,8 +436,7 @@ def check_variance_reasons(
 ) -> VarianceReasonCheck:
     """확정 직전 경고 — 증감률이 기준치를 넘었는데 사유가 비었거나 재확인이 필요한 칸.
 
-    판정은 services가 한다 — 집계 화면의 확정 사전점검도 같은 함수를 부른다.
-    두 군데서 따로 세면 같은 상황에서 다른 건수를 보여준다.
+    집계 화면의 확정 사전점검과 같은 함수로 판정한다.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수. 경영계획 화면은 version_code(차수)로 줘도 같다."""
@@ -507,8 +462,7 @@ def list_variance_drivers(
 ) -> list[VarianceDriverOut]:
     """이 버전에 붙은 증감 동인 표들. with_values=True면 계산 결과(기준·당월·증감)까지 채워 준다.
 
-    값을 저장하지 않고 매번 계산하는 이유: 연구소가 파일을 다시 올리면 동인 금액도 따라 바뀌어야
-    한다. 저장해 두면 원본이 바뀐 뒤에도 옛 숫자가 그대로 남아 틀린 표가 된다.
+    값은 저장하지 않고 매번 계산한다 — 재업로드에 따라 바뀌어야 한다.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
@@ -533,9 +487,7 @@ def list_variance_drivers(
 @router.put("/overseas/variance-drivers", response_model=VarianceDriverOut)
 def upsert_variance_driver(body: VarianceDriverIn, db: Session = Depends(get_db)) -> VarianceDriverOut:
     """동인 표를 붙이거나 "다음 버전에도?" 답을 반영한다(carry_over).
-
-    carry_over를 끌 때 이전 버전 행을 고치지 않는 이유: 이 버전에 붙인 표의 설정만 바꾼다. 지난달
-    보고에 들어간 표를 지금 결정으로 되돌리면 이미 확정한 자료가 달라진다."""
+    이 버전의 설정만 바꾸고 이전 버전 행은 고치지 않는다 — 이미 보고한 자료가 달라지면 안 된다."""
     check_version_type_with_plan(body.version_type)
     factors = check_factors(body.factors)
     if not body.driver_key or not body.title:
@@ -606,16 +558,14 @@ def get_actual_stage(yyyymm: int, db: Session = Depends(get_db)) -> ActualStageO
 def update_actual_stage(body: ActualStageIn, db: Session = Depends(get_db)) -> ActualStageOut:
     """[1차 고정] 토글과 실적결산 1차 완료 표시.
 
-    versions.status는 건드리지 않는다 — 1차 고정은 버전 확정과 다른 층의 결정이다(2차 작업이
-    남아 있으므로 버전은 작성중 그대로여야 한다)."""
+    versions.status는 건드리지 않는다 — 2차 작업이 남아 버전은 작성중 그대로여야 한다."""
     check_yyyymm(body.yyyymm)
     row = stage_row(db, body.yyyymm)
     if row is None:
         row = CloseAccountStage(account_key=ACCOUNT_KEY, yyyymm=body.yyyymm)
         db.add(row)
     if body.close_first_done is not None:
-        # API 이름(close_first_done)은 그대로 두고 저장만 mapping_done으로 간다 — 프런트·챗봇
-        # 계약을 바꾸지 않으려는 것이다.
+        # API 이름은 close_first_done, 저장 컬럼은 mapping_done이다.
         row.mapping_done = body.close_first_done
         row.first_done_at = datetime.now(timezone.utc) if body.close_first_done else None
     if body.first_locked is not None:
@@ -634,14 +584,8 @@ def get_actual_first(
     plan_version_code: str | None = None,
     db: Session = Depends(get_db),
 ) -> ActualFirstResult:
-    """1차(ERP 약식) 분석 표 — 연구소 총액만. 계정 상세도 외주용역도 없다(ERP가 그것까지 주지 않는다).
-
-    환산 사슬이 1차의 핵심이다: ERP가 준 현지통화 총액을 현지/$ 환율로 $로, 원/$ 환율로 원화로
-    바꾼다. 그 두 단계가 환차를 현지→$ / $→원으로 가르는 자리이기도 하다 — USD 연구소는 첫 단계가
-    없어 fx_local이 0이다.
-
-    비교 기준 금액은 2차와 같은 데이터(cost_entries)에서 가져온다 — 1차 값을 비교할 상대는 직전
-    버전의 PL이고, 그쪽에는 1차라는 개념이 없다.
+    """1차(ERP 약식) 분석 표 — 연구소 총액만. 현지통화 → $ → 원화로 환산하며 환차를 현지→$ / $→원으로
+    가른다(USD 연구소는 fx_local 0). 비교 기준은 직전 버전의 PL(cost_entries)이다.
 
     plan_version_code: '경영계획 대비'에 쓸 차수(이 엔드포인트는 실적만 본다 — 경영계획 화면에서는 같은 이름이
     지금 보는 차수를 뜻한다). 안 주면 ★ 기본 차수."""
@@ -680,13 +624,11 @@ def get_actual_first(
 
         local = float(row.local_amount) if row else 0.0
         usd_from_source = bool(row and row.usd_amount is not None)
-        # 저장된 금액은 현지통화 "그 통화의 1단위"(ILS 1 등)이고, 비용 데이터도 $ 1단위라 환산만
-        # 하면 그대로 맞는다.
+        # 저장 금액은 현지통화 1단위, 비용 데이터는 $ 1단위라 환산만 하면 맞는다.
         k_cur = to_dollar(local, lrc) if lc else local
         k_base = to_dollar(local, lrb) if lc else k_cur
         if usd_from_source:
-            # ERP가 $ 환산액을 같이 줬으면 그 값을 이긴다(환율로 다시 계산하면 ERP 보고서와 어긋난다).
-            # 그때는 현지→$ 단계를 ERP가 이미 밟은 것이므로 환차 현지→$를 가를 근거가 없다.
+            # ERP가 준 $ 환산액이 이긴다 — 그때는 현지→$ 환차를 가를 근거가 없다.
             k_cur = k_base = float(row.usd_amount)
         krw = k_cur * rc
 
@@ -700,11 +642,11 @@ def get_actual_first(
         base_krw = base_k * rb
 
         # 세 칸의 합이 반드시 증감(krw - base_krw)과 같아야 한다 — 환차를 가른 뒤 남는 몫이 환차外다.
-        # $→원을 먼저 뗀다(2차 분석 fx_amounts · v3 목업과 같은 순서):
+        # $→원을 먼저 뗀다(2차 분석 fx_amounts와 같은 순서):
         #   $→원   = 당월 현지환율로 본 $ × (당월 원/$ − 비교 원/$)
         #   현지→$ = (당월 현지환율로 본 $ − 비교 현지환율로 본 $) × 비교 원/$
         #   환차外  = 비교 환율로 환산한 금액 − 비교 기준 금액
-        # 화면 환차外(fx_outside_usd_basis) = 증감 − $→원 = 현지→$ + 환차外(현지→$ 환차 포함)
+        # 화면 환차外 ($→원화 기준)(fx_outside_usd_basis) = 증감 − $→원 = 현지→$ + 환차外
         fx_usd = k_cur * (rc - rb)
         fx_local = (k_cur - k_base) * rb
         fx_outside = k_base * rb - base_krw
@@ -792,9 +734,7 @@ def upsert_actual_first(body: ActualFirstIn, db: Session = Depends(get_db)) -> A
 def get_actual_stage_shift(yyyymm: int, db: Session = Depends(get_db)) -> ActualStageShiftResult:
     """2차 화면 맨 위의 "1차 → 2차 변동".
 
-    1차는 ERP 약식이고 2차는 PL이라 금액이 달라지는 게 정상이다. 그 차이를 2차 화면에서 먼저
-    보여주지 않으면, 1차로 이미 보고한 숫자와 2차 숫자가 왜 다른지 설명할 수 없다. 1차 사유도 같이
-    붙여 준다 — 1차에 "채용 지연"이라고 썼는데 2차에서 금액이 또 움직였으면 그걸 같이 봐야 한다."""
+    1차로 이미 보고한 숫자와 2차 숫자의 차이를 설명하려고 먼저 보여 준다. 1차 사유도 같이 붙인다."""
     check_yyyymm(yyyymm)
     year, month = ym_year(yyyymm), ym_month(yyyymm)
     labs = active_labs(db, yyyymm)

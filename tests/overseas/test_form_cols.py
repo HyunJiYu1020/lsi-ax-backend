@@ -90,3 +90,96 @@ def test_rename_to_same_name_is_fine(db):
     out = create_form_col(FormColIn(label="이열"), db=db)
     cid = next(c.id for c in out if c.label == "이열")
     assert "이열" in [c.label for c in rename_form_col(cid, FormColIn(label="이열"), db=db)]
+
+
+# ---------- 시트별 목록(cost · rsn · outs) ----------
+
+
+def _sheet_labels(db, sheet):
+    return [c.label for c in list_form_cols(yyyymm=None, sheet=sheet, db=db)]
+
+
+def test_sheets_are_independent(db):
+    create_form_col(FormColIn(label="담당자"), db=db)
+    out = create_form_col(FormColIn(label="담당자", sheet="rsn"), db=db)  # 다른 시트면 같은 이름도 된다
+    assert all(c.sheet == "rsn" for c in out)
+    create_form_col(FormColIn(label="계약번호", sheet="outs"), db=db)
+    assert "계약번호" not in _sheet_labels(db, "cost") and "계약번호" not in _sheet_labels(db, "rsn")
+    assert "계약번호" in _sheet_labels(db, "outs")
+    assert _sheet_labels(db, "cost").count("담당자") == 1 and _sheet_labels(db, "rsn").count("담당자") == 1
+    # 기본값은 비용 시트 — 예전 호출 그대로
+    assert list_form_cols(yyyymm=None, db=db) == list_form_cols(yyyymm=None, sheet="cost", db=db)
+    every = list_form_cols(yyyymm=None, sheet="all", db=db)
+    assert {(c.sheet, c.label) for c in every} >= {("cost", "담당자"), ("rsn", "담당자"), ("outs", "계약번호")}
+
+
+def test_duplicate_checked_within_sheet(db):
+    create_form_col(FormColIn(label="담당자", sheet="rsn"), db=db)
+    with pytest.raises(HTTPException):
+        create_form_col(FormColIn(label="담당 자", sheet="rsn"), db=db)
+
+
+def test_sort_order_counts_per_sheet(db):
+    first = create_form_col(FormColIn(label="첫열", sheet="outs"), db=db)
+    own = [c for c in first if c.label == "첫열"][0]
+    assert own.sort_order == max(c.sort_order for c in first)
+    create_form_col(FormColIn(label="비용열"), db=db)
+    second = create_form_col(FormColIn(label="둘째열", sheet="outs"), db=db)
+    assert [c.label for c in second][-2:] == ["첫열", "둘째열"]
+    assert {c.sheet for c in second} == {"outs"}
+
+
+@pytest.mark.parametrize("bad", ["구분", "Cost Element", "계정코드", "PLAN", "Difference", "vs PLAN", "VS 전기", "M2609A",
+                                 "m2608a", "연간", "당월", "비고"])
+def test_rsn_reserved(db, bad):
+    with pytest.raises(HTTPException):
+        create_form_col(FormColIn(label=bad, sheet="rsn"), db=db)
+
+
+@pytest.mark.parametrize("bad", ["Category", "Project name", "Project", "과제", "Name of Company/Institution", "Company",
+                                 "업체", "기관", "Description", "Purpose", "Description / Purpose", "Jan", "dec", "1월",
+                                 "12월", "1Q", "Q4", "연간", "합계", "Total", "FY", "YTD"])
+def test_outs_reserved(db, bad):
+    with pytest.raises(HTTPException):
+        create_form_col(FormColIn(label=bad, sheet="outs"), db=db)
+
+
+def test_reserved_is_per_sheet(db):
+    # 비용 시트 고정 머리글이라도 외주용역 시트엔 없는 이름이면 붙일 수 있다(반대도 같다).
+    assert "비고" in _sheet_labels_after(db, "비고", "outs")
+    assert "Category" in _sheet_labels_after(db, "Category", "cost")
+    assert "1월" in _sheet_labels_after(db, "1월", "rsn")
+
+
+def _sheet_labels_after(db, label, sheet):
+    return [c.label for c in create_form_col(FormColIn(label=label, sheet=sheet), db=db)]
+
+
+def test_order_per_sheet(db):
+    create_form_col(FormColIn(label="비용열"), db=db)
+    create_form_col(FormColIn(label="열가", sheet="rsn"), db=db)
+    rsn = create_form_col(FormColIn(label="열나", sheet="rsn"), db=db)
+    ids = [c.id for c in rsn]
+    want = list(reversed(ids))
+    assert [c.id for c in order_form_cols(FormColOrderIn(ids=want, sheet="rsn"), db=db)] == want
+    # 다른 시트 목록으로 순서를 보내면 거절한다
+    with pytest.raises(HTTPException):
+        order_form_cols(FormColOrderIn(ids=want), db=db)
+    cost_ids = [c.id for c in list_form_cols(yyyymm=None, db=db)]
+    with pytest.raises(HTTPException):
+        order_form_cols(FormColOrderIn(ids=cost_ids + ids[:1]), db=db)
+
+
+def test_rename_and_delete_follow_own_sheet(db):
+    create_form_col(FormColIn(label="같은이름"), db=db)
+    out = create_form_col(FormColIn(label="이열", sheet="outs"), db=db)
+    cid = next(c.id for c in out if c.label == "이열")
+    # 비용 시트의 '같은이름'과는 시트가 달라 겹치지 않는다
+    got = rename_form_col(cid, FormColIn(label="같은이름"), db=db)
+    assert {c.sheet for c in got} == {"outs"} and "같은이름" in [c.label for c in got]
+    # 외주용역 시트 고정 머리글로는 못 바꾼다(body.sheet가 기본 cost여도 열의 시트를 따른다)
+    with pytest.raises(HTTPException):
+        rename_form_col(cid, FormColIn(label="Company"), db=db)
+    left = delete_form_col(cid, db=db)
+    assert all(c.sheet == "outs" for c in left) and cid not in [c.id for c in left]
+    assert "같은이름" in _sheet_labels(db, "cost")

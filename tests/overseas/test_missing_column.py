@@ -17,12 +17,12 @@ from app.shared.core import anomaly
 ALL_COLS = [f"m{m}" for m in range(1, 13)] + ["q1", "q2", "q3", "q4", "y"]
 
 
-def detect(vals, cols=None, **over):
+def detect(vals, cols=None, periods=None, **over):
     return anomaly.detect(
         vals=vals, base_vals=None, sums=None, reasons=None,
         rules=anomaly.merged_rules([], over or None),
         group_calc=GROUP_CALC, label_of=category_label, leaves_of=resolve_leaves,
-        cols=cols,
+        cols=cols, periods=periods,
     )
 
 
@@ -93,3 +93,23 @@ def test_기간을_늘려_받은_파일의_2년차_열은_양식_검사에_안_�
 def test_기준을_끄면_알리지_않는다():
     f = detect(FULL, cols=[f"m{m}" for m in range(1, 13)], missing_column={"enabled": False})
     assert of(f, "missing_column") == []
+
+
+def test_빈_시트는_분기_연간_칸까지_전부_빈칸이다():
+    """머리글만 있고 값이 하나도 없는 파일 — 분기·연간 칸을 적은 행이 없어 periods가 빈 채로 온다.
+    열은 파일에 있었으므로(cols) 그 칸도 안 적어 보낸 칸이다."""
+    vals = {"sal": [None] * 12, "bonus": [None] * 12}
+    cell = {x["category_key"]: x["months"] for x in of(detect(vals, cols=ALL_COLS, periods={}), "missing_cell")}
+    assert cell == {"sal": list(range(1, 18)), "bonus": list(range(1, 18))}
+
+
+def test_분기_연간_열이_없는_빈_시트는_월_칸만_빈칸이다():
+    """분기·연간 열이 파일에 없으면 그 칸은 열 누락 한 줄이 맡는다 — 빈칸으로 또 세지 않는다."""
+    f = detect({"sal": [None] * 12}, cols=[f"m{m}" for m in range(1, 13)], periods={})
+    assert of(f, "missing_column")[0]["months"] == [13, 14, 15, 16, 17]
+    assert of(f, "missing_cell")[0]["months"] == list(range(1, 13))
+
+
+def test_열_목록을_모르면_분기_연간_칸을_빈칸으로_세지_않는다():
+    """저장된 값으로 하는 재검사는 분기·연간 열이 파일에 있었는지 모른다."""
+    assert of(detect({"sal": [None] * 12}, cols=None, periods={}), "missing_cell")[0]["months"] == list(range(1, 13))

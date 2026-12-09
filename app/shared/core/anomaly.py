@@ -1,74 +1,24 @@
 """업로드 값의 이상 감지 — 반영 전에 "이거 맞나요?"를 띄우는 판정.
 
-막는 게 아니라 알리는 기능이다(공통 RULE: 반영은 막지 않음). 연구소가 보낸 파일은 그 연구소가
-확정해서 보낸 값이라, 본사가 "이상해 보인다"는 이유로 반영을 거부할 수는 없다 — 대신 반영 전에
-눈에 띄게 해서 담당자가 연구소에 확인하거나 그대로 가져갈지 고르게 한다.
+막는 게 아니라 알리는 기능이다(공통 RULE: 반영은 막지 않음).
 
-기준 4개:
-- jump(급변)          전실행 대비 ±N% **그리고** 변동액 M 이상. 비율만 보면 금액이 작은 항목
-                      (잡비 $1K → $2K = +100%)이 전부 걸려서 경고가 수십 개 뜨고, 그러면 아무도
-                      안 읽는다. 그래서 두 조건을 다 넘을 때만 알린다.
-- sum_mismatch(합계)   파일에 적혀 온 소계·합계 행 ≠ 그 하위 항목 합. 오차 허용값을 두는 건
-                      연구소가 반올림해서 보내는 경우가 흔하기 때문이다.
-- missing_reason(사유) 급변으로 걸린 항목에 증감사유가 비어 있음. 급변 판정에 종속이라, 급변 기준을
-                      바꾸면 이 경고 수도 같이 바뀐다. 표시 자리는 **급변이 찍은 그 칸**이다.
-- unit_suspect(단위)   금액 칸에 단위를 틀려 적은 것으로 보이는 값(절대값이 너무 큼), 또는 전 버전
-                      대비 1000배·1/1000 수준. 다른 계정 화면에도 같은 규칙이 있다(core.js:775).
-                      연구소가 보내는 양식은 K$이고 저장은 $다(업로드가 ×1000). 그래서 K$ 칸에
-                      $ 원본이나 원 단위를 적어 보내면 정확히 1000배로 들어온다 — 그 사고를 반영
-                      전에 잡는 기준이다. 기준값은 $ 단위로 적는다(저장 단위와 같게).
-- missing_cell(빈칸)   연구소가 숫자를 안 적어 보낸 칸(월 1~12 · 1Q~4Q · 연간 전부). **0과 다른
-                      상태다** — 0은 "그 달에 안 썼다"는
-                      보고이고 빈칸은 "아직 안 냈다"다. 그래서 업로드 파싱이 빈칸을 null로 들고 오고
-                      (core.js ovParse) 이 기준이 그 null을 찾는다. 금액 기준이 없다(있고 없고의 문제).
-- period_mismatch(기간) 월 1~12 합 ≠ 파일에 적혀 온 1Q~4Q·연간 칸. 연구소가 월 숫자만 고치고 분기·연간
-                      칸을 안 고쳐 보내는 사고가 흔한데, 그러면 어느 쪽이 맞는지 본사가 알 수 없다.
-                      비용 시트와 외주용역 목록(업체 행)에 같이 적용한다.
-- new_category(전실행에 없던 값)
-                      전실행에 값이 전혀 없던 계정에 값이 올라왔다. jump의 "신규"와 다른 점은 금액
-                      하한이 없다는 것 — 금액이 작아도 쓰기 시작한 계정은 담당자가 알아야 한다.
-                      **"신규 계정"이 아니다**: 계정 매칭은 공통코드(OVERSEAS_CATEGORY, 사용 중)와
-                      하고, 거기 없는 이름으로 온 행이 신규다(화면 ovRowKey · row_alias). 이 기준은
-                      계정은 이미 있고 값이 새로 생긴 경우라, 행 전체가 아니라 연간(합계) 칸에만
-                      표시한다 — 행을 통째로 칠하면 "새 행 39개"처럼 읽힌다.
+- jump(급변): 전실행 대비 ±N% 그리고 변동액 M 이상(비율만 보면 작은 항목이 전부 걸린다).
+- missing_reason: 급변이 찍은 칸에 증감사유가 비어 있음.
+- unit_suspect: 절대값이 너무 크거나 전 버전 대비 1000배·1/1000(K$ 칸에 $ 원본을 적은 사고).
+- missing_cell: 숫자를 안 적은 칸. 0("안 썼다")과 빈칸("아직 안 냈다")은 다르다.
+- new_category: 계정은 있는데 전실행에 값이 없던 경우(신규 계정이 아니다). 연간 칸에만 표시한다.
+- missing_column: 양식의 기간 열이 파일에 아예 없음. 그 열의 칸은 빈칸 검사에서 뺀다.
+- analysis_*: 증감분석 시트 PLAN · 전실행 · 당월 열 ≠ 본사 값. 연간은 12개월 합, 당월은 기준월
+  한 칸과 맞댄다. 비교 기준은 서버가 정한다.
 
-**지적은 칸에 붙인다** — 칸을 짚을 수 있는 지적까지 행으로 그리면 어디를 고쳐야 하는지가
-가려진다(화면은 month도 months도 없는 급변을 행 테두리로 그린다 · core.js ovModFlags). 전실행에
-없던 항목의 급변도 문제는 행이 아니라 값이라, 값이 든 달 칸(months)을 짚는다. missing_reason은
-급변이 찍은 칸에, sum_mismatch는 연간 칸에 붙인다.
-- analysis_plan(증감-경영계획) 증감분석 시트의 PLAN 열 값 ≠ 본사가 들고 있는 경영계획 금액.
-- analysis_prev(증감-전실행) 증감분석 시트의 전실행 열 값 ≠ 본사가 들고 있는 전실행 합계. 연구소가 전월
-                      파일을 보고 옮겨 적는 칸이라, 어긋나면 비교 기준 자체가 다른 것이다.
-- analysis_cur(증감-당월 대조) 증감분석 시트의 당월 열 값 ≠ **같은 파일로 온 비용 시트** 금액. 한 파일
-                      안에서 두 시트가 다른 숫자를 말하는 경우라, 어느 쪽을 저장해도 틀린 보고가 된다.
-
-  위 세 열은 같은 규칙으로 본다: **연간 블록은 12개월 합, 당월 블록은 기준월 한 칸**과 맞대본다.
-  소계·합계 행은 그 행의 하위 계정 합과 맞대본다(본사는 소계를 저장하지 않는다 — sum_mismatch와
-  같은 방식). 비교 기준이 무엇인지는 **서버가 정한다**(전실행=직전 버전 · 경영계획=적용 차수) —
-  화면이 "기준월 - 1"로 추측하면 1월 속보(전년 12월 실적)에서 틀린다(API.md "비교 기준").
-- analysis_missing(증감-당월) 증감분석 당월 블록의 빈칸. 연간 블록은 비어 있어도 연간 합으로 메울 수
-                      있지만 당월은 그 달 보고의 본문이라 비면 읽을 게 없다.
-- missing_column(열 누락) 양식의 기간 열(1~12월 · 1Q~4Q · 연간) 중 파일에 아예 **없는 열**. 값이 빈
-                      것(missing_cell)과 다른 사건이다: 열이 없으면 그 달은 모든 계정이 한꺼번에
-                      비어서 빈칸 경고가 계정 수만큼 쏟아지는데, 정작 원인("양식에서 그 열이 빠졌다")은
-                      어디에도 안 적힌다. 그래서 열 단위로 한 줄 올리고, 없는 열의 칸은 빈칸 검사에서
-                      뺀다(같은 사건을 두 번 세지 않는다).
-                      양식 밖의 행·열(연구소가 더 보낸 것)은 이 검사의 대상이 아니다 — 그건 그대로
-                      그려서 저장하면 되는 자료이고, 있어야 할 것이 없는 상태가 아니다.
-
-월 번호 약속: 1~12는 달, **13~16은 1Q~4Q, 17은 연간**이다. 화면 표가 17칸(월 12 + 분기 4 + 연간)으로
-그려지므로(core.js ov17) 그 위치를 그대로 쓴다 — 분기 칸을 표시하려면 month=13..16으로 보낸다.
-
-기준값은 코드에 박지 않고 DB(anomaly_rules)에 둔다 — 챗봇에서 "50% 넘는것만 알려줘"로
-바꾸면 저장되고, 창을 새로 열어도·다른 담당자가 봐도 같은 기준이 적용돼야 한다. 여기 DEFAULTS는
-그 테이블이 비어 있을 때의 출발값이고, "기준 원래대로"가 되돌릴 목표값이다.
+지적은 행이 아니라 칸에 붙인다(어디를 고쳐야 하는지 보이게). 월 번호: 1~12 달, 13~16 1Q~4Q, 17 연간.
+기준값은 anomaly_rules에 두고, DEFAULTS는 기본 행이 없을 때의 출발값이자 "원래대로"의 목표값이다.
 """
 
 from typing import Any
 
 # 기준의 출발값. pct·amount·ratio 셋 중 그 기준이 쓰는 것만 채운다(안 쓰는 건 None).
-# amount·절대값 단위는 모두 $다 — cost_entries가 $로 저장되고 이 검사도
-# 저장 단위로 들어온 값을 본다.
+# amount 단위는 저장 단위와 같은 $다.
 DEFAULTS: dict[str, dict[str, Any]] = {
     "jump": {
         "label": "급변",
@@ -98,9 +48,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "label": "단위 의심",
         "enabled": True,
         "pct": None,
-        # 한 칸(연구소×계정×월)에 이 금액 이상이면 단위를 틀려 적은 것으로 본다. 실측 최대가
-        # 1,000K$라서 그 20배인 20,000K$(=$20,000,000)에 걸어 둔다 — 연구소가 커지거나 CP 정산처럼
-        # 큰 금액이 들어와도 오경보가 안 나고, K$ 칸에 $ 원본을 적어 보낸 1000배 사고는 걸린다.
+        # 한 칸에 이 금액 이상이면 단위 오기로 본다. 실측 최대 1,000K$의 20배라 큰 정산은
+        # 오경보가 안 나고 1000배 사고는 걸린다.
         "amount": 20_000_000.0,
         "ratio": 1000.0,  # 또는 전 버전 대비 1000배 · 1/1000
         "desc": "한 칸에 {amount} 이상, 또는 전 버전 대비 {ratio}배·1/{ratio}",
@@ -117,8 +66,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "label": "기간 합 불일치",
         "enabled": True,
         "pct": None,
-        # 월 합과 분기·연간 칸의 차이 허용값($ — 0.5K$, 반올림 흡수). 인력(명) 행에는
-        # 이 값을 쓰지 않는다 — COUNT_TOLERANCE를 볼 것.
+        # 월 합과 분기·연간 칸의 차이 허용값($ — 0.5K$, 반올림 흡수). 인력(명) 행은 COUNT_TOLERANCE.
         "amount": 500.0,
         "ratio": None,
         "desc": "월 1~12 합과 파일의 1Q~4Q·연간 칸 차이가 {amount} 초과",
@@ -132,8 +80,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "desc": "외주용역 시트 Total 줄과 같은 파일 비용 시트 외주용역비 차이가 {amount} 초과",
     },
     "new_category": {
-        # "신규 계정"이 아니다 — 계정 매칭은 공통코드와 하고(사용 중 목록), 거기 없는 이름으로 온
-        # 행이 신규다. 이 기준은 "계정은 있는데 전실행엔 값이 없던" 경우라 이름을 그대로 적는다.
+        # "신규 계정"이 아니다 — 계정은 있는데 전실행엔 값이 없던 경우다.
         "label": "전실행에 없던 값",
         "enabled": True,
         "pct": None,
@@ -145,10 +92,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "label": "증감분석 전실행 대조",
         "enabled": True,
         "pct": None,
-        # 소계·기간 합과 같은 "반올림 흡수" 허용값이다($ — 0.5K$). 연구소는 K$를 소수 한 자리까지
-        # 적어 보내고 우리 합계는 $ 원본이라, 같은 값을 옮겨 적어도 수십~수백 달러가 남는다.
-        # 여기에 0.5($)를 걸어 뒀던 동안은 그 반올림까지 전부 "전실행이 다르다"로 걸려서, 제대로 적어
-        # 보낸 파일도 계정마다 경고가 떴다(sum_mismatch · period_mismatch와 같은 500.0으로 맞춘다).
+        # "반올림 흡수" 허용값($ — 0.5K$). 연구소는 K$ 소수 한 자리로 적어 보내 바르게 옮겨도
+        # 수백 달러가 남는다.
         "amount": 500.0,
         "ratio": None,
         "desc": "증감분석의 전실행 열과 본사 전실행 합계 차이가 {amount} 초과",
@@ -157,8 +102,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "label": "증감분석 경영계획 대조",
         "enabled": True,
         "pct": None,
-        # 전실행 대조(analysis_prev)와 같은 "반올림 흡수" 허용값이다($ — 0.5K$). 연구소는 K$를
-        # 소수 한 자리까지 적어 보내고 본사 값은 $ 원본이라, 바르게 옮겨 적어도 수백 달러가 남는다.
+        # analysis_prev와 같은 "반올림 흡수" 허용값($ — 0.5K$).
         "amount": 500.0,
         "ratio": None,
         "desc": "증감분석의 PLAN 열과 본사 경영계획 금액 차이가 {amount} 초과",
@@ -187,13 +131,12 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "ratio": None,
         "desc": "양식의 기간 열(1~12월 · 1Q~4Q · 연간) 중 파일에 없는 열",
     },
-    # 1월 ~ 기준월 전달은 이미 실적이 난 달이라, 전실행(직전 버전)과 값이 같아야 정상이다.
-    # 다르면 연구소가 지난 실적을 고쳐 보낸 것이다 — 막지 않고(파일 값이 최신 보고다) 알린다.
+    # 1월 ~ 기준월 전달은 실적이 난 달이라 전실행과 같아야 정상이다. 다르면 막지 않고 알린다.
     "actual_changed": {
         "label": "실적 월 변경",
         "enabled": True,
         "pct": None,
-        "amount": 1_000.0,  # 반올림 차이는 흡수(목업 v3 기준 1K$)
+        "amount": 1_000.0,  # 반올림 차이는 흡수(1K$)
         "ratio": None,
         "desc": "1월 ~ 전월(실적 월) 값이 전실행과 {amount} 넘게 다름",
     },
@@ -223,15 +166,13 @@ NEGATIVE_OK = frozenset({"nonop", "B", "pctU"})
 PERIOD_MONTHS = (13, 14, 15, 16, 17)
 PERIOD_LABELS = ("1Q", "2Q", "3Q", "4Q", "연간")
 
-# 인력(명) 행의 기간 합 허용값. 금액 허용값(period_mismatch.amount = $500)을 명수에 그대로 쓰면
-# 500명 차이까지 묻혀서 분기 칸이 조용히 통과한다. 양식에 소수 한 자리까지 적혀 오므로
-# (실제 제출 파일의 1Q 칸: 65.3) 반올림만 흡수할 만큼 둔다.
+# 인력(명) 행의 기간 합 허용값. 금액 허용값($500)을 명수에 쓰면 500명 차이까지 묻힌다.
+# 양식에 소수 한 자리까지 적혀 오므로 반올림만 흡수할 만큼 둔다.
 COUNT_TOLERANCE = 0.5
 
 # 양식이 반드시 갖는 기간 열 — 열 자리 키 → (월 번호, 사람이 읽는 이름).
-# 키는 프런트(core.js ovParse의 hdr)와 overseas_cost_headers.col_key가 쓰는 것과 같은 규칙이다
-# ("m1".."m12" 월 · "q1".."q4" 분기 · "y" 연간). 한쪽만 바꾸면 열 누락 검사가 조용히 틀어지므로
-# test_missing_column_crosscheck가 프런트 파싱 결과로 이 키들을 맞춰 본다.
+# 키는 프런트(core.js ovParse의 hdr)와 overseas_cost_headers.col_key와 같은 규칙이다
+# ("m1".."m12" · "q1".."q4" · "y"). 한쪽만 바꾸면 열 누락 검사가 조용히 틀어진다.
 FORM_COLUMNS: tuple[tuple[str, int, str], ...] = tuple(
     [(f"m{m}", m, f"{m}월") for m in range(1, 13)]
     + [(f"q{q}", 12 + q, f"{q}Q") for q in range(1, 5)]
@@ -239,6 +180,46 @@ FORM_COLUMNS: tuple[tuple[str, int, str], ...] = tuple(
 )
 
 RULE_KEYS = tuple(DEFAULTS)
+
+# 기준이 보는 시트(화면 검증 항목 표의 '시트' 칸).
+RULE_SHEETS: dict[str, str] = {
+    "jump": "비용", "sum_mismatch": "비용", "unit_suspect": "비용", "missing_cell": "비용",
+    "new_category": "비용", "missing_column": "비용", "actual_changed": "비용", "negative": "비용",
+    "period_mismatch": "비용 · 외주용역",
+    "missing_reason": "증감분석", "analysis_prev": "증감분석", "analysis_plan": "증감분석",
+    "analysis_cur": "증감분석", "analysis_missing": "증감분석",
+    "outs_cost": "외주용역", "outs_prev": "외주용역",
+}
+
+MONTH_COLS = tuple(key for key, mon, _ in FORM_COLUMNS if mon <= 12)
+PERIOD_COLS = tuple(key for key, mon, _ in FORM_COLUMNS if mon > 12)
+COL_LABELS = {key: label for key, _, label in FORM_COLUMNS}
+# 칸 번호(1~17) → 열 자리 키. 기준을 열에 좁혀 걸 때 그 칸이 어느 열인지 찾는다.
+CELL_COL = {mon: key for key, mon, _ in FORM_COLUMNS}
+
+# 조건 행을 좁혀 걸 수 있는 대상(기준 → (행 종류, 고를 수 있는 열)).
+#   행 종류  "leaf" = 입력 계정, "group" = 소계·합계 행, "any" = 둘 다, "" = 행을 고를 수 없다
+#   열       그 판정이 칸 단위로 보는 열만 — 행 단위로 판정하는 기준은 열이 없다
+RULE_SCOPE: dict[str, tuple[str, tuple[str, ...]]] = {
+    "jump": ("leaf", ()),
+    "missing_reason": ("leaf", ()),
+    "new_category": ("leaf", ()),
+    "sum_mismatch": ("group", MONTH_COLS + PERIOD_COLS),
+    "missing_cell": ("leaf", MONTH_COLS + PERIOD_COLS),
+    "unit_suspect": ("leaf", MONTH_COLS),
+    "actual_changed": ("leaf", MONTH_COLS),
+    "negative": ("leaf", MONTH_COLS),
+    "period_mismatch": ("leaf", PERIOD_COLS),
+    "analysis_prev": ("any", ()),
+    "analysis_plan": ("any", ()),
+    "analysis_cur": ("any", ()),
+    "analysis_missing": ("any", ()),
+    "missing_column": ("", ()),
+    "outs_cost": ("", ()),
+    "outs_prev": ("", ()),
+}
+RULE_VALUE_FIELDS = ("enabled", "pct", "amount", "ratio")
+
 # 챗봇이 자연어를 이 키로 옮길 때 쓰는 별칭(도구 설명에도 같이 싣는다).
 RULE_ALIASES = {
     "급변": "jump", "변동": "jump", "증감": "jump",
@@ -263,27 +244,62 @@ RULE_ALIASES = {
 def merged_rules(rows: list[Any], overrides: dict[str, dict] | None = None) -> dict[str, dict]:
     """DB 행 + (이번 조회만 쓰는) 임시 override를 기본값 위에 얹어 최종 기준을 만든다.
 
-    DB에 행이 없어도 동작해야 한다 — 기준 테이블이 비어 있다고 이상 감지가 꺼지면, 마이그레이션을
-    덜 돌린 환경에서 "경고가 하나도 없다"가 정상처럼 보인다."""
-    out = {k: dict(v) for k, v in DEFAULTS.items()}
+    DB에 행이 없어도 기본값으로 동작한다(테이블이 비었다고 감지가 꺼지면 안 된다)."""
+    out = {k: dict(v, sheet=RULE_SHEETS[k], scoped=[]) for k, v in DEFAULTS.items()}
     for r in rows or []:
         if r.rule_key not in out:
             continue
-        # NULL 컬럼은 "그 값은 안 건드렸다"는 뜻이라 기본값을 그대로 둔다 — 덮어쓰면 비율만 바꾼
-        # 사용자가 금액 하한을 잃는다("50% 넘는것만 알려줘"가 변동액 조건까지 지워버린다).
-        # 저장은 보낸 필드만 쓰는 부분 갱신이므로(upsert_anomaly_rule), 안 보낸 필드는 NULL로
-        # 남는다. 그래서 NULL을 "미설정"으로 읽어야 저장 규칙과 읽기 규칙이 맞는다.
-        # (기본값을 되돌리는 건 reset=true가 맡는다.)
-        patch = {"enabled": r.enabled}
+        # NULL 컬럼은 "안 건드렸다"는 뜻이라 기본값을 둔다 — 덮어쓰면 비율만 바꾼 사용자가
+        # 금액 하한을 잃는다. 저장이 부분 갱신이라 읽기도 NULL을 "미설정"으로 읽어야 맞는다.
+        patch = {"id": getattr(r, "id", None), "enabled": r.enabled}
         for field in ("pct", "amount", "ratio"):
             v = getattr(r, field)
             if v is not None:
                 patch[field] = float(v)
+        cat, col = getattr(r, "category_key", "") or "", getattr(r, "col_key", "") or ""
+        if cat or col:
+            # 조건 행. 안 채운 값(NULL)은 더 넓은 대상의 값을 물려받는다(rule_at).
+            out[r.rule_key]["scoped"].append(
+                {"category_key": cat, "col_key": col, "label": getattr(r, "label", "") or "", **patch}
+            )
+            continue
+        # 이름 · 설명 · 시트는 테이블의 기본 행이 원본이다. 비어 있으면 위 DEFAULTS 글자를 쓴다.
+        for field, attr in (("label", "label"), ("desc", "description"), ("sheet", "sheet")):
+            if getattr(r, attr, ""):
+                patch[field] = getattr(r, attr)
         out[r.rule_key].update(patch)
+    # 임시 override는 전체 기준에만 얹는다 — 행·열 조건 행은 그 대상에 따로 정해 둔 값이라 그대로 둔다.
     for key, patch in (overrides or {}).items():
         if key in out and isinstance(patch, dict):
-            out[key].update({k: v for k, v in patch.items() if k in ("enabled", "pct", "amount", "ratio")})
+            out[key].update({k: v for k, v in patch.items() if k in RULE_VALUE_FIELDS})
     return out
+
+
+def rule_at(rules: dict[str, dict], key: str, cat: str = "", cell: int | None = None) -> dict:
+    """그 계정(cat) · 그 칸(cell: 1~12 월, 13~16 분기, 17 연간)에 걸리는 기준.
+
+    전체 위에 조건 행을 넓은 것부터 얹어(열 → 행 → 행+열) 좁은 대상이 이긴다.
+    조건 행이 안 채운 값은 아래 층의 값이 남는다."""
+    base = rules[key]
+    scoped = base.get("scoped")
+    if not scoped:
+        return base
+    col = CELL_COL.get(cell, "") if cell else ""
+    hit = [
+        s for s in scoped
+        if (not s["category_key"] or s["category_key"] == cat) and (not s["col_key"] or s["col_key"] == col)
+    ]
+    if not hit:
+        return base
+    out = dict(base)
+    for s in sorted(hit, key=lambda s: (bool(s["category_key"]), bool(s["category_key"] and s["col_key"]))):
+        out.update({k: s[k] for k in RULE_VALUE_FIELDS if k in s})
+    return out
+
+
+def any_on(rules: dict[str, dict], key: str) -> bool:
+    """그 기준이 어느 대상에든 켜져 있는가. 전체는 꺼 두고 특정 행에만 켠 기준도 검사 대상이다."""
+    return bool(rules[key]["enabled"]) or any(s.get("enabled") for s in rules[key].get("scoped") or ())
 
 
 def _num(v: Any) -> float:
@@ -304,8 +320,7 @@ def _months_txt(cells: list[int]) -> str:
 
 
 def _k(v: float) -> str:
-    """금액 표기. 저장값은 $이고 사람이 읽는 화면·챗봇 문장은 K$라서 여기서 1000으로 나눠 적는다
-    (화면 표시 단위와 같게 — 경고 문장의 숫자가 표의 숫자와 달라 보이면 확인할 수가 없다)."""
+    """금액 표기. 저장값은 $, 문장은 화면 표시 단위와 같은 K$로 적는다."""
     k = v / 1000
     return f"${k:,.1f}K" if abs(k) < 10 else f"${k:,.0f}K"
 
@@ -341,7 +356,7 @@ def detect(
     outs_rows: list[dict] | None = None,
     analysis: dict[str, dict[str, dict[str, Any]]] | None = None,
     # 증감분석 세 열을 맞대볼 본사 값: {"plan"|"prev"|"cur": {계정 → 12개월}}.
-    # 안 준 열은 그 대조를 건너뛴다(호출하는 쪽이 skipped로 밝힌다) — 조용히 빠지면 "이상 없음"이 된다.
+    # 안 준 열은 그 대조를 건너뛴다(호출하는 쪽이 skipped로 밝힌다).
     analysis_bases: dict[str, dict[str, list[Any]] | None] | None = None,
     basis_month: int | None = None,
     cols: list[str] | None = None,
@@ -359,21 +374,15 @@ def detect(
 ) -> list[dict]:
     """findings 목록. 각 건은 화면이 그대로 띄울 수 있는 문장(message)과 칸 표시용 좌표를 갖는다.
 
-    category_key·month로 어느 칸을 빨갛게 칠할지 정한다(month=None이면 그 행 전체).
-    group_calc·label_of·leaves_of는 계정 정의(app/accounts/overseas/cost_groups.py)를 주입받는다 — 이 모듈이
-    계정 트리를 따로 들고 있으면 계정이 늘 때 두 곳이 어긋난다.
-
-    cols는 **파일에 실제로 있던 기간 열**의 자리 키 목록이다("m1".."m12" · "q1".."q4" · "y").
-    열 누락 검사가 이걸 양식(FORM_COLUMNS)과 대조한다. 안 주면 그 검사를 건너뛴다 — 열 목록을
-    모르는 호출(이미 저장된 값으로 하는 검사)에서 "열이 다 없다"고 쏟아지면 안 된다."""
+    category_key·month로 칠할 칸을 정한다(month=None이면 그 행 전체). group_calc·label_of·leaves_of는
+    계정 정의를 주입받는다. cols는 파일에 실제로 있던 기간 열 키 목록이고, 안 주면 열 누락 검사를 건너뛴다."""
     found: list[dict] = []
     base_vals = base_vals or {}
     sums = sums or {}
     reasons = reasons or {}
 
     def add(rule: str, cat: str, month: int | None, msg: str, **extra: Any) -> None:
-        # months: 한 건으로 묶되 표시할 칸이 여럿일 때 쓴다(빈칸 36계정 × 12달을 건별로 올리면
-        # 목록이 수백 줄이 되어 아무도 안 읽는다 — 계정당 한 줄, 칸은 전부 표시).
+        # months: 한 건으로 묶되 표시할 칸이 여럿일 때 쓴다(계정당 한 줄, 칸은 전부 표시).
         found.append(
             {
                 "rule": rule,
@@ -390,25 +399,33 @@ def detect(
         """값이 비어 있는(None) 칸 번호 목록. 0은 보고된 값이라 세지 않는다."""
         return [i + 1 for i, v in enumerate(months or []) if v is None]
 
-    jump = rules["jump"]
+    def at(key: str, cat: str = "", cell: int | None = None) -> dict:
+        """그 계정 · 그 칸에 걸리는 기준(행·열 조건 행까지 얹은 값)."""
+        return rule_at(rules, key, cat, cell)
+
+    def on(key: str, cat: str = "", cell: int | None = None) -> bool:
+        return bool(at(key, cat, cell)["enabled"])
+
     # cat -> 급변을 찍은 칸 (month, months). missing_reason이 같은 자리에 붙는다.
     jumped: dict[str, tuple[int | None, list[int]]] = {}
-    if jump["enabled"] and base_vals:
-        pct_limit, amt_limit = _num(jump["pct"]), _num(jump["amount"])
+    if base_vals and any_on(rules, "jump"):
         for cat, months in vals.items():
             if cat in group_calc:  # 소계·합계 행은 하위 항목이 이미 걸리므로 중복으로 안 올린다
+                continue
+            jump = at("jump", cat)
+            if not jump["enabled"]:
+                continue
+            pct_limit, amt_limit = _num(jump["pct"]), _num(jump["amount"])
+            # 월 칸을 하나도 안 적은 행은 급변으로 보지 않는다(빈칸 ≠ 0). 그 행은 missing_cell이 맡는다.
+            if all(m is None for m in (months or [])[:12]):
                 continue
             cur, base = _total(months), _total(base_vals.get(cat))
             diff = cur - base
             if abs(diff) < amt_limit:
                 continue
             if base == 0:
-                # 전실행에 없던 항목이 새로 생긴 것 — 비율을 낼 수 없어서 금액만으로 알린다.
-                # 문구에 "신규"를 쓰지 않는다 — 화면의 '신규'는 **계정 자체가 없던 것**(계정 목록에
-                # 없는 이름으로 온 행 · 양식 밖 열)만 가리킨다. 이쪽은 계정 행은 원래 있었고 금액만
-                # 0이던 자리라(EDA Tool 등 기초자료가 비어 있던 계정) 묻는 것도 다르다: 자리가 아니라
-                # "이 금액이 맞나"다. 그래서 화면도 이 건을 이상값으로 센다(core.js OV_FLAG_CLS).
-                # 행이 아니라 값이 든 달(1~12월) 칸을 짚는다 — 물어볼 대상이 그 금액들이다.
+                # 전실행에 없던 값 — 비율을 낼 수 없어 금액만으로 알린다. 화면의 '신규'(계정 자체가
+                # 없던 것)와 달라 문구에 "신규"를 쓰지 않는다. 값이 든 달 칸을 짚는다.
                 hit = [i + 1 for i, m in enumerate((months or [])[:12]) if _num(m) != 0]
                 jumped[cat] = (hit[0] if hit else None, hit)
                 add("jump", cat, jumped[cat][0], f"전실행에 없던 항목에 {_k(cur)}가 올라왔습니다 (전실행 0)",
@@ -416,7 +433,7 @@ def detect(
                 continue
             rate = diff / abs(base) * 100
             if abs(rate) >= pct_limit:
-                # 어느 달이 변동을 끌었는지 같이 집어준다 — 그 칸부터 보게 하려는 것이다.
+                # 어느 달이 변동을 끌었는지 같이 집어준다.
                 per = [(abs(_num(m) - _num((base_vals.get(cat) or [None] * 12)[i] if i < len(base_vals.get(cat) or []) else 0)), i) for i, m in enumerate(months or [])]
                 top = max(per)[1] + 1 if per else None
                 jumped[cat] = (top, [])
@@ -435,68 +452,69 @@ def detect(
             return sum(got) / len(got) if got else None
         return sum(_num(m) for m in span)
 
-    sm = rules["sum_mismatch"]
     sum_periods = sum_periods or {}
-    if sm["enabled"] and (sums or sum_periods):
-        tol = _num(sm["amount"])
+    if (sums or sum_periods) and any_on(rules, "sum_mismatch"):
         for cat in sorted(set(sums) | set(sum_periods)):
             if cat not in group_calc:
                 continue
+
+            def off_by(cell: int, gap: float) -> bool:
+                """그 칸의 차이가 허용값을 넘는가. 그 칸에 기준이 꺼져 있으면 보지 않는다."""
+                r = at("sum_mismatch", cat, cell)
+                return bool(r["enabled"]) and abs(gap) > _num(r["amount"])
+
             months = sums.get(cat) or []
             pcells = sum_periods.get(cat) or []
-            # 파일에 소계 칸이 하나도 안 적혀 온 행은 건너뛴다 — 연구소가 소계를 비워 보내는 것은
-            # 정상이고(화면이 하위 합으로 "계산"해서 그린다) 틀린 값을 보낸 게 아니다. 빈칸을 0으로
-            # 세면 "파일의 합계 $0.0K ≠ 하위 항목 합"이 소계 행마다 뜬다(공통 RULE: 빈칸 ≠ 0).
-            # 일부만 적어 온 행은 그대로 검사한다 — 적어 온 칸이 있으면 그 값이 연구소의 보고다.
+            # 소계 칸을 하나도 안 적은 행은 건너뛴다 — 비워 보내는 것은 정상이다(빈칸 ≠ 0).
+            # 일부만 적어 온 행은 그대로 검사한다.
             if all(m is None for m in months) and all(c is None for c in pcells):
                 continue
             leaf_months = [vals.get(leaf) or [] for leaf in leaves_of(cat)]
             calc = [sum(_num(lm[i]) if i < len(lm) else 0.0 for lm in leaf_months) for i in range(12)]
             calc_per = [fold(calc[q * 3 : q * 3 + 3], cat) for q in range(4)] + [fold(calc, cat)]
-            # 칸마다 맞대 본다 — 미리보기가 어긋난 칸만 칠하고 [계산값으로 반영]이 그 칸을 바꾼다.
-            # 적어 오지 않은 칸(None)은 건너뛴다.
-            bad = [i + 1 for i, m in enumerate(months[:12]) if m is not None and abs(_num(m) - calc[i]) > tol]
+            # 칸마다 맞대 본다(어긋난 칸만 칠한다). 적어 오지 않은 칸(None)은 건너뛴다.
+            bad = [i + 1 for i, m in enumerate(months[:12]) if m is not None and off_by(i + 1, _num(m) - calc[i])]
             bad += [PERIOD_MONTHS[i] for i, c in enumerate(pcells[:5])
-                    if c is not None and calc_per[i] is not None and abs(_num(c) - calc_per[i]) > tol]
+                    if c is not None and calc_per[i] is not None and off_by(PERIOD_MONTHS[i], _num(c) - calc_per[i])]
             reported = _total(months)
             computed = sum(calc)
             gap = reported - computed
             # 연간 칸을 안 적어 온 파일은 12개월 합으로 연간을 맞대 본다(적어 왔으면 위에서 그 칸으로 봤다).
             no_year = len(pcells) < 5 or pcells[4] is None
-            if no_year and any(m is not None for m in months) and abs(gap) > tol:
+            if no_year and any(m is not None for m in months) and off_by(PERIOD_MONTHS[-1], gap):
                 bad.append(PERIOD_MONTHS[-1])
             if bad:
                 add(
-                    # 대표 칸은 연간(17)이 어긋났으면 연간, 아니면 첫 칸이다 — 행 전체 표시는 신규 행 몫이다.
+                    # 대표 칸은 연간(17)이 어긋났으면 연간, 아니면 첫 칸이다.
                     "sum_mismatch", cat, PERIOD_MONTHS[-1] if PERIOD_MONTHS[-1] in bad else bad[0],
                     f"파일의 소계 {len(bad)}칸이 하위 항목 합과 다릅니다 ({_months_txt(bad)}) — "
                     f"파일 합계 {_k(reported)} · 하위 항목 합 {_k(computed)}",
                     value=reported, base=computed, months=bad,
                 )
 
-    if rules["missing_reason"]["enabled"]:
+    if any_on(rules, "missing_reason"):
         for cat, (month, months) in sorted(jumped.items()):
-            if not str(reasons.get(cat) or "").strip():
-                # 급변과 같은 칸에 붙인다 — 사유는 행 단위로 쓰지만, 표시는 "이 칸 때문에 사유가
-                # 필요하다"를 가리켜야 한다.
+            if on("missing_reason", cat) and not str(reasons.get(cat) or "").strip():
+                # 급변과 같은 칸에 붙인다 — 어느 칸 때문에 사유가 필요한지 가리킨다.
                 add("missing_reason", cat, month, "급변으로 걸렸는데 증감사유가 비어 있습니다",
                     **({"months": months} if months else {}))
 
-    us = rules["unit_suspect"]
-    if us["enabled"]:
-        big, ratio_limit = _num(us["amount"]), _num(us["ratio"])
+    if any_on(rules, "unit_suspect"):
         for cat, months in vals.items():
             if cat in group_calc:
                 continue
             for i, m in enumerate(months or []):
+                us = at("unit_suspect", cat, i + 1)
+                if not us["enabled"]:
+                    continue
+                big, ratio_limit = _num(us["amount"]), _num(us["ratio"])
                 v = _num(m)
                 if big and abs(v) >= big:
                     add("unit_suspect", cat, i + 1, f"{i + 1}월 값이 {_k(v)}입니다. 원 단위로 올린 건 아닌지 확인하세요", value=v)
                     break
                 b = _num((base_vals.get(cat) or [])[i]) if i < len(base_vals.get(cat) or []) else 0.0
                 if ratio_limit and b and v and (abs(v / b) >= ratio_limit or abs(b / v) >= ratio_limit):
-                    # 방향을 나눠 적는다 — 1/1000 쪽(값을 너무 작게 적은 경우)에 배수를 그대로
-                    # 찍으면 "0.001배"가 소수점 없이 "0배"로 나와서 문장이 뜻을 잃는다.
+                    # 방향을 나눠 적는다 — 작은 쪽을 배수로 찍으면 "0배"로 나온다.
                     times = (
                         f"{abs(v / b):,.0f}배" if abs(v / b) >= 1 else f"1/{abs(b / v):,.0f}"
                     )
@@ -507,16 +525,13 @@ def detect(
                     )
                     break
 
-    # 열 누락 — 양식의 기간 열 중 파일에 아예 없는 열. 값이 빈 것과는 다른 사건이라 따로 올린다.
-    # 없는 열은 아래 빈칸 검사에서 빼기 때문에, 이 검사를 먼저 해서 그 달 번호를 모아 둔다.
+    # 열 누락 — 없는 열은 아래 빈칸 검사에서 빼기 때문에 먼저 해서 그 달 번호를 모아 둔다.
     absent_months: set[int] = set()
     mcol = rules["missing_column"]
     if cols is not None:
         have = set(cols)
         gone = [(key, mon, label) for key, mon, label in FORM_COLUMNS if key not in have]
-        # 열이 없으면 그 칸은 모든 계정이 한꺼번에 비는데, 그건 "연구소가 그 칸을 안 적었다"가
-        # 아니라 "열 자체가 없다"다. 빈칸으로 또 세면 계정 수만큼 같은 사건이 쌓인다.
-        # 월 열뿐 아니라 분기·연간 열도 같다(빈칸 검사가 그 칸까지 보게 된 뒤로는).
+        # 빈칸으로 또 세면 계정 수만큼 같은 사건이 쌓인다(월 · 분기 · 연간 열 모두).
         absent_months = {mon for _, mon, _ in gone}
         if gone and mcol["enabled"]:
             add(
@@ -526,22 +541,20 @@ def detect(
                 months=[mon for _, mon, _ in gone],
             )
 
-    mc = rules["missing_cell"]
-    if mc["enabled"]:
+    if any_on(rules, "missing_cell"):
         for cat, months in vals.items():
             if cat in group_calc:  # 소계는 하위 합으로 만드는 값이라 빈칸이라는 개념이 없다
                 continue
-            # 열이 없는 달은 빼고 센다 — 위 열 누락이 그 사건을 이미 한 줄로 올렸다.
-            empty = [m for m in cells_of(months) if m not in absent_months]
-            # 분기·연간 칸(13~17)도 같은 사건으로 센다 — 저장이 그 칸을 월 합으로 만들어 채우지
-            # 않으므로(services/overseas/entries.py 머리 주석) 연구소가 안 적어 보내면 실제로 빈다.
-            # periods가 아예 없으면(분기 열이 없는 양식) 세지 않는다 — 안 보낸 것과
-            # 비워 보낸 것을 구분할 수 없고, 열이 없는 경우는 위 열 누락이 이미 알렸다.
-            if periods:
+            # 열이 없는 달은 빼고 센다 — 열 누락이 이미 올렸다.
+            empty = [m for m in cells_of(months) if m not in absent_months and on("missing_cell", cat, m)]
+            # 분기·연간 칸(13~17)도 센다(저장이 월 합으로 채우지 않는다). 열 목록 없이 periods만
+            # 비어 있으면 안 보낸 것과 비워 보낸 것을 구분할 수 없어 세지 않는다.
+            if periods or (periods is not None and cols is not None):
                 cells = periods.get(cat) or []
                 empty += [
                     m for i, m in enumerate(PERIOD_MONTHS)
                     if (cells[i] if i < len(cells) else None) is None and m not in absent_months
+                    and on("missing_cell", cat, m)
                 ]
             if empty:
                 add(
@@ -550,25 +563,21 @@ def detect(
                     months=empty,
                 )
 
-    pm = rules["period_mismatch"]
-    if pm["enabled"] and (periods or outs_rows):
-        tol = _num(pm["amount"])
-
+    if (periods or outs_rows) and any_on(rules, "period_mismatch"):
         def period_check(key: str, label: str, months: list[Any], cells: list[Any], row_label: str = "") -> None:
-            """월 합 vs 분기·연간 칸. 칸이 비어 있으면(연구소가 안 적었으면) 그 칸은 건너뛴다 —
-            안 적은 것은 빈칸(missing_cell)이 같은 칸 번호로 올린다. 여기서 또 올리면 두 번 걸린다.
-
-            값은 파일에 적혀 온 그대로 두고(화면도 그 값을 그린다) 어긋난 칸만 짚는다 — 여기서
-            고쳐 주면 연구소가 보고한 공식 분기값이 화면에서 사라진다."""
+            """월 합 vs 분기·연간 칸. 빈 칸은 missing_cell이 맡으므로 건너뛴다.
+            값은 고치지 않고 어긋난 칸만 짚는다(연구소가 보고한 분기값이 사라지면 안 된다)."""
             is_count = key in (count_keys or ())
-            row_tol, fmt = (COUNT_TOLERANCE, _hc) if is_count else (tol, _k)
             for idx, cell in enumerate(cells or []):
                 if cell is None or idx >= len(PERIOD_MONTHS):
                     continue
-                # 연간 칸도 **1년치**(1~12월)와 대조한다 — 월 배열 전체를 더하면 안 된다.
-                # 기간을 늘려 받은 파일(24·36개월: ovParse의 nMo)은 월 열이 24개인데 1Q~4Q·
-                # 연간 칸은 한 벌(1년치)뿐이라, 전체를 더하면 분기 넷은 다 맞는데 연간 칸만
-                # 2·3배로 어긋나 보인다.
+                # 외주용역 업체 행은 계정이 아니라서 행 조건이 걸리지 않는다(열 조건만 탄다).
+                pm = at("period_mismatch", "" if row_label else key, PERIOD_MONTHS[idx])
+                if not pm["enabled"]:
+                    continue
+                row_tol, fmt = (COUNT_TOLERANCE, _hc) if is_count else (_num(pm["amount"]), _k)
+                # 연간 칸도 1년치(1~12월)와 대조한다 — 기간을 늘려 받은 파일(24·36개월)도
+                # 분기·연간 칸은 한 벌뿐이다.
                 span = (months or [])[idx * 3 : idx * 3 + 3] if idx < 4 else (months or [])[:12]
                 # 평균 계정(인력 등 — [업로드 양식 관리]에서 고른 방식)은 월 평균, 나머지는 월 합과 맞댄다.
                 is_avg = key in avg_keys
@@ -610,15 +619,12 @@ def detect(
                     value=_num(t), base=_num(c), row_label="Total",
                 )
 
-    nc = rules["new_category"]
-    if nc["enabled"] and base_vals:
+    if base_vals and any_on(rules, "new_category"):
         for cat, months in vals.items():
-            if cat in group_calc:
+            if cat in group_calc or not on("new_category", cat):
                 continue
-            # 급변(jump)이 같은 계정을 "전실행에 없던 항목"으로 이미 올렸으면 여기서 또 올리지
-            # 않는다. 두 규칙이 같은 사실을 말하는데 등급이 달라(급변=튀는 값, 이쪽=빈칸·새 행)
-            # 한 줄에 주황 줄과 파란 칸이 같이 붙고, 파란 칸만 본 담당자는 "계정 목록에 없는 새 행"
-            # 으로 읽는다. 금액 하한에 못 미쳐 급변이 그냥 보낸 것만 이쪽이 맡는다.
+            # 급변이 같은 계정을 이미 올렸으면 또 올리지 않는다(같은 사실이 두 표시로 붙는다).
+            # 금액 하한에 못 미쳐 급변이 그냥 보낸 것만 이쪽이 맡는다.
             if cat in jumped:
                 continue
             if _total(months) and not _total(base_vals.get(cat)):
@@ -629,17 +635,11 @@ def detect(
                 )
 
     # ---------- 증감분석 세 열 대조 (PLAN · 전실행 · 당월) ----------
-    # 연간 블록은 12개월 합, 당월 블록은 기준월 한 칸과 맞대본다. 셋을 한 고리에서 도는 이유:
-    # 비교 대상만 다르고 "파일에 적혀 온 칸 ≠ 본사 값"이라는 판정이 똑같아서, 따로 적으면 허용값·
-    # 소계 처리·빈칸 처리가 열마다 어긋난다.
-    #
-    # absent_zero: 본사 값에 그 계정이 아예 없을 때 **0으로 보고 비교할지**.
-    #   plan  → 0으로 본다. 경영계획에 없는 계정은 "0으로 편성한 것"이고, 거기에 금액을 적어 보냈으면
-    #           그건 진짜 불일치다.
-    #   prev  → 건너뛴다. 같은 사실을 new_category가 "전실행에 없던 계정"으로 이미 알린다 — 둘 다
-    #           올리면 신규 계정마다 경고가 두 줄이 된다.
-    #   cur   → 건너뛴다. 비용 시트에 그 행이 없는 것은 비용 카드가 "파일에 이 행이 없습니다"로
-    #           이미 짚는다(core.js ovModCostTable의 gone).
+    # 연간 블록은 12개월 합, 당월 블록은 기준월 한 칸과 맞대본다. 판정이 같아 한 고리에서 돈다.
+    # absent_zero: 본사 값에 그 계정이 없을 때 0으로 보고 비교할지.
+    #   plan  → 0으로 본다(경영계획에 없는 계정은 0으로 편성한 것).
+    #   prev  → 건너뛴다(new_category가 이미 알린다).
+    #   cur   → 건너뛴다(비용 카드가 "파일에 이 행이 없습니다"로 이미 짚는다).
     ANALYSIS_COLS = (
         ("plan", "analysis_plan", "경영계획", True),
         ("prev", "analysis_prev", "전실행", False),
@@ -648,15 +648,12 @@ def detect(
     ABASES = analysis_bases or {}
     if analysis:
         for field, rule_key, base_name, absent_zero in ANALYSIS_COLS:
-            rule = rules[rule_key]
             src = ABASES.get(field)
-            if not rule["enabled"] or src is None:
+            if src is None or not any_on(rules, rule_key):
                 continue
-            tol_amt = _num(rule["amount"])
 
             def _base_of(cat: str) -> list[Any] | None:
-                """본사 쪽 12개월. 소계·합계 행은 하위 계정 합으로 만든다 — 본사는 소계를 저장하지
-                않으므로(sum_mismatch와 같은 사정) 그냥 찾으면 전부 "없음"이 된다."""
+                """본사 쪽 12개월. 소계·합계 행은 저장하지 않으므로 하위 계정 합으로 만든다."""
                 if cat in group_calc:
                     leaves = [src.get(leaf) for leaf in leaves_of(cat)]
                     if all(x is None for x in leaves):
@@ -666,6 +663,10 @@ def detect(
                 return src.get(cat)
 
             for cat, blocks in analysis.items():
+                rule = at(rule_key, cat)
+                if not rule["enabled"]:
+                    continue
+                tol_amt = _num(rule["amount"])
                 months = _base_of(cat)
                 if months is None and not absent_zero:
                     continue
@@ -674,13 +675,12 @@ def detect(
                     if cell is None:
                         continue
                     if block == "y":
-                        # 연간은 1~12월 합이다. 기간을 늘려 받은 값(24개월)이 와도 1년치만 더한다 —
-                        # 증감분석 시트의 연간 블록은 한 해를 가리킨다(period_mismatch와 같은 약속).
+                        # 연간은 1~12월 합이다(24개월이 와도 1년치만 더한다).
                         computed = sum(_num(m) for m in (months or [])[:12])
                     elif basis_month:
                         computed = _num((months or [None] * 12)[basis_month - 1] if basis_month <= len(months or []) else None)
                     else:
-                        # 기준월을 모르면 당월 블록은 짚을 자리가 없다 — 지어내지 않고 건너뛴다.
+                        # 기준월을 모르면 당월 블록은 건너뛴다.
                         continue
                     row_tol, fmt = (COUNT_TOLERANCE, _hc) if cat in (count_keys or ()) else (tol_amt, _k)
                     gap = _num(cell) - computed
@@ -692,10 +692,11 @@ def detect(
                             value=_num(cell), base=computed, block=block, fields=[field],
                         )
 
-    am = rules["analysis_missing"]
-    if am["enabled"] and analysis:
+    if analysis and any_on(rules, "analysis_missing"):
         mon_txt = f"{basis_month}월" if basis_month else "당월"
         for cat, blocks in analysis.items():
+            if not on("analysis_missing", cat):
+                continue
             block = (blocks or {}).get("m") or {}
             empty = [k for k in ("plan", "prev", "cur") if block.get(k) is None]
             if empty and block:
@@ -705,20 +706,22 @@ def detect(
                     block="m", fields=empty,
                 )
 
-    ac = rules["actual_changed"]
-    if ac["enabled"] and base_vals and basis_month and basis_month > 1:
-        tol = _num(ac["amount"])
+    if base_vals and basis_month and basis_month > 1 and any_on(rules, "actual_changed"):
         for cat, months in vals.items():
             if cat in group_calc:
                 continue
             base = base_vals.get(cat) or []
             is_count = cat in (count_keys or ())
-            row_tol, fmt = (COUNT_TOLERANCE, _hc) if is_count else (tol, _k)
+            fmt = _hc if is_count else _k
             diffs = []
             for i in range(min(basis_month - 1, 12)):
                 cur = (months or [None] * 12)[i] if i < len(months or []) else None
                 if cur is None:  # 안 적은 칸은 빈칸(missing_cell)이 맡는다
                     continue
+                ac = at("actual_changed", cat, i + 1)
+                if not ac["enabled"]:
+                    continue
+                row_tol = COUNT_TOLERANCE if is_count else _num(ac["amount"])
                 b = _num(base[i]) if i < len(base) else 0.0
                 if abs(_num(cur) - b) > row_tol:
                     diffs.append((i + 1, b, _num(cur)))
@@ -731,12 +734,12 @@ def detect(
                     months=[m for m, _, _ in diffs],
                 )
 
-    ng = rules["negative"]
-    if ng["enabled"]:
+    if any_on(rules, "negative"):
         for cat, months in vals.items():
             if cat in group_calc or cat in NEGATIVE_OK or cat in (count_keys or ()):
                 continue
-            neg = [i + 1 for i, v in enumerate((months or [])[:12]) if v is not None and _num(v) < 0]
+            neg = [i + 1 for i, v in enumerate((months or [])[:12])
+                   if v is not None and _num(v) < 0 and on("negative", cat, i + 1)]
             if neg:
                 add("negative", cat, neg[0], f"음수 값이 있습니다 ({_months_txt(neg)})", months=neg)
 
@@ -781,6 +784,5 @@ def detect(
                 add("outs_prev", "outs", None, f"전실행에 있던 건이 이번 파일에 없습니다 (종료 · 전실행 {_k(base)})",
                     value=0.0, base=base, row_label=label, kind="ended")
 
-    # 심각도는 두지 않는다 — 전부 "확인해 달라"는 같은 무게의 알림이고, 등급을 매기면 낮은 등급은
-    # 아무도 안 본다. 대신 기준별로 묶어서 보여준다(화면이 rule로 그룹핑한다).
+    # 심각도는 두지 않는다(낮은 등급은 아무도 안 본다). 화면이 rule로 묶어 보여준다.
     return found
