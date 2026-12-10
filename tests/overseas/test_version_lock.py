@@ -21,6 +21,15 @@ from app.shared.models.version import Version, VersionAccountStatus
 FC, AC = 203103, 203102  # 속보 2031-03 · 그 전실행(실적 2031-02)
 
 
+@pytest.fixture(autouse=True)
+def prod_mode(monkeypatch):
+    """전실행 잠금은 운영 모드 규칙이다 — 로컬 .env가 dev여도 운영 모드로 시험한다."""
+    from app.shared.core.config import settings
+
+    monkeypatch.setattr(settings, "app_mode", "prod")
+    return settings
+
+
 @pytest.fixture
 def lab_pk(db):
     from app.accounts.overseas.models import OverseasLab
@@ -115,3 +124,15 @@ def test_actual_upload_locks_same_month_forecast(db, lab_pk):
         check_version_writable(db, AC, "forecast", "overseas")
     assert "31.02 속보" in e.value.detail and "31.02 실적 업로드" in e.value.detail
     check_version_writable(db, AC, "actual", "overseas")  # 올린 실적 자신은 그대로 고칠 수 있다
+
+
+def test_dev_mode_skips_upload_lock(db, lab_pk, prod_mode, monkeypatch):
+    """개발 모드: 업로드해도 전실행을 잠그지 않고, 이미 잠긴 기록도 없는 것으로 본다."""
+    assert lock_prev_of(db, FC, "forecast", "overseas")  # 운영 모드에서 잠가 두고
+    db.flush()
+    monkeypatch.setattr(prod_mode, "app_mode", "dev")
+    check_version_writable(db, AC, "actual", "overseas")  # 막히지 않는다
+    assert not lock_info(db, AC, "actual", "overseas")["locked"]
+    check_scenario_writable(db, AC, "actual", "ORG")
+    assert not lock_prev_of(db, AC, "actual", "overseas")  # 실적 업로드 → 속보 잠금도 걸리지 않는다
+    assert not lock_info(db, FC, "forecast", "overseas")["locked"]

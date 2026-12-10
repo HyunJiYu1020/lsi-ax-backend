@@ -1,4 +1,4 @@
-"""편성표 원본 · 조정 · 최종 — 취합 › 비용 표의 [조정값 입력].
+"""편성표 원본 · 조정 · 최종 — 취합 › 시나리오 비용 표 [수정]의 조정 칸 · [조정값 불러오기] · [값 일괄 수정].
 
 계산과 규칙은 services/cost_adjust.py 머리 주석에 있다. 최종 = 원본 + 조정."""
 
@@ -23,13 +23,13 @@ def get_cost_adjust(
     db: Session = Depends(get_db),
 ) -> CostAdjustTable:
     """한 범위(연구소(파트) · 연구소 코드(총계) · ALL)의 비용 표 계산 칸 전부 — 원본 · 조정 · 최종(17칸 × 연도),
-    모달용 1년차 원본 · 조정 12칸, 소계 불일치. version_type=plan이면 경영계획(version_code) 원본 표(조정 없음)."""
+    조정 칸용 1년차 원본 · 조정 12칸, 소계 불일치. version_type=plan이면 경영계획(version_code) 원본 표(조정 없음)."""
     return cost_adjust.adjust_table(db, yyyymm, version_type, scenario_code, pk, version_code)
 
 
 @router.put("/overseas/cost-adjust", response_model=CostAdjustTable)
 def put_cost_adjust(body: CostAdjustSaveIn, db: Session = Depends(get_db)) -> CostAdjustTable:
-    """[조정값 입력] 확인 — 그 연구소(파트)의 조정을 바꾸고, 다시 계산한 표를 돌려준다."""
+    """시나리오 비용 표 [수정]의 [저장] — 그 연구소(파트)의 조정을 바꾸고, 다시 계산한 표를 돌려준다."""
     out = cost_adjust.save_adjust(db, body)
     # 조정도 cost_entry_details를 고친다 — 새 지문을 실어 보내야 화면의 다음 저장이 "다른 사람이 바꿨다"로 막히지 않는다.
     out.state_token = state_token(db)
@@ -112,7 +112,7 @@ def preview_cost_adjust(body: CostAdjustPreviewIn, db: Session = Depends(get_db)
 @router.post("/overseas/cost-adjust/bulk", response_model=CostAdjustBulkOut)
 def bulk_cost_adjust(body: CostAdjustBulkIn, db: Session = Depends(get_db)) -> CostAdjustBulkOut:
     """[값 일괄 수정] — 고른 계정 × 고른 월의 최종을 value(금액 $ 또는 원본의 %)만큼 바꾸는 새 조정 12칸.
-    저장하지 않는다 — 모달이 그리드 칸을 바꾸고, 저장은 [확인]이 PUT /overseas/cost-adjust로 한다."""
+    저장하지 않는다 — 화면이 표의 조정 칸을 바꾸고, 저장은 [수정]의 [저장]이 PUT /overseas/cost-adjust로 한다."""
     return cost_adjust.bulk_adjust(db, body)
 
 

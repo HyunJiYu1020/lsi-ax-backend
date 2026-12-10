@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from app.shared.core.config import settings
+from app.shared.core import llm_client
 from app.shared.endpoints.chat import _chat_guidelines, _run_turn
 from app.shared.endpoints.guideline import upsert_guideline
 from app.shared.schemas.guideline import GuidelineIn
@@ -25,7 +25,7 @@ pytestmark = [
         os.getenv("RUN_EVAL") != "1",
         reason="RUN_EVAL=1로만 돈다 — 실제 LLM을 부른다(tests/eval/README.md)",
     ),
-    pytest.mark.skipif(not settings.gemini_api_key, reason="GEMINI_API_KEY가 없다"),
+    pytest.mark.skipif(not llm_client.is_configured(), reason="모델 키가 없다(.env)"),
 ]
 
 # 프런트(agChatCtx)가 매 요청 보내는 모양을 그대로 흉내 낸다. 모델의 답은 context에 크게 좌우된다 —
@@ -104,7 +104,6 @@ def test_chat_tool_choice(db, sc, run_llm):
         lambda: _run_turn(
             [{"role": "user", "content": sc["say"]}],
             context,
-            "gemini",
             guidelines=_chat_guidelines(context, db),
             db=db,
         )

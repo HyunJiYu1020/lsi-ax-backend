@@ -14,9 +14,7 @@ from app.shared.core.guidelines import guide_fingerprint, guidelines_text
 from app.shared.core.reason_translate import (
     MAX_LEN,
     MAX_TEXTS,
-    engine_label,
     normalize,
-    resolve_provider,
     translate_batch,
 )
 from app.shared.core.values import source_hash
@@ -33,7 +31,7 @@ async def translate_reasons(db: Session, body: ReasonTranslateIn) -> ReasonTrans
 
     LLM 호출이 실패해도 200으로 답한다 — 증감분석 화면은 번역이 없어도 원문으로 그려져야 하고,
     여기서 502를 던지면 화면이 "사유 자체가 없는" 것처럼 보인다. 실패 이유는 error에 담아 보낸다."""
-    provider = resolve_provider(body.provider)
+    provider = body.provider or ""
     # 중복 제거하되 요청 순서는 지킨다(화면이 받은 순서대로 칸에 꽂는다). 길이 상한을 넘는 원문은
     # 자르지 않고 그대로 번역에 보낸다 — remark_* 컬럼이 500자라 실제로는 걸리지 않고, 혹시 더 긴
     # 값이 오면 번역을 포기하는 게 뒤가 잘린 사유를 보여주는 것보다 안전하다.
@@ -84,7 +82,7 @@ async def translate_reasons(db: Session, body: ReasonTranslateIn) -> ReasonTrans
             # 키 없음 · 크레딧 · 연결 실패 — 번역만 못 하고 나머지(캐시된 번역)는 그대로 돌려준다.
             result = [None] * len(todo)
             error = str(e.detail)
-        label = engine_label(provider)
+        label = ""
         for text, raw_ko in zip(todo, result):
             if not raw_ko:
                 continue
@@ -110,7 +108,7 @@ async def translate_reasons(db: Session, body: ReasonTranslateIn) -> ReasonTrans
         ReasonTranslateItem(
             source=text,
             ko=fresh.get(text) or (hit[text].ko_text if text in hit else None),
-            engine=engine_label(provider) if text in fresh else (hit[text].engine if text in hit else ""),
+            engine="" if text in fresh else (hit[text].engine if text in hit else ""),
             cached=text in hit and text not in fresh,
         )
         for text in sources

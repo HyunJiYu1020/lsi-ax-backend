@@ -3,7 +3,7 @@
 반영 전이라 값이 DB에 없다. 그래서 cost-adjust 표(DB 행 위에 계산)를 쓰지 못하고, 업로드 검사
 (POST /overseas/anomaly-scan)가 받은 같은 값으로 여기서 계산해 돌려준다. 규칙:
 - 리프 줄: 월은 파일 값 그대로(빈칸은 None — "안 냈다"와 "0으로 냈다"를 가린다). 분기 · 연간은 파일에 적혀
-  왔으면 그 값, 없으면 월 합.
+  왔으면 그 값, 없으면 월 합. 평균 계정은 파일 값을 쓰지 않고 늘 월 평균이다.
 - 소계 줄: 월은 파일에 적혀 온 소계 값, 없으면 하위 리프 합. 분기 · 연간은 그 월의 합(파일의 소계 분기 칸은
   검증 몫이지 표 값이 아니다).
 - 분기 · 연간은 계정마다 고른 방식이다(cost_groups.PERIOD_AVG — 인력 등 평균 계정은 월 평균, 나머지는 월 합).
@@ -71,7 +71,8 @@ def preview_table(
             out[k] = _row17(months, None, k in cost_groups.PERIOD_AVG)
         else:
             months = [_cell(x) for x in (vals.get(k) or [None] * 12)]
-            out[k] = _row17(months, periods.get(k), k in cost_groups.PERIOD_AVG)
+            avg = k in cost_groups.PERIOD_AVG
+            out[k] = _row17(months, None if avg else periods.get(k), avg)
     _put_pct(out)
     return out, calc
 

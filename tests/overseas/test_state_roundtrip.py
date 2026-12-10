@@ -9,6 +9,8 @@
 """
 
 import pytest
+
+from app.accounts.overseas.cost_groups import GROUP_CALC
 from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import select
 
@@ -31,6 +33,9 @@ VERSIONS = ("cur", "prev", "prior", "plan")
 
 @pytest.fixture
 def state(db):
+    # 저장은 소계 줄을 하위 합으로 다시 쓴다(services/subtotals.py) — 연구소가 적어 보낸 소계가 남아 있는 DB면 첫 저장이
+    # 그 값을 바꾼다. 한 번 저장해 맞춘 상태에서 시작해야 "같은 상태를 다시 저장하면 그대로"를 볼 수 있다.
+    save_overseas_state(state=get_overseas_state(db=db), db=db)
     return get_overseas_state(db=db)
 
 
@@ -261,7 +266,9 @@ def test_put_clears_a_month_back_to_blank(db, state):
         (
             (pk, key, j)
             for pk, cats in state.V["cur"].d.items()
+            if not pk.endswith(":TOTAL")  # 총계 시트는 파트 합으로 다시 써진다(services/total_sheet.py)
             for key, months in cats.items()
+            if key not in GROUP_CALC  # 소계 줄은 저장 때 하위 합으로 다시 써진다 — 리프만 고친다
             for j, v in enumerate(months)
             if v is not None
         ),
@@ -298,7 +305,9 @@ def test_edited_month_is_saved(db, state):
         (
             (pk, key, j)
             for pk, cats in state.V["cur"].d.items()
+            if not pk.endswith(":TOTAL")  # 총계 시트는 파트 합으로 다시 써진다(services/total_sheet.py)
             for key, months in cats.items()
+            if key not in GROUP_CALC  # 소계 줄은 저장 때 하위 합으로 다시 써진다 — 리프만 고친다
             for j, v in enumerate(months)
             if v is not None
         ),
@@ -315,8 +324,14 @@ def test_edited_month_is_saved(db, state):
     after = dump(get_overseas_state(db=db))
 
     assert after["V"]["cur"]["d"][pk][key][j] == pytest.approx(new_value)
-    # 고친 칸 하나 말고는 그대로여야 한다.
+    # 고친 칸과, 그 칸을 품은 소계 줄들의 같은 달(하위 합으로 다시 쓴다) 말고는 그대로여야 한다.
     before["V"]["cur"]["d"][pk][key][j] = pytest.approx(new_value)
+    from app.accounts.overseas.services.aggregate import group_tree
+
+    for g in GROUP_CALC:
+        if key != g and key in group_tree(g) and g in before["V"]["cur"]["d"][pk]:
+            old = before["V"]["cur"]["d"][pk][g][j]
+            before["V"]["cur"]["d"][pk][g][j] = pytest.approx((old or 0.0) + 1234.5)
     # per(분기·연간)는 **연구소가 파일에 적어 보낸 칸**이라 월을 고쳐도 서버가 따라 바꾸지 않는다
     # (test_quarter_year_resync 머리 주석). 월 합과 어긋나게 되면
     # 업로드 미리보기가 색으로 알리고, 값은 사람이 다시 올려서 고친다.

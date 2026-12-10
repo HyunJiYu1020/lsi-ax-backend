@@ -277,7 +277,7 @@ PLM 과제 전체 + 상태)에 맞춰 서버(`/api/v1/reference/*`)로 옮겼다
 |---|---|---|
 | `DATABASE_URL` | `postgresql+psycopg://slsi:slsi@localhost:5432/slsi` | SQLAlchemy 접속 문자열. `docker compose up db`로 띄운 로컬 Postgres 기준 |
 | `CORS_ORIGINS` | `["http://localhost:5173"]` | 운영 도메인 화이트리스트(JSON 배열). 로컬 개발은 2-3의 regex가 대신 처리하므로 사실상 미사용 |
-| LLM 설정(공급자 · 키 · 모델) | `.env.example` 참고 | 플로팅 채팅(`/api/v1/chat`)과 증감사유 번역이 쓰는 LLM |
+| LLM 설정(키 · 모델) | `.env.example` 참고, 읽는 곳은 `app/shared/core/llm_client.py` 한 곳 | 플로팅 채팅(`/api/v1/chat`)과 증감사유 번역이 쓰는 LLM |
 
 업로드 원본 파일은 서버에 보관하지 않는다(업로드 이력 테이블 · S3 저장 없음). `.env`에 옛 `AWS_*` 줄이 남아
 있어도 서버는 모르는 키를 무시한다(`Settings`의 `extra="ignore"`).

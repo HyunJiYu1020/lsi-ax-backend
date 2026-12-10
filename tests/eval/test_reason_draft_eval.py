@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from app.shared.core.config import settings
+from app.shared.core import llm_client
 from app.shared.core.guidelines import guidelines_text
 from app.shared.core.reason_translate import draft_reason
 from app.shared.endpoints.guideline import upsert_guideline
@@ -24,7 +24,7 @@ pytestmark = [
         os.getenv("RUN_EVAL") != "1",
         reason="RUN_EVAL=1로만 돈다 — 실제 LLM을 부른다(tests/eval/README.md)",
     ),
-    pytest.mark.skipif(not settings.gemini_api_key, reason="GEMINI_API_KEY가 없다"),
+    pytest.mark.skipif(not llm_client.is_configured(), reason="모델 키가 없다(.env)"),
 ]
 
 ACCT = "overseas"

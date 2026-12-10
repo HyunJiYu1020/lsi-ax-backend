@@ -2,9 +2,13 @@
 
 규칙:
 - (버전, 집계표) 하나당 문서 1건을 통째로 읽고 쓴다. 화면이 [저장]을 누를 때 한 번에 보낸다.
-- 행: 이름 + 1~12월 값(숫자 또는 빈칸). 분기 · 연간은 화면이 월 합으로 그린다.
+- 행: 이름 + 1~12월 값(숫자 또는 빈칸) + 자리(anchor_key). 분기 · 연간은 화면이 월 합으로 그린다.
 - 열: 이름 + 행마다 적은 글자(숫자든 글자든 원문 그대로).
-- 집계 합계에는 들어가지 않는다 — 서버가 합산하는 칸은 업로드 원본에서만 나온다.
+- 자리: ④ 전체 계정 표에서 [수정] 중 행을 끌어 계정 밑에 놓으면 그 계정이 anchor_key가 된다. 자리가 있는
+  행은 그 계정을 품은 소계(개발비 · 인건비 …)에 더해진다(anchored_months → 집계표 응답). 자리가 없으면
+  어느 합계에도 안 들어가고 표 맨 위에 놓인다 — ④ 화면은 표가 둘(위: 전체 계정, 아래: 참고 — IT 관련 비용 ·
+  외주용역비)이라 아래 표 맨 위는 TOP_REF_ANCHOR로 적는다(None · TOP_ANCHOR는 위 표 맨 위). 다른 집계표(①②③)의
+  행은 자리가 없다.
 """
 
 import re
@@ -15,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.models import OverseasAggManual
+from app.accounts.overseas.services.aggregate import ANCHORABLE, TOP_ANCHORS
 from app.db.session import get_db
 
 router = APIRouter()
@@ -28,6 +33,7 @@ class AggManualRow(BaseModel):
     id: str
     label: str = ""
     v: list[float | None] = Field(default_factory=lambda: [None] * 12)
+    anchor_key: str | None = None  # ④ 전체 계정 표에서 이 계정 밑에 놓고 그 소계에 더한다. None이면 맨 아래 · 합산 안 함
 
 
 class AggManualCol(BaseModel):
@@ -65,6 +71,8 @@ def _clean(body: AggManual) -> AggManual:
     for r in body.rows:
         if len(r.v) != 12:
             raise HTTPException(400, f"‘{r.label}’ 행의 월 값은 12칸이어야 합니다.")
+        if r.anchor_key is not None and r.anchor_key not in ANCHORABLE and r.anchor_key not in TOP_ANCHORS:
+            raise HTTPException(400, f"‘{r.label}’ 행의 자리 '{r.anchor_key}'는 계정 코드가 아닙니다.")
     col_ids = {c.id for c in body.cols}
     cells: dict[str, dict[str, str]] = {}
     for cid, by_row in body.cells.items():
@@ -83,6 +91,23 @@ def _find(db: Session, k: tuple[int, str, str, str]) -> OverseasAggManual | None
     return db.scalar(select(OverseasAggManual).where(
         OverseasAggManual.yyyymm == k[0], OverseasAggManual.version_type == k[1],
         OverseasAggManual.version_code == k[2], OverseasAggManual.table_key == k[3]))
+
+
+def anchored_months(
+    db: Session, yyyymm: int, version_type: str, plan_version_code: str | None, table: str,
+) -> dict[str, list[float | None]]:
+    """그 집계표 직접 입력 행 중 자리가 있는 것을 "자리 계정 → 월 12칸(저장 단위)"으로 모은다.
+    한 달도 안 적힌 행은 빈칸으로 남긴다(0으로 채우지 않는다)."""
+    r = _find(db, _key(yyyymm, version_type, plan_version_code, table))
+    out: dict[str, list[float | None]] = {}
+    for row in (AggManual.model_validate(r.payload).rows if r else []):
+        if row.anchor_key is None or row.anchor_key not in ANCHORABLE:
+            continue
+        acc = out.setdefault(row.anchor_key, [None] * 12)
+        for i, v in enumerate(row.v[:12]):
+            if v is not None:
+                acc[i] = (acc[i] or 0.0) + v
+    return out
 
 
 @router.get("/overseas/agg-manual", response_model=AggManual)

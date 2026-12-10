@@ -2,14 +2,16 @@
 
 연구소가 파일로 보내는 합계 시트(Format)는 업로드 미리보기에서 파트 합과 맞대 보는 검증 재료로만 쓴다
 (check_upload). 저장되는 값은 늘 파트 원본의 합이다. 파트 값을 바꾸는 쓰기(일괄 저장 · 추가 행 · 행 합치기 ·
-시나리오 수정 저장)는 끝에 sync_total을 불러 합계 시트를 다시 만든다.
+시나리오 수정 저장)는 끝에 sync_total을 불러 합계 시트를 다시 만든다. 고친 파트 자신의 소계 줄도 이때
+다시 쓴다(sync_for_pk · sync_totals).
 
 합계 시트를 직접 고치는 길은 막는다(check_not_total) — 합계에서 고친 값을 파트에 어떤 비율로 나눌지가
 정해지지 않았다.
 
 다시 만드는 규칙:
 - 월 칸: 파트들의 같은 줄(고정 계정은 계정 키, 추가 행은 row_key)을 더한다. 모든 파트가 빈칸인 달은 빈칸이다.
-- 소계 · 비율 줄은 저장하지 않는다 — 보는 쪽이 하위 합으로 계산한다.
+- 소계 줄은 파트에서 가져오지 않고, 다 만든 뒤 합계 시트 자신의 하위 합으로 다시 쓴다(services/subtotals.py).
+  비율 줄은 저장하지 않는다 — 보는 쪽이 계산한다.
 - 1Q~4Q · 연간 칸은 저장하지 않는다 — 보는 쪽이 월에서 계산한다(인력은 평균).
 - 파트에 없는 추가 행은 합계 시트에서 지운다. 고정 계정 줄은 헤더(비고)를 남기고 값만 비운다.
 - 조정(cost_adjustments)은 합계 시트에 넣지 않는다 — 편성표 총계 탭이 파트 조정을 더해 보여준다.
@@ -23,6 +25,7 @@ from app.accounts.overseas.cost_groups import CATEGORY_LABELS, GROUP_CALC
 from app.accounts.overseas.models import OverseasLab
 from app.accounts.overseas.services.entries import entry_months_bulk
 from app.accounts.overseas.services.labs import ACCOUNT_KEY, current_labs
+from app.accounts.overseas.services.subtotals import sync_subtotals
 from app.db.session import INCLUDE_SCENARIOS
 from app.shared.core.periods import ym_year
 from app.shared.models.common import SCENARIO_ORIGIN, CostEntry, CostEntryDetail
@@ -157,16 +160,19 @@ def sync_total(db: Session, yyyymm: int, version_type: str, scenario_code: str, 
     ]
     if rows:
         db.execute(insert(CostEntryDetail), rows)
+    sync_subtotals(db, yyyymm, version_type, scenario_code, [tot])
 
 
 def sync_totals(db: Session, yyyymm: int, version_type: str, scenario_code: str = SCENARIO_ORIGIN) -> None:
-    """합계 시트가 있는 연구소 전부를 다시 만든다."""
+    """합계 시트가 있는 연구소 전부를 다시 만들고, 그 달 모든 연구소의 소계 줄을 하위 합으로 다시 쓴다."""
     for lab_code in total_pks(db):
         sync_total(db, yyyymm, version_type, scenario_code, lab_code)
+    sync_subtotals(db, yyyymm, version_type, scenario_code)
 
 
 def sync_for_pk(db: Session, pk: str, yyyymm: int, version_type: str, scenario_code: str = SCENARIO_ORIGIN) -> None:
-    """파트(pk) 하나를 고친 뒤 — 그 연구소에 합계 시트가 있으면 다시 만든다."""
+    """연구소(파트) 하나를 고친 뒤 — 그 소계 줄을 다시 쓰고, 그 연구소에 합계 시트가 있으면 다시 만든다."""
+    sync_subtotals(db, yyyymm, version_type, scenario_code, [pk])
     code = lab_code_of(db, pk)
     if code and not is_total_pk(db, pk):
         sync_total(db, yyyymm, version_type, scenario_code, code)

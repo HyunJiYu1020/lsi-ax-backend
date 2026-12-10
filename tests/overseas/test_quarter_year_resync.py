@@ -172,6 +172,11 @@ def test_state_save_path_does_not_invent_periods(db):
     state = get_overseas_state(db=db)
     if not state.yyyymm % 100:
         pytest.skip("속보 행이 없어 저장 경로를 확인할 수 없다")
+    # 첫 저장은 소계 줄을 하위 합으로 다시 쓰며 연구소가 적어 보낸 소계 분기 · 연간을 지운다(services/subtotals.py).
+    # 그렇게 맞춘 뒤의 저장이 분기 · 연간을 새로 만들거나 고치지 않는지 본다.
+    save_overseas_state(state=state, db=db)
+    db.flush()
+    state = get_overseas_state(db=db)
     before = {
         (r.cost_entry_id, r.year, r.period_type, r.period): float(r.amount)
         for r in db.scalars(

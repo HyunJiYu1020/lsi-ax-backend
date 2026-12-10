@@ -35,8 +35,9 @@ NON_MONEY_KEYS = frozenset(key for key, _level, unit, _memo in AGGREGATE_ROWS if
 
 def check_lab_pk(db: Session, pk: str, allow_all: bool = False) -> str:
     """scope_code(=연구소 pk)가 overseas_labs에 실재하는지 검증한다. DB가 FK로 못 막아주는 부분이라 여기서 확인.
-    allow_all=True면 전체 합산 범위("ALL")도 받아준다(집계 화면의 파생 행 전용)."""
-    if allow_all and pk == ALL_SCOPE:
+    allow_all=True면 전체 합산 범위("ALL")도 받아준다(집계 화면의 파생 행 전용). 연구소별 표(집계 ①②③)에 붙인
+    계산 열은 표마다 따로 둔다 — "ALL:<표 키>"(lab_table_scope)."""
+    if allow_all and (pk == ALL_SCOPE or pk in LAB_TABLE_SCOPES):
         return pk
     if not db.scalar(select(OverseasLab.id).where(OverseasLab.pk == pk)):
         raise HTTPException(status_code=400, detail=f"알 수 없는 연구소 코드: {pk}")
@@ -99,6 +100,8 @@ def eval_row_formula(by_category: dict[str, list[float]], formula: dict) -> tupl
     # 재료들의 월 개수가 다를 수 있어(어떤 계정만 24개월치가 들어온 경우) 가장 긴 쪽에 맞춘다.
     width = max((len(v) for v in by_category.values()), default=12) or 12
     series = [operand_months(k, by_category, width) for k in operand_keys]
+    if op == "share_elementwise":
+        return _eval_share(by_category, formula, operand_keys, series, width)
 
     values: list[float] = []
     for i in range(width):
@@ -141,6 +144,36 @@ def eval_row_formula(by_category: dict[str, list[float]], formula: dict) -> tupl
         "annual": {"values": sums, "result": annual},
     }
     return values, basis
+
+def _eval_share(by_category, formula, operand_keys, series, width) -> tuple[list[float], dict]:
+    """비중 행 — (operands 합) ÷ base × 100. 기준이 0인 달은 계산할 수 없어 0으로 둔다(근거에 드러난다).
+    근거의 share.num · share.base는 화면이 분기 칸을 "그 분기 합끼리" 다시 나누는 데 쓴다."""
+    base_key = formula.get("base") or SHARE_BASE_DEFAULT
+    base = operand_months(base_key, by_category, width)
+    num = [round(sum(s[i] for s in series), 4) for i in range(width)]
+    values = [round(num[i] / base[i] * 100, 4) if base[i] else 0.0 for i in range(width)]
+    operands_basis = [
+        {"key": k, "label": category_label(k), "months": s, "sum": round(sum(s), 4)}
+        for k, s in zip([*operand_keys, base_key], [*series, base])
+    ]
+    num_sum, base_sum = round(sum(num[:12]), 4), round(sum(base[:12]), 4)
+    top = " + ".join(category_label(k) for k in operand_keys)
+    basis = {
+        "text": f"{'(' + top + ')' if len(operand_keys) > 1 else top} ÷ {category_label(base_key)} × 100",
+        "op": "share_elementwise",
+        "operands": operands_basis,
+        "share": {"num": num[:12], "base": base[:12]},
+        "months": [
+            {"month": i + 1, "values": [*(s[i] for s in series), base[i]], "result": values[i]}
+            for i in range(min(width, 12))
+        ],
+        "annual": {
+            "values": [o["sum"] for o in operands_basis],
+            "result": round(num_sum / base_sum * 100, 4) if base_sum else 0.0,
+        },
+    }
+    return values, basis
+
 
 def scale_materials(by_category: dict[str, list[float]], rate: list[float]) -> dict[str, list[float]]:
     """재료를 원화로 환산한다 — 파생 행은 **환산한 뒤 계산**해야 맞는다.
@@ -284,13 +317,29 @@ def read_extra_rows(
 #   {"op": "div_elementwise", "operands": ["labor", "hc"]}  → 인건비 ÷ 인력 (= 인당인건비)
 # 열 수식은 월을 "가로로" 묶는다 — months가 월 번호 목록이고 각 행마다 그 달들을 계산한다.
 #   {"op": "sum_months", "months": [7, 8, 9]}               → 3분기 합계
-ROW_FORMULA_OPS = ("sum_elementwise", "sub_elementwise", "mul_elementwise", "div_elementwise")
+#   {"op": "share_elementwise", "operands": ["labor"], "base": "tot"} → 인건비가 개발비(매출)에서 차지하는 비중(%)
+ROW_FORMULA_OPS = ("sum_elementwise", "sub_elementwise", "mul_elementwise", "div_elementwise", "share_elementwise")
 # 재료가 정확히 2개여야 하는 연산과, 오류 문장에 적어 줄 그 2개의 뜻.
 TWO_OPERAND_ROW_OPS = {
     "sub_elementwise": "[피감수, 감수]", "mul_elementwise": "[피승수, 승수]",
     "div_elementwise": "[분자, 분모]",
 }
-COL_FORMULA_OPS = ("sum_months", "avg_months")
+# 열의 비중(share_months)은 "그 행의 고른 달 합 ÷ 기준 행의 같은 달 합 × 100"이다. 기준 행은 ④ 전체 계정 표에서는
+# base(계정 키, 기본 개발비(매출)), 연구소별 표(①②③)에서는 그 표의 합계 줄이다.
+COL_FORMULA_OPS = ("sum_months", "avg_months", "share_months")
+SHARE_BASE_DEFAULT = "tot"
+# 계산 열을 붙일 수 있는 연구소별 표(집계 ①②③). $ 표와 원화 표가 한 쌍이라 $ 쪽 키 하나로 적는다 —
+# formula.table이 없으면 ④ 전체 계정 표의 열이다.
+LAB_TABLE_PAIRS = {"t2u": "t2u", "t2k": "t2u", "t5u": "t5u", "t5": "t5u", "t6u": "t6u", "t6": "t6u",
+                   "t7u": "t7u", "t7k": "t7u", "t3": "t3", "t4": "t3"}
+
+
+def lab_table_scope(table: str) -> str:
+    """연구소별 표의 계산 열이 사는 범위 키(extra_cols.scope_key). 같은 열 이름을 표마다 따로 쓸 수 있게 범위를 나눈다."""
+    return f"{ALL_SCOPE}:{LAB_TABLE_PAIRS[table]}"
+
+
+LAB_TABLE_SCOPES = frozenset(lab_table_scope(t) for t in LAB_TABLE_PAIRS)
 
 # 원시 행/열은 취합에서만, 파생 행/열은 집계에서만 지울 수 있다 — 추가한 화면에서만 치우게 해서
 # 다른 단계 담당자가 남의 행을 모르고 지우는 걸 막는다. 단계 이름은 화면 상단 진행 표시의 짧은
@@ -331,6 +380,12 @@ def check_row_formula(formula: dict | None) -> dict:
     operands = formula.get("operands")
     if not isinstance(operands, list) or not all(isinstance(k, str) and k for k in operands):
         raise HTTPException(status_code=400, detail="formula.operands는 계정 키 문자열 목록이어야 합니다.")
+    if op == "share_elementwise":
+        # 비중 = (operands 합) ÷ base × 100. 분기 · 연간은 기간 합끼리 다시 나눈다(period는 받지 않는다).
+        base = formula.get("base") or SHARE_BASE_DEFAULT
+        if not isinstance(base, str) or not operands:
+            raise HTTPException(status_code=400, detail="share_elementwise는 operands(1개 이상)와 base(기준 계정 키)가 필요합니다.")
+        return {"op": op, "operands": operands, "base": base}
     if op in TWO_OPERAND_ROW_OPS and len(operands) != 2:
         raise HTTPException(
             status_code=400,
@@ -355,12 +410,29 @@ def check_col_formula(formula: dict | None) -> dict:
     months = formula.get("months")
     if not isinstance(months, list) or not months or not all(isinstance(m, int) and 1 <= m <= 12 for m in months):
         raise HTTPException(status_code=400, detail="formula.months는 1~12 사이 월 번호 목록이어야 합니다.")
-    return {"op": op, "months": months}
+    out = {"op": op, "months": months}
+    table = formula.get("table")
+    if table is not None:
+        if table not in LAB_TABLE_PAIRS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"formula.table은 연구소별 표 키({' | '.join(sorted(set(LAB_TABLE_PAIRS)))})여야 합니다. ④ 전체 계정 표의 열이면 비워 두세요.",
+            )
+        out["table"] = LAB_TABLE_PAIRS[table]
+    elif op == "share_months":
+        base = formula.get("base") or SHARE_BASE_DEFAULT
+        if not isinstance(base, str):
+            raise HTTPException(status_code=400, detail="formula.base는 기준 행의 계정 키여야 합니다.")
+        out["base"] = base
+    return out
 
 
 def eval_col_formula(formula: dict, row_months: list[float]) -> tuple[float, dict]:
     """파생 열의 계산식을 한 행의 월별 값에 적용해 (칸 값, 근거)를 돌려준다."""
     op, months = formula["op"], formula["months"]
+    if op == "share_months":
+        # 비중은 기준 행이 있어야 나온다 — 한 행의 월 값만 받는 이 자리에서는 낼 수 없다(집계표가 계산한다).
+        return 0.0, {"text": "비중 — 집계표에서 계산", "op": op, "months": [], "result": None}
     picked = [(m, round(row_months[m - 1], 4) if m - 1 < len(row_months) else 0.0) for m in months]
     total = round(sum(v for _, v in picked), 4)
     value = total if op == "sum_months" else round(total / len(picked), 4)

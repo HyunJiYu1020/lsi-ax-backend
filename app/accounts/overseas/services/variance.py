@@ -75,9 +75,7 @@ from app.accounts.overseas.services.versions import (
 from app.shared.core.reason_translate import (
     MAX_LEN,
     draft_reason,
-    engine_label,
     normalize,
-    resolve_provider,
     translate_batch,
 )
 from app.db.session import get_db
@@ -172,8 +170,13 @@ def variance_cells(
     cur_extras: dict | None = None,
     base_extras: dict | None = None,
     rates: tuple[dict[str, list[float]], dict[str, list[float]]] | None = None,
+    base_ix: tuple[int, ...] | None = None,
+    cm: str = "krw",
 ) -> dict[str, dict[str, float]]:
     """계정 키 → {cur, base, fx_local, fx_usd, fx_outside} (원).
+
+    base_ix: 비교 쪽 달(시뮬레이션에서 A · B 기간이 다를 때). ix와 같은 순서 달끼리 짝을 짓는다(7월↔4월 …).
+    안 주면 ix와 같다. cm: 표시 통화(fx_amounts) — krw면 원, usd면 $, loc면 연구소 현지통화.
 
     환차 분해(현지통화 연구소) — **$→원을 먼저 뗀다**(보고 기준과 같은 순서):
       ① $→원 환차  = $당월 × (원/$당월 − 원/$비교)
@@ -189,7 +192,8 @@ def variance_cells(
         rate_cur, rate_base = rates
     else:
         rate_cur = rate_arrays(db, *cur_fx, local_curs, ix)
-        rate_base = rate_arrays(db, *base_fx, local_curs, ix) if split_fx else rate_cur
+        rate_base = rate_arrays(db, *base_fx, local_curs, base_ix or ix) if split_fx else rate_cur
+    pairs = list(zip(ix, base_ix or ix))
     cur_extras = cur_extras or {}
     base_extras = base_extras or {}
 
@@ -207,33 +211,50 @@ def variance_cells(
             cell = out[key]
             tree = trees[key]
             ex_cur, ex_base = cur_extras.get(pk, {}), base_extras.get(pk, {})
-            for j in ix:
+            for j, jb in pairs:
                 uc = sum(n(month_value(cats_cur, leaf, j)) for leaf in keys)
-                ub = sum(n(month_value(cats_base, leaf, j)) for leaf in keys)
+                ub = sum(n(month_value(cats_base, leaf, jb)) for leaf in keys)
                 if key == "hc":
                     # 인력은 명(月 평균)이다 — 환율을 곱하지 않고 기간 평균을 낸다.
-                    cell["cur"] += uc / len(ix)
-                    cell["base"] += ub / len(ix)
+                    cell["cur"] += uc / len(pairs)
+                    cell["base"] += ub / len(pairs)
                     continue
                 # 추가 행은 금액 행에만 더한다.
                 uc += extra_total(ex_cur, tree, j)
-                ub += extra_total(ex_base, tree, j)
-                a = fx_amounts(uc, ub, lc, j, rate_cur, rate_base)
+                ub += extra_total(ex_base, tree, jb)
+                a = fx_amounts(uc, ub, lc, j, rate_cur, rate_base, jb, cm)
                 for f in ("cur", "base", "fx_local", "fx_usd", "fx_outside"):
                     cell[f] += a[f]
     return out
 
 
 def fx_amounts(
-    uc: float, ub: float, lc: str | None, j: int, rate_cur: dict, rate_base: dict
+    uc: float, ub: float, lc: str | None, j: int, rate_cur: dict, rate_base: dict,
+    jb: int | None = None, cm: str = "krw",
 ) -> dict[str, float]:
     """$ 금액(당월 uc · 비교 ub)을 원화 금액과 환차 분해로 바꾼다(식은 variance_cells 참고).
 
     고정 계정과 추가 행이 같은 함수를 써야 합계의 환차와 행별 환차 합이 맞는다.
+    jb: 비교 쪽 달(안 주면 j). cm(표시 통화):
+      krw — 원화(위 식).
+      usd — $ 그대로. $→원 환차는 0, 현지→$ = L당월 ÷ 현지환율당월 − L당월 ÷ 현지환율비교, 환차外 = (L당월 − L비교) ÷ 현지환율비교.
+      loc — 연구소 현지통화(현지환율이 없으면 $). 환차는 없고 증감 전부가 환차外다.
     """
-    rc, rb = rate_cur["USD"][j], rate_base["USD"][j]
+    jb = j if jb is None else jb
+    rc, rb = rate_cur["USD"][j], rate_base["USD"][jb]
     lrc = rate_cur.get(lc, [0.0] * 12)[j] if lc else 0.0
-    lrb = rate_base.get(lc, [0.0] * 12)[j] if lc else 0.0
+    lrb = rate_base.get(lc, [0.0] * 12)[jb] if lc else 0.0
+    split = bool(lc and lrc > 0 and lrb > 0)
+    if cm == "usd":
+        out = {"cur": uc, "base": ub, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": uc - ub}
+        if split:
+            local_cur, local_base = uc * lrc, ub * lrb
+            out["fx_local"] = local_cur / lrc - local_cur / lrb
+            out["fx_outside"] = (local_cur - local_base) / lrb
+        return out
+    if cm == "loc":
+        a, b = (uc * lrc, ub * lrb) if split else (uc, ub)
+        return {"cur": a, "base": b, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": a - b}
     # 저장값이 $라 환율만 곱하면 원화다.
     out = {"cur": uc * rc, "base": ub * rb, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": 0.0}
     if lc and lrc > 0 and lrb > 0:

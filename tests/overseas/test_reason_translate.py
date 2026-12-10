@@ -41,7 +41,6 @@ def test_translates_and_then_serves_from_cache(db, fake_llm):
     assert [i.ko for i in first.items] == [f"[번역] {EN}"]
     assert (first.translated, first.cached, first.failed) == (1, 0, 0)
     assert first.items[0].cached is False
-    assert first.items[0].engine  # 어느 모델이 번역했는지 같이 돌려준다
 
     second = _run(db, [EN])
     assert [i.ko for i in second.items] == [f"[번역] {EN}"]
@@ -85,7 +84,7 @@ def test_llm_failure_keeps_cached_rows_and_reports_reason(db, monkeypatch, fake_
     _run(db, [EN])  # 한 건은 미리 캐시
 
     async def boom(texts, provider=None, guidelines=""):
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY가 설정되지 않았습니다.")
+        raise HTTPException(status_code=400, detail="API 키가 설정되지 않았습니다.")
 
     monkeypatch.setattr(translate_service, "translate_batch", boom)
     r = _run(db, [EN, "brand new reason text"])
@@ -93,7 +92,7 @@ def test_llm_failure_keeps_cached_rows_and_reports_reason(db, monkeypatch, fake_
     by_src = {i.source: i for i in r.items}
     assert by_src[EN].ko == f"[번역] {EN}" and by_src[EN].cached is True
     assert by_src["brand new reason text"].ko is None
-    assert r.failed == 1 and "GEMINI_API_KEY" in r.error
+    assert r.failed == 1 and "API 키" in r.error
 
 
 def test_blank_texts_dropped_and_batch_limit_enforced(db, fake_llm):
