@@ -20,7 +20,6 @@ from app.accounts.overseas.cost_groups import (
     CATEGORY_LABELS,
     CATEGORY_LABELS_EN,
     GROUP_CALC,
-    VARIANCE_ROWS,
     resolve_leaves,
 )
 from app.shared.core.periods import PERIOD_IX, month_value, ym_month, ym_year, yyyymm
@@ -35,11 +34,13 @@ from app.accounts.overseas.services.entries import (
 )
 from app.accounts.overseas.services.aggregate import (
     ANCHORABLE,
+    CP_PK,
     NO_ANCHOR,
     extra_row_months,
     extra_total,
     group_tree,
 )
+from app.accounts.overseas.services.cp_basis import CONTRACT_KEYS, NO_CP, CpBasis, cp_basis
 from app.accounts.overseas.services.extra_rows import read_extra_rows
 from app.accounts.overseas.services.fxcalc import rate_arrays
 from app.accounts.overseas.services.labor_split import (
@@ -111,6 +112,7 @@ from app.accounts.overseas.schemas import (
     VarianceResult,
     LaborSplitLab,
     LaborSplitTotals,
+    VarianceLabBasisRow,
     VarianceLabCell,
     VarianceLabRow,
     VarianceLabsResult,
@@ -122,18 +124,6 @@ from app.accounts.overseas.schemas import (
 DEFAULT_REASON_THRESHOLD_PCT = 10.0
 # 0 = 금액으로는 거르지 않는다.
 DEFAULT_REASON_THRESHOLD_AMOUNT = 0.0
-# 합계·집계 행은 하위 계정의 합이라 사유 경고에서 뺀다(같은 사유를 두 번 쓰게 된다).
-GROUP_KEYS = cost_groups.derived_set("VARIANCE_GROUP_KEYS")
-
-
-def _rebuild_group_keys() -> None:
-    GROUP_KEYS.clear()
-    GROUP_KEYS.update(key for key, _, _ in VARIANCE_ROWS if len(resolve_leaves(key)) > 1)
-
-
-cost_groups.on_reload(_rebuild_group_keys)
-
-
 def check_period(period: str, half: bool = False) -> tuple[int, ...]:
     """half=True면 반기(h1 · h2)도 받는다 — 반기는 계정별 상세 표에만 있고 사유 저장은 막는다."""
     ix = (DETAIL_PERIOD_IX if half else PERIOD_IX).get(period)
@@ -172,6 +162,7 @@ def variance_cells(
     rates: tuple[dict[str, list[float]], dict[str, list[float]]] | None = None,
     base_ix: tuple[int, ...] | None = None,
     cm: str = "krw",
+    cp: CpBasis = NO_CP,
 ) -> dict[str, dict[str, float]]:
     """계정 키 → {cur, base, fx_local, fx_usd, fx_outside} (원).
 
@@ -184,6 +175,9 @@ def variance_cells(
       환차外       = (L당월 − L비교) ÷ 현지환율비교 × 원/$비교
     증감 − ① = 환차外 ($→원화 기준) = ② + 환차外. 순서를 바꾸면 이 값이 $ 증감과 맞지 않는다.
     USD 연구소는 ②가 없어 fx_local = 0이다.
+
+    cp: CP의 개발비(매출) · 인건비를 계약 금액으로 볼지(services/cp_basis). 계약 금액은 $라 ②가 없고, CP의 추가 행도
+    계약에 들어 있지 않아 더하지 않는다.
     """
     local_curs = {
         labs[pk].currency for pk in pks if labs[pk].currency and labs[pk].currency != "USD"
@@ -207,11 +201,20 @@ def variance_cells(
         lab = labs[pk]
         lc = lab.currency if (split_fx and lab.currency and lab.currency != "USD") else None
         cats_cur, cats_base = cur_d.get(pk, {}), base_d.get(pk, {})
+        # 현지통화 표에서 CP는 계약 통화($)로 통일한다 — 개발비(매출)만 $이고 하위 계정이 현지통화면 한 열에 통화가 섞인다.
+        if cm == "loc" and cp.applies(pk, "tot"):
+            lc = None
         for key, keys in leaves.items():
             cell = out[key]
             tree = trees[key]
+            contract = cp.applies(pk, key)
             ex_cur, ex_base = cur_extras.get(pk, {}), base_extras.get(pk, {})
             for j, jb in pairs:
+                if contract:
+                    a = fx_amounts(cp.usd("cur", key, j), cp.usd("base", key, jb), None, j, rate_cur, rate_base, jb, cm)
+                    for f in ("cur", "base", "fx_local", "fx_usd", "fx_outside"):
+                        cell[f] += a[f]
+                    continue
                 uc = sum(n(month_value(cats_cur, leaf, j)) for leaf in keys)
                 ub = sum(n(month_value(cats_base, leaf, jb)) for leaf in keys)
                 if key == "hc":
@@ -320,8 +323,8 @@ def variance_rows(cells: dict[str, dict[str, float]]) -> list[VarianceRow]:
     return rows
 
 
-def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict) -> list[VarianceExtraRow]:
-    """연구소가 직접 추가한 행들의 증감(17기간).
+def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict, cm: str = "krw") -> list[VarianceExtraRow]:
+    """연구소가 직접 추가한 행들의 증감(17기간). cm: 표시 통화(fx_amounts) — 얹힌 계정과 같은 통화여야 합이 맞는다.
 
     - 줄은 (얹힌 계정, 이름)으로 묶는다 — row_key는 연구소마다 달라 키로 묶으면 같은 항목이 여러 줄로 선다.
     - 줄 목록은 전체 연구소에서 모으고 금액만 조회 범위(st.pks)로 더한다(없는 연구소는 0원 줄).
@@ -364,10 +367,13 @@ def extra_variance_rows(st: "_VarianceSetup", rates_by_period: dict) -> list[Var
             for pk in labs_here:
                 lab = st.labs[pk]
                 lc = lab.currency if (st.split_fx and lab.currency and lab.currency != "USD") else None
+                # variance_cells와 같은 규칙 — 현지통화 표에서 CP는 계약 통화($)로 본다.
+                if cm == "loc" and st.cp.applies(pk, "tot"):
+                    lc = None
                 for j in ix:
                     uc = sum(n(r.v[j]) for r in g["cur"].get(pk, []) if r.v and j < len(r.v))
                     ub = sum(n(r.v[j]) for r in g["base"].get(pk, []) if r.v and j < len(r.v))
-                    a = fx_amounts(uc, ub, lc, j, rate_cur, rate_base)
+                    a = fx_amounts(uc, ub, lc, j, rate_cur, rate_base, cm=cm)
                     for f in acc:
                         acc[f] += a[f]
             cells[period] = VarianceExtraCell(
@@ -406,6 +412,7 @@ class _VarianceSetup:
     note: str
     # 비교 달과 보는 달 사이에 상위가 바뀐 계정 — (코드, 그때 상위, 지금 상위). 초안에 적어 준다.
     moves: tuple = ()
+    cp: CpBasis = NO_CP
 
 
 def _extra_rows_at(db: Session, spec, ym: int) -> list:
@@ -466,8 +473,7 @@ def _variance_setup(
     cur_fx, base_fx = fx_specs(cur_spec, base_spec)
     note = (
         "환차 = 환율이 움직여서 변한 몫, 환차外 = 금액 자체의 증감이다. USD가 아닌 통화를 쓰는 "
-        "연구소는 환차를 현지→$(fx_local)와 $→원(fx_usd)으로 가른다 — USD 연구소는 fx_local이 0이다. "
-        "금액 단위는 원이다."
+        "연구소는 환차를 현지→$(fx_local)와 $→원(fx_usd)으로 가른다 — USD 연구소는 fx_local이 0이다."
     )
     if "plan" in (cur_spec[2], base_spec[2]):
         note += " 경영계획은 경영 환율로 원화 환산했다 — 환차는 경영 환율과 비교 버전 환율의 차이다."
@@ -477,10 +483,42 @@ def _variance_setup(
         base_ym = yyyymm(base_spec[0], base_spec[1])
         if base_ym != ym:
             moves = tuple(cost_groups.moves_between(db, base_ym, ym))
+    cp = cp_basis(
+        db, cur_spec, base_spec,
+        bool(cur_d.get(CP_PK)), bool(base_d.get(CP_PK)),
+        ym, ym, resolved.basis_label, basis.resolved_label,
+    )
+    if cp.note:
+        note += " " + cp.note + ("." if cp.contract else "")
     return _VarianceSetup(
         labs, pks, cur_d, base_d, cur_extras, base_extras, cur_extra_rows, base_extra_rows,
-        cur_fx, base_fx, split_fx, basis, basis.version_code, note, moves
+        cur_fx, base_fx, split_fx, basis, basis.version_code, note, moves, cp
     )
+
+
+CM_KEYS = ("krw", "usd", "loc")
+_CM_UNIT = {
+    "krw": "금액 단위는 원이다.",
+    "usd": "금액 단위는 $다 — $→원 환차(fx_usd)는 없어 0이다.",
+    "loc": "금액 단위는 연구소 현지통화다(CP는 계약 통화 $) — 환차는 없고 증감 전부가 환차外(fx_outside)다.",
+}
+
+
+def check_cm(cm: str) -> str:
+    if cm not in CM_KEYS:
+        raise HTTPException(400, f"cm은 krw · usd · loc 중 하나다: {cm}")
+    return cm
+
+
+def _cm_fields(st: "_VarianceSetup", cm: str) -> dict:
+    """응답에 싣는 표시 통화 정보 — cm · 실제 통화 · 섞였는지. note 끝에 금액 단위 문장을 붙인다."""
+    curs = _row_currencies(st, st.pks, cm)
+    return {
+        "cm": cm,
+        "currency": {"krw": "KRW", "usd": "USD"}.get(cm) or " · ".join(sorted(curs)),
+        "mixed_currency": cm == "loc" and len(curs) > 1,
+        "note": st.note + " " + _CM_UNIT[cm],
+    }
 
 
 def compute_variance(
@@ -492,12 +530,15 @@ def compute_variance(
     lab_scope: str,
     plan_version_code: str | None,
     stage: str = "",
+    cm: str = "krw",
 ) -> VarianceResult:
+    """cm: 표시 통화 krw(원) | usd($) | loc(연구소 현지통화) — 증감분석 화면의 [표시 통화]와 같다."""
+    check_cm(cm)
     ix = check_period(period, half=True)
     st = _variance_setup(db, ym, version_type, base_version, lab_scope, plan_version_code)
     cells = variance_cells(
         db, st.labs, st.pks, st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
-        st.cur_extras, st.base_extras,
+        st.cur_extras, st.base_extras, cm=cm, cp=st.cp,
     )
     return VarianceResult(
         yyyymm=ym,
@@ -510,7 +551,7 @@ def compute_variance(
         plan_version_code=st.plan_version_code,
         rows=variance_rows(cells),
         fallback_note=st.basis.fallback_note,
-        note=st.note,
+        **_cm_fields(st, cm),
     )
 
 
@@ -775,42 +816,52 @@ def compute_reason_check(
     threshold_pct: float = DEFAULT_REASON_THRESHOLD_PCT,
     threshold_amount: float = DEFAULT_REASON_THRESHOLD_AMOUNT,
 ) -> VarianceReasonCheck:
-    """확정 직전 경고 — 증감이 기준치를 넘었는데 사유가 비었거나 재확인이 필요한 칸.
+    """확정 직전 경고 — 연구소 합계 증감이 기준치를 넘었는데 사유가 비었거나 재확인이 필요한 연구소.
 
+    사유는 증감분석 화면이 적는 자리를 본다 — 연구소마다 한 칸(lab_scope=연구소 코드, category_key="tot").
+    실적은 화면이 2차(PL) 자리에 적으므로 stage를 비워 부르면 2차로 본다.
     증감률(threshold_pct)과 증감액(threshold_amount)을 **둘 다 넘을 때만** 건다 — 비율만 보면
-    작은 계정이 대거 걸린다. 금액만 보려면 threshold_pct=0.
-    확정을 막지는 않는다. 집계 행 · 인력 · (%) 행은 뺀다.
-    yyyymm을 안 주면 지금 편성 기준월이다."""
+    작은 연구소가 대거 걸린다. 금액만 보려면 threshold_pct=0. 비교 기준 금액이 0인 연구소는 증감률을 낼 수
+    없어 뺀다. lab_scope가 ALL이면 모든 연구소, 연구소 코드면 그 연구소만 본다.
+    확정을 막지는 않는다. yyyymm을 안 주면 지금 편성 기준월이다."""
     check_version_type_with_plan(version_type)
+    ix = check_period(period)
     ym = basis_yyyymm(db, yyyymm)
-    stage = check_stage(stage, version_type)
+    stage = check_stage(stage, version_type) or ("second" if version_type == "actual" else "")
     # 경영계획이면 사유 칸의 자리는 (계획 연도*100+1, 보고 있는 차수)다.
     ym, version_code = row_version_key(db, version_type, plan_version_code if version_type == "plan" else "", ym)
     if version_type == "plan":
         plan_version_code = version_code
     key = VarianceReasonIn(
         yyyymm=ym, version_type=version_type, version_code=version_code, stage=stage, base_version=base_version,
-        period=period, lab_scope=lab_scope, category_key="",
+        period=period, lab_scope="ALL", category_key="",
     )
-    result = compute_variance(db, ym, version_type, base_version, period, lab_scope, plan_version_code, stage)
     saved = {
-        r.category_key: r
-        for r in db.scalars(select(VarianceReason).where(*reason_filters(key)))
+        r.lab_scope: r
+        for r in db.scalars(
+            select(VarianceReason).where(*reason_filters(key, all_labs=True), VarianceReason.category_key == "tot")
+        )
     }
 
+    st = _variance_setup(db, ym, version_type, base_version, "ALL", plan_version_code)
+    rates = _period_rates(db, st, ix, {})
     missing: list[VarianceReasonGap] = []
     stale: list[VarianceReasonGap] = []
-    for row in result.rows:
-        if row.unit != "krw" or row.category_key in GROUP_KEYS or row.diff_pct is None:
+    for code, name, gpks in _lab_groups(st):
+        if lab_scope != "ALL" and code != lab_scope:
             continue
-        if abs(row.diff_pct) < threshold_pct:
+        tot = variance_cells(
+            db, st.labs, gpks, st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
+            st.cur_extras, st.base_extras, rates, cp=st.cp,
+        )["tot"]
+        if not tot["base"]:
             continue
-        # 증감액이 None(비교값 없음)이면 금액으로 거르지 않는다 — 점검에서 조용히 빠지면 안 된다.
-        if threshold_amount and row.diff is not None and abs(row.diff) < threshold_amount:
+        diff, diff_pct = tot["cur"] - tot["base"], pct_of(tot["cur"], tot["base"])
+        if abs(diff_pct) < threshold_pct or (threshold_amount and abs(diff) < threshold_amount):
             continue
-        existing = saved.get(row.category_key)
+        existing = saved.get(code)
         gap = VarianceReasonGap(
-            category_key=row.category_key, label=row.label, diff=row.diff, diff_pct=row.diff_pct,
+            lab_code=code, category_key="tot", label=name, diff=diff, diff_pct=diff_pct,
             reason_text=existing.reason_text if existing else "",
             needs_recheck=bool(existing and existing.needs_recheck),
         )
@@ -825,17 +876,17 @@ def compute_reason_check(
         crit.append(f"증감률 {threshold_pct:g}% 이상")
     if threshold_amount:
         crit.append(f"증감액 {threshold_amount / 1e8:,.1f}억원 이상")
-    scope = " 그리고 ".join(crit) if crit else "모든"
+    scope = " 그리고 ".join(crit) + "인" if crit else "증감이 있는"
 
     parts = []
     if missing:
-        parts.append(f"{scope}인데 사유가 없는 항목 {len(missing)}건")
+        parts.append(f"{scope} 연구소 중 사유가 없는 연구소 {len(missing)}곳")
     if stale:
-        parts.append(f"사유 저장 뒤 금액이 바뀌어 재확인이 필요한 항목 {len(stale)}건")
+        parts.append(f"사유 저장 뒤 금액이 바뀌어 재확인이 필요한 연구소 {len(stale)}곳")
     note = (
         " · ".join(parts) + " — 확정을 막지는 않지만, 이대로 확정하면 사유 없이 보고된다."
         if parts
-        else f"{scope}인 항목은 모두 사유가 적혀 있다."
+        else f"{scope} 연구소는 모두 사유가 적혀 있다."
     )
     return VarianceReasonCheck(
         threshold_pct=threshold_pct, threshold_amount=threshold_amount,
@@ -857,7 +908,7 @@ def _non_labor_keys() -> tuple[str, ...]:
 
 def _labor_local(
     labs: dict[str, LabView], pks: list[str], data: dict, extras: dict,
-    rate: dict[str, list[float]], ix: tuple[int, ...],
+    rate: dict[str, list[float]], ix: tuple[int, ...], cp: CpBasis, side: str,
 ) -> float:
     """인건비를 **현지통화**로 합친 금액(기간 합) — 분석 초안의 인당 인건비에만 쓴다.
 
@@ -870,6 +921,9 @@ def _labor_local(
         lab = labs[pk]
         lc = lab.currency if lab.currency and lab.currency != "USD" else None
         cats, extra = data.get(pk, {}), extras.get(pk, {})
+        if cp.applies(pk, "labor"):
+            total += sum(cp.usd(side, "labor", j) for j in ix)
+            continue
         for j in ix:
             value = sum(n(month_value(cats, leaf, j)) for leaf in leaves) + extra_total(extra, tree, j)
             local_rate = rate.get(lc, [0.0] * 12)[j] if lc else 0.0
@@ -878,9 +932,11 @@ def _labor_local(
 
 
 def _lab_currency(
-    labs: dict[str, LabView], pks: list[str], rate: dict[str, list[float]]
+    labs: dict[str, LabView], pks: list[str], rate: dict[str, list[float]], cp: CpBasis
 ) -> tuple[str, str]:
-    """(표시용 통화, 현지통화 코드). 환율을 못 찾으면 금액이 $로 남으므로 표시도 $다."""
+    """(표시용 통화, 현지통화 코드). 환율을 못 찾으면 금액이 $로 남으므로 표시도 $다. 계약 금액으로 보는 CP도 $다."""
+    if any(cp.applies(pk, "tot") for pk in pks):
+        return "$", ""
     code = next((labs[pk].currency for pk in pks if labs[pk].currency), "") or "USD"
     if code == "USD":
         return "$", ""
@@ -899,9 +955,9 @@ def _lab_draft(
     """연구소 한 곳의 [분석 초안](연간). 연간 칸의 값을 다시 계산하지 않고 그대로 문장으로 넘긴다."""
     rate_cur, rate_base = rates
     tot, labor, hc = cells["tot"], cells["labor"], cells["hc"]
-    currency, local = _lab_currency(st.labs, gpks, rate_cur)
-    loc_cur = _labor_local(st.labs, gpks, st.cur_d, st.cur_extras, rate_cur, ix)
-    loc_base = _labor_local(st.labs, gpks, st.base_d, st.base_extras, rate_base, ix)
+    currency, local = _lab_currency(st.labs, gpks, rate_cur, st.cp)
+    loc_cur = _labor_local(st.labs, gpks, st.cur_d, st.cur_extras, rate_cur, ix, st.cp, "cur")
+    loc_base = _labor_local(st.labs, gpks, st.base_d, st.base_extras, rate_base, ix, st.cp, "base")
     return reason_draft.build(reason_draft.DraftInputs(
         cur_total=tot["cur"], base_total=tot["base"], diff=tot["cur"] - tot["base"],
         fx=tot["fx_local"] + tot["fx_usd"], fx_local=tot["fx_local"], fx_outside=tot["fx_outside"],
@@ -928,8 +984,78 @@ def _lab_draft(
     ))
 
 
+def side_usd(st, side: str, pks: list[str], group: str, j: int) -> float:
+    """그 달(j) 그 묶음(tot · labor)의 $ 금액 — 추가 행 포함, CP는 계약 금액. side: cur | base
+
+    variance_cells가 환율을 곱하기 전에 쓰는 금액과 같아야 한다 — 엑셀 '계산 근거'가 이 값에서 다시 계산한다.
+    st: cur_d · base_d · cur_extras · base_extras · cp를 가진 준비물(증감분석 · 시뮬레이션 공용).
+    """
+    data, extras = (st.cur_d, st.cur_extras) if side == "cur" else (st.base_d, st.base_extras)
+    leaves, tree = resolve_leaves(group), group_tree(group)
+    total = 0.0
+    for pk in pks:
+        if st.cp.applies(pk, group):
+            total += st.cp.usd(side, group, j)
+            continue
+        cats, extra = data.get(pk, {}), extras.get(pk, {})
+        total += sum(n(month_value(cats, leaf, j)) for leaf in leaves) + extra_total(extra, tree, j)
+    return total
+
+
+def _basis_rows(
+    st: _VarianceSetup, groups: list[tuple[str, str, list[str], bool]],
+    rate_cur: dict[str, list[float]], rate_base: dict[str, list[float]],
+) -> list[VarianceLabBasisRow]:
+    """엑셀 '계산 근거' 줄 — 연구소 × 1~12월 × (전체 · 인건비)의 $ 금액과 그 달 환율."""
+    rows: list[VarianceLabBasisRow] = []
+    for code, name, gpks, is_total in groups:
+        if is_total:
+            continue
+        contract = any(st.cp.applies(pk, "tot") for pk in gpks)
+        code_cur = next((st.labs[pk].currency for pk in gpks if st.labs[pk].currency), "") or "USD"
+        local = None if contract or code_cur == "USD" else code_cur
+        for j in range(12):
+            la = (rate_cur.get(local) or [0.0] * 12)[j] if local else 0.0
+            lb = (rate_base.get(local) or [0.0] * 12)[j] if local else 0.0
+            # 두 쪽 현지 환율이 다 있어야 현지→$를 가른다(fx_amounts와 같은 조건). 아니면 $로 계산한 줄이다.
+            split = la > 0 and lb > 0
+            for part, group in (("전체", "tot"), ("인건비", "labor")):
+                rows.append(VarianceLabBasisRow(
+                    lab_code=code, lab_name=name, currency=local if split else "USD", month=j + 1, part=part,
+                    cur_usd=side_usd(st, "cur", gpks, group, j), base_usd=side_usd(st, "base", gpks, group, j),
+                    cur_krw_rate=rate_cur["USD"][j], base_krw_rate=rate_base["USD"][j],
+                    cur_loc_rate=la if split else 1.0, base_loc_rate=lb if split else 1.0,
+                ))
+    return rows
+
+
 def _parent_label(code: str | None) -> str:
     return CATEGORY_LABELS.get(code, code) if code else "최상위"
+
+
+def _lab_groups(st: _VarianceSetup) -> list[tuple[str, str, list[str]]]:
+    """연구소 단위 묶음 (연구소 코드, 연구소명, pk 목록) — 파트가 있으면 파트를 합친다. 기준정보 순서."""
+    by_code: dict[str, list[str]] = {}
+    names: dict[str, str] = {}
+    for pk in st.pks:
+        lab = st.labs[pk]
+        by_code.setdefault(lab.lab_code, []).append(pk)
+        names.setdefault(lab.lab_code, lab.lab_name)
+    return [
+        (code, names[code], gpks)
+        for code, gpks in sorted(by_code.items(), key=lambda kv: (st.labs[kv[1][0]].sort_order, kv[0]))
+    ]
+
+
+def _period_rates(db: Session, st: _VarianceSetup, ix: tuple[int, ...], cache: dict) -> tuple[dict, dict]:
+    """그 기간의 (지금 버전, 비교 기준) 환율 배열."""
+    all_local = {
+        st.labs[pk].currency for pk in st.pks
+        if st.labs[pk].currency and st.labs[pk].currency != "USD"
+    } if st.split_fx else set()
+    rc = rate_arrays(db, *st.cur_fx, all_local, ix, cache=cache)
+    rb = rate_arrays(db, *st.base_fx, all_local, ix, cache=cache) if st.split_fx else rc
+    return rc, rb
 
 
 def compute_variance_labs(
@@ -939,33 +1065,30 @@ def compute_variance_labs(
     base_version: str,
     plan_version_code: str | None,
     stage: str = "",
+    with_basis: bool = False,
+    cm: str = "krw",
 ) -> VarianceLabsResult:
-    """증감분석 **연구소별** 요약 표 — 17기간 × 연구소. 계정별 표(compute_variance_table)의 짝이다.
+    """증감분석 **연구소별** 요약 표 — 19기간(연간 · 반기 · 분기 · 월) × 연구소. 계정별 표(compute_variance_table)의 짝이다.
 
     같은 준비물(_variance_setup)로 계산해야 위아래 표 숫자가 맞는다. 인건비 분해는 labor_split 값을
     붙이고, 분해할 수 없는 비교 기준이면 splittable=false다.
+
+    cm: 표시 통화(fx_amounts) — krw 원 | usd $ | loc 연구소 현지통화. 인건비 분해는 원화 금액이라 krw에서만 붙이고,
+    [분석 초안]은 통화와 상관없이 원화 값으로 쓴다. loc에서 통화가 둘 이상 섞인 줄(전체 연구소 등)은 mixed_currency=true다.
     """
     st = _variance_setup(db, ym, version_type, base_version, "ALL", plan_version_code)
 
     # 표의 행: 맨 위 "전체 연구소" + 연구소(파트가 있으면 파트를 합친 연구소 단위)
-    by_code: dict[str, list[str]] = {}
-    names: dict[str, str] = {}
-    for pk in st.pks:
-        lab = st.labs[pk]
-        by_code.setdefault(lab.lab_code, []).append(pk)
-        # 파트별 이름이 아니라 연구소명으로 묶는다 — 표의 한 줄이 연구소다.
-        names.setdefault(lab.lab_code, lab.lab_name)
     groups: list[tuple[str, str, list[str], bool]] = [("ALL", "전체 연구소", list(st.pks), True)]
-    groups += [
-        (code, names[code], gpks, False)
-        for code, gpks in sorted(by_code.items(), key=lambda kv: (st.labs[kv[1][0]].sort_order, kv[0]))
-    ]
+    groups += [(code, name, gpks, False) for code, name, gpks in _lab_groups(st)]
 
     # 인건비 분해: 한 번 준비하고 기간마다 돌린다.
     split_by_period: dict[str, dict[str, LaborSplitLab]] = {}
     try:
+        if cm != "krw":
+            raise HTTPException(status_code=400, detail="인건비 분해는 원화 금액만")
         inp = labor_split_prepare(db, ym, base_version, "ALL", version_type, plan_version_code)
-        for period, ix in PERIOD_IX.items():
+        for period, ix in DETAIL_PERIOD_IX.items():
             res = labor_split_for(db, inp, period, ix)
             # labor_split은 pk 단위다 — 표는 연구소 단위라 파트를 합친다.
             merged: dict[str, LaborSplitLab] = {}
@@ -994,31 +1117,27 @@ def compute_variance_labs(
         split_by_period = {}
 
     # 기간별 환율을 미리 한 번씩 읽는다.
-    all_local = {
-        st.labs[pk].currency for pk in st.pks
-        if st.labs[pk].currency and st.labs[pk].currency != "USD"
-    } if st.split_fx else set()
-    rates_by_period: dict[str, tuple[dict, dict]] = {}
     fx_cache: dict = {}
-    for period, ix in PERIOD_IX.items():
-        rc = rate_arrays(db, *st.cur_fx, all_local, ix, cache=fx_cache)
-        rb = rate_arrays(db, *st.base_fx, all_local, ix, cache=fx_cache) if st.split_fx else rc
-        rates_by_period[period] = (rc, rb)
+    rates_by_period = {period: _period_rates(db, st, ix, fx_cache) for period, ix in DETAIL_PERIOD_IX.items()}
 
     rows: list[VarianceLabRow] = []
     for code, name, gpks, is_total in groups:
         cells: dict[str, VarianceLabCell] = {}
         # 증감사유 초안은 연간 기준 한 개다(사유 칸이 기간별로 나뉘지 않는다).
         draft = ""
-        for period, ix in PERIOD_IX.items():
+        for period, ix in DETAIL_PERIOD_IX.items():
             c = variance_cells(
                 db, st.labs, gpks, st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
-                st.cur_extras, st.base_extras, rates_by_period[period],
+                st.cur_extras, st.base_extras, rates_by_period[period], cm=cm, cp=st.cp,
             )
             tot, lab_cell = c["tot"], c["labor"]
             sp = (split_by_period.get(period) or {}).get(code)
             if period == "y" and not is_total:
-                draft = _lab_draft(st, gpks, c, sp, rates_by_period[period], ix)
+                ck = c if cm == "krw" else variance_cells(
+                    db, st.labs, gpks, st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
+                    st.cur_extras, st.base_extras, rates_by_period[period], cp=st.cp,
+                )
+                draft = _lab_draft(st, gpks, ck, sp, rates_by_period[period], ix)
             cells[period] = VarianceLabCell(
                 base=tot["base"], cur=tot["cur"], diff=tot["cur"] - tot["base"],
                 fx=tot["fx_local"] + tot["fx_usd"], fx_local=tot["fx_local"], fx_usd=tot["fx_usd"],
@@ -1037,15 +1156,32 @@ def compute_variance_labs(
                 hc_effect=sp.hc_effect if sp else 0.0, rate_effect=sp.rate_effect if sp else 0.0,
                 unsplit=sp.unsplit if sp else 0.0,
             )
+        curs = _row_currencies(st, gpks, cm)
         rows.append(VarianceLabRow(
             lab_code=code, lab_name=name, is_total=is_total, cells=cells, reason_draft=draft,
+            currency="" if is_total else " · ".join(sorted(curs)),
+            mixed_currency=cm == "loc" and len(curs) > 1,
         ))
 
     return VarianceLabsResult(
         yyyymm=ym, version_type=version_type, stage=stage,
         base_version=base_version, base_label=st.basis.resolved_label, plan_version_code=st.plan_version_code,
-        labs=rows, fallback_note=st.basis.fallback_note, note=st.note,
+        labs=rows, basis=_basis_rows(st, groups, *rates_by_period["y"]) if with_basis else [],
+        cp_contract=st.cp.contract, cp_note=st.cp.note, fallback_note=st.basis.fallback_note,
+        note=st.note + " " + _CM_UNIT[cm],
     )
+
+
+def _row_currencies(st, pks: list[str], cm: str) -> set[str]:
+    """한 줄(연구소 · 전체)이 표시하는 통화. loc에서 CP는 계약 통화($)로 계산하므로 'USD (계약)'이다."""
+    out: set[str] = set()
+    for pk in pks:
+        lab = st.labs[pk]
+        if cm == "loc" and st.cp.applies(pk, "tot"):
+            out.add("USD (계약)")
+        else:
+            out.add(lab.currency or "USD")
+    return out
 
 
 def compute_variance_table(
@@ -1056,12 +1192,17 @@ def compute_variance_table(
     lab_scope: str,
     plan_version_code: str | None,
     stage: str = "",
+    cm: str = "krw",
 ) -> VarianceTable:
     """증감분석 화면이 그리는 표 전체 — 기간 전부 × 계정 전부.
 
     준비물은 한 번만 만들고 기간만 바꿔 돈다. 기간마다 서버가 따로 계산한다 — 인력(평균)·비율은
     월 값을 더해 분기를 만들 수 없다.
+
+    cm: 표시 통화 krw(원) | usd($) | loc(연구소 현지통화) — 연구소별 요약 표(compute_variance_labs)와 같은 식이다.
+    인건비 분해(인원 · 단가 효과)는 원화 금액이라 krw에서만 붙인다.
     """
+    check_cm(cm)
     st = _variance_setup(db, ym, version_type, base_version, lab_scope, plan_version_code)
     # 기간별 환율을 미리 읽는다 — 추가 행도 같은 환율을 써야 얹힌 계정 합계와 맞는다.
     local_curs = {
@@ -1078,15 +1219,31 @@ def compute_variance_table(
         period: variance_rows(
             variance_cells(
                 db, st.labs, st.pks, st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
-                st.cur_extras, st.base_extras, rates_by_period[period],
+                st.cur_extras, st.base_extras, rates_by_period[period], cm=cm, cp=st.cp,
             )
         )
         for period, ix in DETAIL_PERIOD_IX.items()
     }
 
+    # CP 개발비(매출) · 인건비는 계약 금액이고 하위 계정은 PL이라 위아래 합이 어긋난다 — 그 차이(계약 − PL)를 줄로 준다.
+    cp_adjust: dict[str, list[VarianceRow]] = {}
+    if st.cp.contract and CP_PK in st.pks:
+        for period, ix in DETAIL_PERIOD_IX.items():
+            contract, pl = (
+                variance_cells(
+                    db, st.labs, [CP_PK], st.cur_d, st.base_d, ix, st.cur_fx, st.base_fx, st.split_fx,
+                    st.cur_extras, st.base_extras, rates_by_period[period], cm=cm, cp=cp,
+                )
+                for cp in (st.cp, NO_CP)
+            )
+            gap = {key: {f: contract[key][f] - pl[key][f] for f in contract[key]} for key in contract}
+            cp_adjust[period] = [r for r in variance_rows(gap) if r.category_key in CONTRACT_KEYS]
+
     # 인건비 분해도 같이 담는다(인건비 행 펼침). 분해할 수 없으면 빈 dict — 0으로 주면 "분해했는데 0"으로 읽힌다.
     split: dict[str, LaborSplitTotals] = {}
     try:
+        if cm != "krw":
+            raise HTTPException(status_code=400, detail="인건비 분해는 원화 금액만")
         inp = labor_split_prepare(db, ym, base_version, lab_scope, version_type, plan_version_code)
         split = {}
         for period, ix in DETAIL_PERIOD_IX.items():
@@ -1104,7 +1261,10 @@ def compute_variance_table(
         plan_version_code=st.plan_version_code,
         periods=periods,
         labor_split=split,
-        extras=extra_variance_rows(st, rates_by_period),
+        extras=extra_variance_rows(st, rates_by_period, cm),
+        cp_contract=st.cp.contract and CP_PK in st.pks,
+        cp_note=st.cp.note if CP_PK in st.pks else "",
+        cp_adjust=cp_adjust,
         fallback_note=st.basis.fallback_note,
-        note=st.note,
+        **_cm_fields(st, cm),
     )

@@ -19,7 +19,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.accounts.overseas.cost_groups import AGGREGATE_ROWS, CATEGORY_LABELS, resolve_leaves
+from app.accounts.overseas.cost_groups import AGGREGATE_ROWS, CATEGORY_LABELS
 from app.accounts.overseas.schemas import (
     VarianceSimApplied,
     VarianceSimBasisRow,
@@ -35,13 +35,15 @@ from app.accounts.overseas.schemas import (
     VarianceSimRow,
     VarianceSimSide,
 )
-from app.accounts.overseas.services.aggregate import extra_row_months, extra_total, group_tree
+from app.accounts.overseas.services.aggregate import CP_PK, extra_row_months
+from app.accounts.overseas.services.cp_basis import CpBasis, cp_basis
 from app.accounts.overseas.services.fxcalc import rate_arrays
 from app.accounts.overseas.services.labs import ACCOUNT_KEY
 from app.accounts.overseas.services.variance import (
     DETAIL_PERIOD_IX,
     _extra_rows_at,
     _non_labor_keys,
+    side_usd,
     variance_cells,
 )
 from app.accounts.overseas.services.versions import (
@@ -54,7 +56,7 @@ from app.accounts.overseas.services.versions import (
     ym_label,
 )
 from app.db.session import SCENARIO_PICK
-from app.shared.core.periods import month_value, ym_month, ym_year
+from app.shared.core.periods import ym_month, ym_year
 from app.shared.core.values import n
 from app.shared.models.common import CostEntry, is_scenario_code
 from app.shared.models.generic import VarianceSimPattern
@@ -243,6 +245,7 @@ class _Sim:
     base_fx: tuple
     has_a: bool
     has_b: bool
+    cp: CpBasis
 
 
 def _setup(db: Session, a: tuple, b: tuple, a_sc: str | None, b_sc: str | None) -> _Sim:
@@ -264,10 +267,17 @@ def _setup(db: Session, a: tuple, b: tuple, a_sc: str | None, b_sc: str | None) 
         base_fx = cur_fx
     elif not has_a:
         cur_fx = base_fx
-    return _Sim(labs, sorted(labs), cur_d, base_d, cur_extras, base_extras, cur_fx, base_fx, has_a, has_b)
+    cp = cp_basis(
+        db, a, b, bool(cur_d.get(CP_PK)), bool(base_d.get(CP_PK)),
+        a_year * 100 + a_month, b_year * 100 + b_month, side_label(*a), side_label(*b),
+    )
+    return _Sim(labs, sorted(labs), cur_d, base_d, cur_extras, base_extras, cur_fx, base_fx, has_a, has_b, cp)
 
 
 def _lab_currency(st: _Sim, pks: list[str]) -> str:
+    """계산에 쓰는 통화. 계약 금액으로 보는 CP는 계약 통화인 USD다."""
+    if any(st.cp.applies(pk, "tot") for pk in pks):
+        return "USD"
     return next((st.labs[pk].currency for pk in pks if st.labs[pk].currency), "") or "USD"
 
 
@@ -363,16 +373,6 @@ class _Fmt:
         return ("" if v > 0 else "△") + _num_txt(abs(k), 1) + unit + (" ↑" if v > 0 else "")
 
 
-def _side_amounts(st: _Sim, data: dict, extras: dict, pks: list[str], group: str, j: int) -> float:
-    """그 달(j) 그 묶음(tot · labor)의 $ 금액 — 추가 행 포함."""
-    leaves, tree = resolve_leaves(group), group_tree(group)
-    total = 0.0
-    for pk in pks:
-        cats, extra = data.get(pk, {}), extras.get(pk, {})
-        total += sum(n(month_value(cats, leaf, j)) for leaf in leaves) + extra_total(extra, tree, j)
-    return total
-
-
 def _reason_draft(
     st: _Sim, pks: list[str], cells: dict, cm: str, ia: tuple, ib: tuple, rc: dict, rb: dict,
 ) -> str:
@@ -391,9 +391,17 @@ def _reason_draft(
     def block(lines: list[str]) -> str:
         return "[증감사유 초안]\n" + "\n".join("· " + x for x in lines)
 
-    if not any(_side_amounts(st, st.cur_d, st.cur_extras, pks, "tot", j) for j in ia):
+    # 계약 금액은 분기 말에만 있다 — 0인 달을 "데이터 없음"으로 읽지 않게 CP는 올라온 값이 있나로 본다.
+    contract = any(st.cp.applies(pk, "tot") for pk in pks)
+
+    def empty(side: str, ix: tuple) -> bool:
+        if contract:
+            return not (st.cur_d if side == "cur" else st.base_d).get(CP_PK)
+        return not any(side_usd(st, side, pks, "tot", j) for j in ix)
+
+    if empty("cur", ia):
         return block(["A에 이 연구소 데이터가 없습니다"])
-    if not any(_side_amounts(st, st.base_d, st.base_extras, pks, "tot", j) for j in ib):
+    if empty("base", ib):
         return block(["B에 이 연구소 데이터가 없습니다"])
 
     t, lb = cells["tot"], cells["labor"]
@@ -409,15 +417,15 @@ def _reason_draft(
     # 인건비: 인원 효과 · 인당 단가 효과
     cu2 = cu if lc else "$"
 
-    def labor_local(data, extras, rates, ix):
+    def labor_local(side, rates, ix):
         total = 0.0
         for j in ix:
-            usd = _side_amounts(st, data, extras, pks, "labor", j)
+            usd = side_usd(st, side, pks, "labor", j)
             lr = (rates.get(lc) or [0.0] * 12)[j] if lc else 0.0
             total += usd * (lr if lr > 0 else 1.0)
         return total
 
-    l1, l0 = labor_local(st.cur_d, st.cur_extras, rc, ia), labor_local(st.base_d, st.base_extras, rb, ib)
+    l1, l0 = labor_local("cur", rc, ia), labor_local("base", rb, ib)
     h1, h0 = cells["hc"]["cur"], cells["hc"]["base"]
     if abs(lb["fx_outside"]) >= threshold and h0 > 0 and h1 > 0:
         n_a, n_b = len(ia), len(ib)
@@ -529,11 +537,17 @@ def compute_variance_sim(
         rc, rb, ia, ib = rates[key]
         return variance_cells(
             db, st.labs, pks, st.cur_d, st.base_d, ia, st.cur_fx, st.base_fx, True,
-            st.cur_extras, st.base_extras, (rc, rb), base_ix=ib, cm=cm,
+            st.cur_extras, st.base_extras, (rc, rb), base_ix=ib, cm=cm, cp=st.cp,
         )
 
     def mixed(pks: list[str]) -> bool:
-        return cm == "loc" and len({st.labs[pk].currency or "USD" for pk in pks}) > 1
+        return cm == "loc" and len({_lab_currency(st, [pk]) for pk in pks}) > 1
+
+    def shown_currency(pks: list[str]) -> str:
+        """통화 칸. 현지통화 표에서 CP는 계약 금액($)이라 그렇게 적고, 나머지 표는 연구소 통화 그대로다."""
+        if any(st.cp.applies(pk, "tot") for pk in pks):
+            return "USD (계약)" if cm == "loc" else next((st.labs[pk].currency for pk in pks if st.labs[pk].currency), "USD")
+        return _lab_currency(st, pks)
 
     # 연구소별 요약: 맨 위 "전체 연구소" + 연구소(파트를 합친 연구소 단위).
     by_code: dict[str, list[str]] = {}
@@ -573,7 +587,7 @@ def compute_variance_sim(
                         ))
         lab_rows.append(VarianceSimLabRow(
             lab_code=code, lab_name=name, is_total=is_total,
-            currency="" if is_total else _lab_currency(st, gpks), cells=cells, reason_draft=draft,
+            currency="" if is_total else shown_currency(gpks), cells=cells, reason_draft=draft,
         ))
 
     # 계정별 상세: 고른 연구소(또는 전체).
@@ -589,16 +603,16 @@ def compute_variance_sim(
             lc, cur = _local_code(st, gpks), _lab_currency(st, gpks)
             for part in ("인건비", "인건비外"):
                 for ja, jb in zip(ia, ib):
-                    def usd(data, extras, j):
-                        labor = _side_amounts(st, data, extras, gpks, "labor", j)
-                        return labor if part == "인건비" else _side_amounts(st, data, extras, gpks, "tot", j) - labor
+                    def usd(side, j):
+                        labor = side_usd(st, side, gpks, "labor", j)
+                        return labor if part == "인건비" else side_usd(st, side, gpks, "tot", j) - labor
                     la = (rc.get(lc) or [0.0] * 12)[ja] if lc else 0.0
                     lb = (rb.get(lc) or [0.0] * 12)[jb] if lc else 0.0
                     if not (la > 0 and lb > 0):
                         la = lb = 1.0
                     basis.append(VarianceSimBasisRow(
                         lab_code=code, lab_name=name, currency=cur, part=part, a_month=ja + 1, b_month=jb + 1,
-                        a_usd=usd(st.cur_d, st.cur_extras, ja), b_usd=usd(st.base_d, st.base_extras, jb),
+                        a_usd=usd("cur", ja), b_usd=usd("base", jb),
                         a_krw_rate=rc["USD"][ja], b_krw_rate=rb["USD"][jb], a_loc_rate=la, b_loc_rate=lb,
                     ))
 
@@ -615,9 +629,12 @@ def compute_variance_sim(
         "usd": "증감 = A − B = 환차(현지→$) + 환차外. 금액 단위는 $다.",
         "loc": "증감 = A − B (연구소 현지통화, 환차 없음). 통화가 섞이는 합계는 비운다. 금액 단위는 현지통화다.",
     }[cm]
+    if st.cp.note:
+        note += " " + st.cp.note + ("." if st.cp.contract else "")
     return VarianceSimResult(
         a=side(a, st.has_a), b=side(b, st.has_b), cm=cm, a_period=pa, b_period=pb, period_list=plist,
         lab_scope=(lab_scope or "ALL"), labs=lab_rows, periods=periods, basis=basis, checks=checks, note=note,
+        cp_contract=st.cp.contract, cp_note=st.cp.note,
     )
 
 

@@ -6,6 +6,7 @@
 
 import asyncio
 import os
+import re
 from typing import Any
 
 import httpx
@@ -14,6 +15,8 @@ from mcp.server.mcpserver import MCPServer
 from app.accounts.overseas.services.aggregate import ANCHORABLE, TOP_ANCHOR, TOP_REF_ANCHOR, TOT_TREE
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS, COST_GROUP_DEFS, GROUP_CALC, resolve_leaves
 from app.accounts.overseas.services.cost_adjust import forecast_months
+from app.accounts.overseas.services import cost_metric
+from app.accounts.overseas.services.cost_sandbox import HWPX_GUIDE, INPUT_GUIDE, PDF_GUIDE
 from app.accounts.overseas.services import upload_pending
 
 API_BASE = os.environ.get("SLSI_API_BASE", "http://localhost:8000/api/v1")
@@ -168,27 +171,53 @@ async def delete_lab_sheet(lab_code: str, sheet_key: str) -> Any:
     return await _delete("/overseas/lab-sheets", {"lab_code": lab_code, "sheet_key": sheet_key})
 
 
-def _compute_stats(months: dict[str, float]) -> dict[str, Any]:
+NO_VALUE_NOTE = "값 없음 — 모든 달이 빈칸이다(0이 아니다). 0으로 답하지 말고 값이 없다고 알려라."
+
+
+def _compute_stats(months: dict[str, float | None]) -> dict[str, Any]:
     """월별 금액에서 sum/avg/max/min/전월대비 증감률을 직접 계산해 넣는다 — LLM이 월별 숫자를 직접
-    더하거나 어느 게 최댓값인지 훑다가 생기는 오차를 원천적으로 없애려는 목적."""
+    더하거나 어느 게 최댓값인지 훑다가 생기는 오차를 원천적으로 없애려는 목적.
+
+    빈칸(None)인 달은 0으로 치지 않고 건너뛴다 — 0으로 치면 평균이 낮아진다. 통계는 값이 있는 달만으로 내고,
+    어느 달이 비었는지 blank_months로 알린다. 달은 있는데 전부 빈칸이면 통계를 내지 않는다(sum · avg가 null)."""
     periods = sorted(int(p) for p in months)
-    vals = [months[str(p)] for p in periods]
+    filled = [p for p in periods if months[str(p)] is not None]
+    if periods and not filled:
+        return {"sum": None, "avg": None, "mom_pct_change": {}, "blank_months": periods, "note": NO_VALUE_NOTE}
+    vals = [months[str(p)] for p in filled]
     stats: dict[str, Any] = {
         "sum": round(sum(vals), 2),
         "avg": round(sum(vals) / len(vals), 2) if vals else 0.0,
     }
-    if periods:
-        max_p = max(periods, key=lambda p: months[str(p)])
-        min_p = min(periods, key=lambda p: months[str(p)])
+    if filled:
+        max_p = max(filled, key=lambda p: months[str(p)])
+        min_p = min(filled, key=lambda p: months[str(p)])
         stats["max"] = {"month": max_p, "amount": months[str(max_p)]}
         stats["min"] = {"month": min_p, "amount": months[str(min_p)]}
     mom: dict[str, float] = {}
     for prev_p, cur_p in zip(periods, periods[1:]):
         prev_v, cur_v = months[str(prev_p)], months[str(cur_p)]
-        if prev_v != 0:
+        # 앞뒤 달 가운데 하나라도 빈칸이면 전월 대비를 내지 않는다.
+        if prev_v is not None and cur_v is not None and prev_v != 0:
             mom[str(cur_p)] = round((cur_v - prev_v) / abs(prev_v) * 100, 2)
     stats["mom_pct_change"] = mom  # 그 달이 "전월 대비 몇 % 증감"인지, period(월) -> % 로
+    if len(filled) < len(periods):
+        stats["blank_months"] = [p for p in periods if months[str(p)] is None]
+        stats["note"] = "빈칸인 달(blank_months)은 합계 · 평균에서 뺐다 — 평균은 값이 있는 달 수로 나눈 값이다."
     return stats
+
+
+def _sum_leaves_by_month(rows: list[dict[str, Any]], leaves: set[str]) -> dict[str, float | None]:
+    """집계 행의 월별 값 = 그 달 리프 계정의 합. 빈칸인 리프는 건너뛰고, 그 달 리프가 전부 빈칸이면 그 달도 빈칸이다."""
+    months: dict[str, float | None] = {}
+    for r in rows:
+        if r["category_key"] not in leaves:
+            continue
+        key = str(r["month"])
+        months.setdefault(key, None)
+        if r["amount"] is not None:
+            months[key] = round((months[key] or 0.0) + r["amount"], 2)
+    return months
 
 
 def _summarize_cost_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -271,12 +300,7 @@ async def get_cost_group(group_key: str, yyyymm: int, version_type: str, lab_pk:
         return {"error": f"알 수 없는 group_key: {group_key!r} (유효값: {', '.join(GROUP_CALC)})"}
     leaves = set(_resolve_leaves(group_key))
     rows = await _get("/overseas/cost-entries", {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk})
-    months: dict[str, float] = {}
-    for r in rows:
-        if r["category_key"] not in leaves:
-            continue
-        key = str(r["month"])
-        months[key] = round(months.get(key, 0.0) + r["amount"], 2)
+    months = _sum_leaves_by_month(rows, leaves)
     result: dict[str, Any] = {
         "lab_pk": lab_pk, "version_type": version_type, "group_key": group_key, "yyyymm": yyyymm, "months": months,
         "leaves_summed": sorted(leaves),
@@ -289,12 +313,7 @@ async def _lab_series(yyyymm: int, version_type: str, lab_pk: str, category_key:
     if group_key:
         leaves = set(_resolve_leaves(group_key))
         rows = await _get("/overseas/cost-entries", {"yyyymm": yyyymm, "version_type": version_type, "lab_pk": lab_pk})
-        months: dict[str, float] = {}
-        for r in rows:
-            if r["category_key"] not in leaves:
-                continue
-            key = str(r["month"])
-            months[key] = round(months.get(key, 0.0) + r["amount"], 2)
+        months = _sum_leaves_by_month(rows, leaves)
     else:
         rows = await _get(
             "/overseas/cost-entries",
@@ -341,6 +360,322 @@ async def list_cost_across_labs(
             if lab.get("is_active", True) and (lab.get("part_code") or "").upper() != "TOTAL"
         ]
     return await asyncio.gather(*(_lab_series(yyyymm, version_type, pk, category_key, group_key) for pk in lab_pks))
+
+
+# 모델에게 돌려주는 칸 수 상한. 수천 칸을 넘기면 모델이 옮겨 적다가 숫자를 틀린다 — 넘으면 값 없이 좁히라고 답한다.
+COST_TABLE_MAX_CELLS = 1200
+
+
+@mcp.tool(
+    description=(
+        "취합 비용표를 여러 해 · 여러 연구소 · 여러 계정으로 한 번에 조회한다(읽기 전용). '24년부터 26년까지', "
+        "'작년이랑 올해', '연구소별 3개년 인건비'처럼 한 해를 넘는 기간이나 표를 통째로 볼 때 쓴다. "
+        "yyyymm · version_type · scenario_code는 화면이 보는 버전으로 서버가 채운다(네가 정하지 않는다). "
+        "from_year · to_year: 조회할 연도 범위(예: 2024, 2026). 비우면 화면 버전의 해 하나. "
+        "version_types: 버전마다 펼치기 — ['forecast'](속보) · ['actual'](실적) · ['forecast', 'actual'](둘 다). 주면 "
+        "범위 안 달마다(화면 버전의 달까지) 그 버전을 하나씩 읽어 버전마다 그 해 1~12월 · 1~4Q · 연간을 옆으로 잇는다"
+        "(grain은 쓰이지 않는다). 비우면 해마다 버전 하나다. "
+        "grain: month(월) | quarter(분기) | year(연) — 물은 단위에 맞춰 골라라. 분기 · 연간 값은 서버가 계산한다"
+        "(인력은 평균, 금액은 합계 — 금액의 평균이 아니다. 평균 · 인당 값 · 비중 · 증감률은 get_cost_metric으로 구한다). "
+        "연구소: labs에 연구소 코드('SARC') · 파트 pk('SARC:CPU') · 'ALL'을 나열하거나, labs를 비우고 split을 "
+        "sum(전체 연구소 한 묶음, 기본) | lab(연구소마다) | part(파트마다)로 줘라. "
+        f"categories: 계정 키 목록 — {COST_CATEGORY_KEYS} · 집계 행({', '.join(GROUP_CALC)}) · tot(개발비(매출)) · "
+        "B(MARK UP) · pct(%). 표에 보이는 줄 이름(추가 행 이름 포함)으로 적어도 된다. 비우면 표의 모든 줄이라 "
+        "칸이 많아진다 — 물은 계정만 넣어라. "
+        "value: final(최종 = 원본 + 조정, 기본) | orig(원본) | adjust(조정값만). "
+        "결과: sources = 해마다 읽은 버전(label · has_data · note) — 화면 버전이 담은 해는 화면 버전, 그보다 앞선 "
+        "해는 그 해 12월 실적이다(version_types를 주면 펼친 버전마다 하나). has_data=false인 해(버전)는 값이 전부 null이고 "
+        "note가 이유다 — 버전마다 펼칠 때는 그 버전의 열이 아예 없다. rows[].values = "
+        "기간 키('2025' · '2025-Q1' · '2025-01' · 버전마다면 '202503-forecast-01' · '202503-forecast-Q1' · '202503-forecast-Y') → 값. format이 usd면 $ 단위(K$ 아님), hc면 명, pct면 %. "
+        "null은 0이 아니라 '올라온 값이 없음'이다. too_large=true가 오면 값이 없다 — message대로 좁혀 다시 불러라. "
+        "saved: 저장한 조회 이름. 주면 그 조회의 조건(연도 · 단위 · 연구소 · 계정 · 값)으로 읽는다 — 이때 grain 등 "
+        "나머지 조건 인자는 쓰이지 않는다."
+    )
+)
+async def get_cost_table(
+    yyyymm: int,
+    version_type: str,
+    grain: str = "year",
+    from_year: int | None = None,
+    to_year: int | None = None,
+    labs: list[str] | None = None,
+    split: str = "sum",
+    categories: list[str] | None = None,
+    value: str = "final",
+    scenario_code: str | None = None,
+    saved: str | None = None,
+    version_types: list[str] | None = None,
+) -> Any:
+    name, query, error = await _cost_query_body(
+        yyyymm, version_type, scenario_code, saved,
+        {"from_year": from_year, "to_year": to_year, "grain": grain, "labs": labs or None, "split": split,
+         "categories": categories or None, "value": value, "version_types": version_types or None},
+    )
+    if error:
+        return {"error": error}
+    out = await _post("/overseas/cost-query", query)
+    head = {"query": query, "summary": out["summary"], "scenario_code": out["scenario_code"], "sources": out["sources"]}
+    if name:
+        head["saved"] = name
+    if out["n_cells"] > COST_TABLE_MAX_CELLS:
+        return {
+            **head, "too_large": True, "n_rows": len(out["series"]), "n_periods": len(out["periods"]),
+            "message": (
+                f"{len(out['series'])}줄 × {len(out['periods'])}기간 = {out['n_cells']}칸이라 한 번에 읽을 수 없다"
+                f"(상한 {COST_TABLE_MAX_CELLS}칸). categories로 계정을 고르거나, 연구소를 줄이거나, grain을 quarter · year로 "
+                "바꿔 다시 불러라. 표 전체를 보려는 요청이면 좁히지 말고, 답 아래 [결과 보기]에서 전체 표와 엑셀을 받을 수 "
+                "있다고 안내해라(화면이 이 조건으로 다시 조회해 보여준다)."
+            ),
+        }
+    keys = [p["key"] for p in out["periods"]]
+    return {
+        **head,
+        "unit": "format: usd = $ 단위(K$ 아님) · hc = 명 · pct = %. null = 올라온 값이 없음(0이 아니다).",
+        "rows": [
+            {
+                "scope": r["scope"], "lab": r["scope_label"], "key": r["key"], "label": r["label"], "format": r["format"],
+                "values": {k: (None if v is None else round(v, 2)) for k, v in zip(keys, r["values"])},
+            }
+            for r in out["series"]
+        ],
+    }
+
+
+async def _cost_query_body(
+    yyyymm: int, version_type: str, scenario_code: str | None, saved: str | None, spec: dict[str, Any]
+) -> tuple[str | None, dict[str, Any], str | None]:
+    """조회 조건을 API 본문으로 — (저장한 조회 이름, 본문, 실패 안내). saved를 주면 저장한 조건이 spec을 대신한다."""
+    name = None
+    if saved:
+        found = await _saved_query(saved)
+        if found is None:
+            return None, {}, await _no_saved_query(saved)
+        name, spec = found["name"], found["spec"]
+    query = {
+        k: v for k, v in {"yyyymm": yyyymm, "version_type": version_type, "scenario_code": scenario_code, **spec}.items()
+        if v is not None
+    }
+    return name, query, None
+
+
+@mcp.tool(
+    description=(
+        "취합 비용표 조회 결과를 파이썬 코드로 가공한다(읽기 전용 — 데이터는 바뀌지 않는다). 정렬 · 걸러내기 · 피벗 · "
+        "모양 바꾸기처럼 조회 값을 다시 엮어야 하는 요청, 그리고 원하는 모양의 엑셀 · 그림 · PDF · PPT · "
+        "한글(hwpx) 파일을 만들어 달라는 요청에 쓴다. 값을 그대로 보는 요청은 get_cost_table, 평균 · 인당 값 · 비중 · "
+        "증감률을 숫자로 답하는 요청은 get_cost_metric이다. "
+        "metric · basis(· sort · by_year): 파일 · 그림에 평균 · 인당 값 · 비중 · 증감률이 들어가야 하면 get_cost_metric과 "
+        "같은 값을 넣어라(sort를 주면 metric.csv가 그 순서로 온다 — 코드에서 다시 정렬하지 말고 파일 순서를 그대로 써라) — 서버가 계산한 결과가 ../in/metric.csv(scope, lab, key, label, format, period, value, 계산에 넣은 값들, "
+        "note)와 ../in/metric.json으로 같이 온다. 코드에서 이 계산을 직접 하지 말고 그 파일의 value를 그대로 써라. basis는 "
+        "사용자가 고른 것만 넣는다(get_cost_metric 설명과 같다). "
+        "조회 조건 인자(from_year · to_year · grain · labs · split · categories · value · saved)는 get_cost_table과 같고, "
+        "yyyymm · version_type · scenario_code는 서버가 화면 값으로 채운다. 서버가 그 조건으로 조회한 결과를 파일로 넘기고 "
+        "code를 격리된 곳에서 한 번 실행한다. "
+        f"code: {INPUT_GUIDE} "
+        "쓸 수 있는 것: 파이썬 표준 라이브러리 · pandas · openpyxl · matplotlib(한글 글꼴이 설정돼 있다 — 글꼴 설정을 바꾸지 마라) · "
+        "python-pptx · python-hwpx · reportlab. "
+        f"{HWPX_GUIDE} "
+        f"{PDF_GUIDE} "
+        "네트워크 · 다른 파일 · DB에는 닿지 않는다. 20초 안에 끝나야 한다. "
+        "결과: ok · output(코드가 print한 글) · error(실패했을 때의 오류 글) · files(만든 파일 이름과 크기) · "
+        "sources(해마다 읽은 버전). ok=false면 error를 보고 코드를 고쳐 다시 불러라. "
+        "skill: load_skill로 읽은 스킬의 파일(양식 · 코드)을 쓸 때만 그 스킬 이름을 넣는다 — 그 파일들이 조회 결과와 같은 "
+        "../in/ 폴더에 놓인다."
+    )
+)
+async def run_cost_analysis(
+    code: str,
+    yyyymm: int,
+    version_type: str,
+    grain: str = "year",
+    from_year: int | None = None,
+    to_year: int | None = None,
+    labs: list[str] | None = None,
+    split: str = "sum",
+    categories: list[str] | None = None,
+    value: str = "final",
+    scenario_code: str | None = None,
+    saved: str | None = None,
+    skill: str | None = None,
+    metric: str | None = None,
+    basis: str | None = None,
+    sort: str | None = None,
+    by_year: bool = False,
+) -> Any:
+    name, query, error = await _cost_query_body(
+        yyyymm, version_type, scenario_code, saved,
+        {"from_year": from_year, "to_year": to_year, "grain": grain, "labs": labs or None, "split": split,
+         "categories": categories or None, "value": value},
+    )
+    if error:
+        return {"error": error}
+    pick = None
+    if metric:
+        basis, ask = _metric_basis(metric, basis, query)
+        if ask:
+            return {"error": ask}
+        pick = {"metric": metric, "basis": basis, "sort": sort or None, "by_year": by_year}
+    out = await _post("/overseas/cost-analysis", {"query": query, "code": code, "skill": skill or None, "metric": pick})
+    result: dict[str, Any] = {
+        "query": query, "summary": out["summary"], "sources": out["sources"], "ok": out["ok"], "output": out["stdout"],
+        "files": out["files"],
+    }
+    if name:
+        result["saved"] = name
+    if not out["ok"]:
+        result["error"] = "20초 안에 끝나지 않아 멈췄다." if out["timed_out"] else out["stderr"][-3000:]
+    if out["dropped"]:
+        result["dropped"] = out["dropped"]
+    return result
+
+
+def _metric_basis(metric: str, basis: str | None, query: dict[str, Any]) -> tuple[str | None, str | None]:
+    """표준 계산식의 기준 — (쓸 기준, 사용자에게 물으라는 글). 고를 것이 하나뿐이면 그것을 쓰고, 여럿인데 기준이
+    없거나 이 조건에서 못 쓰는 기준이면 계산하지 않고 보기를 돌려준다."""
+    if metric not in cost_metric.METRICS:
+        return None, f"알 수 없는 metric: {metric!r} (유효값: {', '.join(cost_metric.METRICS)})"
+    opts = cost_metric.options(
+        metric, query.get("from_year"), query.get("to_year"), query.get("split") or "sum", query.get("labs"))
+    if len(opts) == 1:
+        return opts[0].key, None
+    if basis in {b.key for b in opts}:
+        return basis, None
+    return None, cost_metric.ask_text(metric, opts)
+
+
+@mcp.tool(
+    description=(
+        "취합 비용표의 평균 · 인당 값 · 비중 · 증감률을 서버가 정해 둔 식으로 계산한다(읽기 전용). '월평균' · '23~26년 평균' · "
+        "'인당 인건비' · '연구소별 인건비 비중' · '전년 대비 증감률'처럼 이 네 가지를 숫자로 묻는 질문은 전부 이 도구다 — "
+        "get_cost_table 값을 calculate로 나누거나 코드로 계산하지 마라. 연구소가 여럿이어도 한 번에 계산한다. "
+        "metric: average(평균) | per_head(인당 값) | share(비중) | change(증감률). "
+        "basis: 어느 식으로 계산할지 — **사용자가 말했거나 물어서 고른 것만** 넣는다. 사용자가 말하지 않았으면 비워서 불러라: "
+        "서버가 계산하지 않고 물을 보기를 돌려주니 그 보기를 사용자에게 그대로 물어라(네가 고르지 마라). "
+        "average: month(월평균) | year(연평균) · per_head: avg_hc(평균 인원 기준) | last_hc(연말 인원 기준) · "
+        "share: labs(전체 연구소 합계 중 연구소 비중) | A(개발비 중 계정 비중) | tot(개발비(매출) 중 계정 비중) · "
+        "change: prev_year(전년 대비) | prev_month(전월 대비). 고를 것이 하나뿐인 조건(예: 한 해의 평균 = 월평균)은 서버가 채운다. "
+        "조회 조건(from_year · to_year · labs · split · categories · value · saved)은 get_cost_table과 같고 grain은 식이 정한다. "
+        "categories는 꼭 넣어라(물은 계정만). 연구소: 사용자가 연구소를 말했으면 labs, '연구소별'이면 split='lab', 전체 합이면 "
+        "split='sum' — 전체 합인지 연구소별인지 알 수 없으면 부르기 전에 물어라. "
+        "sort: desc(높은 순) | asc(낮은 순) — 마지막 기간의 값으로 줄을 세운다. by_year: 평균을 해마다 따로 낼 때 true"
+        "(false면 조회한 기간 전체가 한 값). yyyymm · version_type · scenario_code는 서버가 화면 값으로 채운다. "
+        "결과: basis_label · formula(쓴 식) · unit · sources(해마다 읽은 버전) · rows[].cells[] = period · value(계산한 값, "
+        "null이면 계산하지 않은 것 — note가 이유) · inputs(계산에 넣은 값) · explain(서버가 쓴 설명). 답에는 value와 inputs의 "
+        "숫자를 그대로 옮겨 적고, 답 끝에 explain 문장을 고치지 말고 그대로 붙여라(기준 · 읽은 버전 · 빠진 칸을 네 말로 바꾸지 마라)."
+    )
+)
+async def get_cost_metric(
+    metric: str,
+    yyyymm: int,
+    version_type: str,
+    basis: str | None = None,
+    from_year: int | None = None,
+    to_year: int | None = None,
+    labs: list[str] | None = None,
+    split: str = "sum",
+    categories: list[str] | None = None,
+    value: str = "final",
+    scenario_code: str | None = None,
+    saved: str | None = None,
+    sort: str | None = None,
+    by_year: bool = False,
+) -> Any:
+    name, query, error = await _cost_query_body(
+        yyyymm, version_type, scenario_code, saved,
+        {"from_year": from_year, "to_year": to_year, "labs": labs or None, "split": split,
+         "categories": categories or None, "value": value},
+    )
+    if error:
+        return {"error": error}
+    basis, ask = _metric_basis(metric, basis, query)
+    if ask:
+        return {"ask_user": ask}
+    out = await _post("/overseas/cost-metric", {
+        **query, "metric": metric, "basis": basis, "sort": sort or None, "by_year": by_year})
+    if sum(len(r["cells"]) for r in out["rows"]) > COST_TABLE_MAX_CELLS:
+        return {
+            "too_large": True,
+            "message": "칸이 너무 많아 한 번에 읽을 수 없다. 연구소나 연도 범위를 줄여 다시 불러라.",
+        }
+    notes: list[str] = []
+    for r in out["rows"]:
+        for c in r["cells"]:
+            if c["note"] and c["note"] not in notes:
+                notes.append(c["note"])
+            if not c["note"]:
+                del c["note"]
+    if name:
+        out["saved"] = name
+    # 답에 붙일 설명은 서버가 쓴다 — 모델이 버전 · 빠진 달을 옮기며 다른 달로 바꿔 적는 일이 있다.
+    years = " · ".join(
+        f"{x['year']}년 {x['label']}" + ("" if x["has_data"] else "(데이터 없음)") for x in out["sources"])
+    out["explain"] = " ".join(
+        [f"계산 기준: {out['basis_label']} = {out['formula']}.", f"읽은 버전: {years}."]
+        + [f"{n}" for n in notes[:5]]
+    )
+    return out
+
+
+async def _saved_query(name: str) -> dict[str, Any] | None:
+    """이름으로 저장한 조회를 찾는다(앞뒤 빈칸만 떼고 글자 그대로 비교)."""
+    want = name.strip()
+    return next((q for q in await _get("/overseas/cost-queries") if q["name"] == want), None)
+
+
+async def _no_saved_query(name: str) -> str:
+    names = " · ".join(q["name"] for q in await _get("/overseas/cost-queries"))
+    return f"'{name}' 조회가 없다. 저장된 조회: {names or '없음'}. 지어내지 말고 사용자에게 이름을 확인해라."
+
+
+@mcp.tool(
+    description=(
+        "저장한 조회 목록 — 이름, 조건을 한 줄로 푼 글(summary), 조건(spec). '저장한 조회 뭐 있어?'에 쓴다. "
+        "저장한 조회를 열 때는 get_cost_table(saved=이름)을 불러라."
+    )
+)
+async def list_cost_queries() -> Any:
+    return await _get("/overseas/cost-queries")
+
+
+@mcp.tool(
+    description=(
+        "조회 조건에 이름을 붙여 저장한다('이 조회 저장해줘' · '매달 보게 저장해둬'). 조건 인자는 get_cost_table과 같다 — "
+        "방금 조회한 조건을 저장하려면 그 결과의 query에서 from_year · to_year · grain · labs · split · categories · "
+        "value · version_types를 그대로 옮겨라. 기준 버전(yyyymm · version_type · scenario_code)은 저장하지 않는다 — 열 때 화면이 보는 "
+        "버전으로 다시 읽는다. name은 사용자가 말한 이름 그대로 넣고, 말하지 않았으면 부르지 말고 이름을 물어라. "
+        "같은 이름이 이미 있으면 409로 실패한다 — 그때는 지금 저장된 조건을 사용자에게 알리고 바꿀지 물은 뒤, "
+        "바꾸겠다고 하면 overwrite=true로 다시 불러라."
+    )
+)
+async def save_cost_query(
+    name: str,
+    grain: str,
+    from_year: int | None = None,
+    to_year: int | None = None,
+    labs: list[str] | None = None,
+    split: str = "sum",
+    categories: list[str] | None = None,
+    value: str = "final",
+    overwrite: bool = False,
+    version_types: list[str] | None = None,
+) -> Any:
+    spec = {
+        k: v for k, v in {
+            "from_year": from_year, "to_year": to_year, "grain": grain, "labs": labs or None, "split": split,
+            "categories": categories or None, "value": value, "version_types": version_types or None,
+        }.items() if v is not None
+    }
+    return await _post("/overseas/cost-queries", {"name": name, "spec": spec, "overwrite": overwrite})
+
+
+@mcp.tool(description="저장한 조회 하나를 이름으로 지운다. 조회 조건만 지워지고 비용 값은 그대로다.")
+async def delete_cost_query(name: str) -> Any:
+    found = await _saved_query(name)
+    if found is None:
+        return {"error": await _no_saved_query(name)}
+    r = await _client.delete(f"/overseas/cost-queries/{found['id']}")
+    r.raise_for_status()
+    return {"deleted": found["name"]}
 
 
 @mcp.tool(
@@ -515,6 +850,22 @@ async def merge_rows(
             "dry_run": dry_run,
         },
     )
+
+
+# ---------- 스킬 ----------
+# 스킬 목록은 서버가 시스템 프롬프트에 싣는다(chat.py). 설명서 본문은 이 도구로 필요할 때만 읽는다.
+
+
+@mcp.tool(
+    description=(
+        "스킬의 설명서를 읽는다(읽기 전용). 시스템 프롬프트의 '쓸 수 있는 스킬'에 있는 스킬을 쓰기 전에 반드시 먼저 부른다. "
+        "name: 그 목록의 맨 앞 이름(영문 · 숫자 · 하이픈)을 그대로. "
+        "결과: guide(설명서 — 이대로 따른다) · files(이 스킬에 딸린 양식 · 코드 파일 이름). "
+        "files가 있으면 run_cost_analysis를 부를 때 skill에 같은 이름을 넣어야 코드가 그 파일을 ../in/에서 읽을 수 있다."
+    )
+)
+async def load_skill(name: str) -> Any:
+    return await _get(f"/skills/{name}")
 
 
 # ---------- 업무 지침 ----------
@@ -779,7 +1130,8 @@ async def list_cost_extras(yyyymm: int, version_type: str | None = None, lab_pk:
         "칸 값은 저장하지 않고 각 행의 월별 값에서 조회할 때마다 다시 "
         "계산하므로, 원본이 업로드로 바뀌면 자동으로 따라 바뀐다(네가 미리 더한 숫자를 넣지 마라). "
         "파생 열에는 upsert_cost_extra로 칸 값을 직접 넣을 수 없다(거부된다). is_derived=True는 "
-        "사용자가 '집계' 탭을 보고 있을 때만 받아준다.\n"
+        "사용자가 '집계' 탭을 보고 있을 때만 받아준다. 집계의 계산 열은 한 연구소가 아니라 지금 보는 표에 붙는다 — "
+        "lab_pk는 비워라(서버가 화면처럼 채운다), 어느 연구소냐고 묻지 마라.\n"
         "label이 열 이름이자 식별자라 이름 자체를 바꾸는 기능은 없다(바꾸려면 delete_extra_col로 옛 "
         '이름을 지우고 새 이름으로 다시 추가). yyyymm: "현재 화면" 정보의 yyyymm_api 값을 그대로 써라.\n'
         "fmt는 칸을 **그리는 방법**이다(값은 원문 그대로 저장된다): raw(그대로 · 기본) | "
@@ -789,7 +1141,7 @@ async def list_cost_extras(yyyymm: int, version_type: str | None = None, lab_pk:
     )
 )
 async def upsert_extra_col(
-    lab_pk: str, version_type: str, yyyymm: int, label: str,
+    version_type: str, yyyymm: int, label: str, lab_pk: str = "",
     is_derived: bool = False, formula: dict[str, Any] | None = None, fmt: str = "raw",
 ) -> Any:
     return await _put(
@@ -889,6 +1241,25 @@ async def list_common_codes(group_code: str | None = None, is_active: bool | Non
     return await _get("/common-codes", {"group_code": group_code, "is_active": is_active})
 
 
+def _cat_dfs(rows: list[dict[str, Any]]) -> list[str]:
+    """계정 코드를 [업로드 양식 관리] 표에 그려지는 순서(부모 → 자식, 형제는 sort_order 순)로 늘어놓는다."""
+    codes = {r["code"] for r in rows}
+    ordered = sorted(rows, key=lambda r: (r.get("sort_order") or 0, r["code"]))
+    out: list[str] = []
+
+    def walk(c: str, depth: int) -> None:
+        out.append(c)
+        if depth < 10:
+            for k in ordered:
+                if k["parent_code"] == c and k["code"] != c:
+                    walk(k["code"], depth + 1)
+
+    for r in ordered:
+        if not r["parent_code"] or r["parent_code"] not in codes:
+            walk(r["code"], 0)
+    return out
+
+
 @mcp.tool()
 async def save_overseas_category(
     code: str = "",
@@ -896,42 +1267,145 @@ async def save_overseas_category(
     description: str | None = None,
     parent_code: str | None = None,
     to_top: bool = False,
+    after_code: str | None = None,
+    before_code: str | None = None,
     is_active: bool | None = None,
     is_new: bool = False,
+    removed: bool = False,
 ) -> Any:
-    """해외연구소 비용 계정 하나를 고치거나 새로 만든다 — [업로드 양식 관리] 화면과 같은 저장이다.
-    준 값만 바꾸고 나머지는 지금 값 그대로 둔다. 상위 계정(parent_code)을 바꾸면 **지금 편성 중인 달부터**
-    모든 연구소에 적용되고 지난달 계층 · 소계는 그대로다. 상위를 바꾼 계정은 새 상위의 맨 아래 하위로 간다.
-    to_top=true면 최상위(개발비 합계 밖 참고 행)로 뺀다. 새 계정(is_new=true)은 name · parent_code가 필요하고,
-    code를 비우면 서버가 description(Cost Element)으로 약자를 만든다(기존 코드와 겹치면 숫자를 붙인다).
-    상위는 소계(하위가 있는 계정)만 된다. 리프 밑 · 자기 하위 밑 · 인력(hc) · 개발비(A) 이동 · 빈 소계가 생기는
-    이동은 서버가 막고 이유를 돌려준다. 삭제는 없다 — is_active=false로 사용 중지한다."""
+    """해외연구소 비용 계정(업로드 양식의 계정 행) 하나를 만들거나 · 옮기거나 · 고치거나 · 지운다 — [업로드 양식 관리]
+    화면의 [+ 계정 추가] · 끌어 옮기기 · [행 삭제]와 같은 저장이다. 준 값만 바꾸고 나머지는 지금 값 그대로 둔다.
+    code · parent_code · after_code · before_code에는 계정 코드 대신 화면에 보이는 구분(한글명)이나 Cost Element를
+    그대로 넣어도 된다 — 사용자가 'ㅇㅇ 행 삭제해줘'라고 하면 code='ㅇㅇ', removed=true로 부른다. 코드를 몰라도 묻지 마라.
+    상위 계정 · 순서 · 추가 · 삭제는 **지금 편성 중인 달부터** 모든 연구소에 적용되고 지난달 계층 · 소계는 그대로다.
+
+    자리(위치)와 계층(상위 계정)은 다른 인자다:
+    - after_code = 그 행 **바로 다음 줄**에 놓는다(그 행과 같은 상위 계정 · 같은 들여쓰기). 그 행이 소계면 그 하위 줄들이
+      다 끝난 다음이다. before_code = 그 행 바로 앞 줄.
+    - parent_code = 그 소계의 **하위 계정**으로 넣는다(한 단계 들여쓰기). after_code · before_code 없이 주면 그 소계의
+      맨 아래 하위로 간다. 상위는 소계(하위가 있는 계정)만 된다 — 하위 없는 계정 밑으로는 못 넣는다.
+    - to_top=true면 최상위(개발비 합계 밖 참고 행)로 뺀다.
+    after_code · before_code와 parent_code를 같이 주면 그 행의 상위가 parent_code와 같아야 한다.
+
+    새 계정(is_new=true)은 name(구분, 한글명) · description(Cost Element, 영문명) · 자리(parent_code · after_code ·
+    before_code 중 하나)가 모두 필수다 — 사용자가 Cost Element를 말하지 않았으면 지어내지 말고 먼저 물어라.
+    code는 받지 않는다(서버가 Cost Element로 약자를 만든다). removed=true면 그 달 양식부터 뺀다(지난달 값은 남는다) — 하위가 있는
+    소계를 지우면 하위 계정들이 지운 행 자리로 한 단계 올라간다. is_active=false는 모든 달에서 숨기는 사용 중지다.
+    리프 밑 · 자기 하위 밑 · 빈 소계가 생기는 이동은 서버가 막고 이유를 돌려준다."""
     rows = await _get("/overseas/categories")
-    by = {r["code"]: r for r in rows}
-    cur = by.get(code)
+    by = {r["code"]: dict(r) for r in rows}
+    label = lambda c: (by.get(c) or {}).get("name") or c
+    # 사용자는 화면에 보이는 이름(구분 · Cost Element)으로 말한다 — 코드 대신 이름이 와도 계정을 찾는다.
+    if not is_new and code:
+        code = _cat_resolve(by, code, "계정")
+    parent_code = _cat_resolve(by, parent_code, "상위 계정") if parent_code else parent_code
+    after_code = _cat_resolve(by, after_code, "자리로 준 계정") if after_code else after_code
+    before_code = _cat_resolve(by, before_code, "자리로 준 계정") if before_code else before_code
+    if after_code and before_code:
+        raise ValueError("after_code와 before_code는 하나만 준다.")
+    anchor = after_code or before_code
+    if anchor and parent_code and by[anchor]["parent_code"] != parent_code:
+        raise ValueError(
+            f"'{label(anchor)}' 바로 {'다음' if after_code else '앞'} 줄은 '{label(by[anchor]['parent_code'])}'의 하위 자리라 "
+            f"상위 계정 '{label(parent_code)}'와 맞지 않습니다 — 자리(after_code)와 상위(parent_code) 중 하나만 정해 주세요."
+        )
+
+    key = code or "__new__"
     if is_new:
-        base = {"code": code, "name": name or "", "description": description, "parent_code": parent_code,
-                "is_active": True if is_active is None else is_active, "sort_order": 0, "is_new": True}
-    elif cur is None:
+        if not anchor and parent_code is None and not to_top:
+            raise ValueError("새 계정은 자리(parent_code · after_code · before_code 중 하나)를 정해야 한다.")
+        if not (description or "").strip():
+            raise ValueError("새 계정은 Cost Element(영문명)가 필수다 — 지어내지 말고 사용자에게 물어봐라.")
+        cur = {"code": key, "name": name or "", "description": description, "parent_code": None,
+               "sort_order": 0, "is_active": True if is_active is None else is_active}
+        by[key] = cur
+    elif code not in by:
         raise ValueError(f"없는 비용 계정 코드입니다: {code} — 새로 만들려면 is_new=true")
-    else:
-        base = {k: cur[k] for k in ("code", "name", "description", "parent_code", "sort_order", "is_active")}
-        base["is_new"] = False
-        for k, v in (("name", name), ("description", description), ("is_active", is_active)):
-            if v is not None:
-                base[k] = v
-        if to_top:
-            base["parent_code"] = None
-        elif parent_code is not None:
-            base["parent_code"] = parent_code
-    if is_new or base["parent_code"] != (cur or {}).get("parent_code"):
-        sibs = [r["sort_order"] for r in rows if r["parent_code"] == base["parent_code"] and r["code"] != code]
-        base["sort_order"] = (max(sibs) + 1) if sibs else (by.get(base["parent_code"] or "", {}).get("sort_order", 0) + 1)
-    r = await _client.put("/overseas/categories", json=[base])
+    cur = by[key]
+    orig = {c: (r["parent_code"], r.get("sort_order") or 0) for c, r in by.items() if c != "__new__"}
+    for k, v in (("name", name), ("description", description), ("is_active", is_active)):
+        if v is not None:
+            cur[k] = v
+
+    order = _cat_dfs([r for c, r in by.items() if c != "__new__"])
+    moved = is_new or to_top or bool(anchor) or (parent_code is not None and parent_code != cur["parent_code"])
+    sub = [c for c in order if c != key and _cat_under(by, c, key)]
+    if anchor and (anchor == key or anchor in sub):
+        raise ValueError(f"'{label(key)}'를 자기 자신이나 자기 하위 줄 옆으로는 옮길 수 없습니다.")
+    lifted: list[str] = []
+    if removed:
+        # 지우는 소계의 하위는 그 자리로 한 단계 올라간다(화면 [행 삭제]와 같다).
+        lifted = [c for c, r in by.items() if r["parent_code"] == key]
+        for c in lifted:
+            by[c]["parent_code"] = cur["parent_code"]
+    elif moved:
+        new_parent = None if to_top else by[anchor]["parent_code"] if anchor else parent_code if parent_code is not None else cur["parent_code"]
+        cur["parent_code"] = new_parent
+        order = [c for c in order if c != key and c not in sub]
+        if anchor:
+            span = [c for c in order if c == anchor or _cat_under(by, c, anchor)]
+            at = order.index(span[-1]) + 1 if after_code else order.index(anchor)
+        else:
+            sibs = [c for c in order if by[c]["parent_code"] == new_parent]
+            last = sibs[-1] if sibs else new_parent
+            if last:
+                span = [c for c in order if c == last or _cat_under(by, c, last)]
+                at = order.index(span[-1]) + 1
+            else:
+                at = len(order)
+        order[at:at] = [key] + sub
+    if key not in order:
+        order.append(key)
+
+    body: list[dict[str, Any]] = []
+    for i, c in enumerate(order):
+        r = by[c]
+        so = (i + 1) * 10 if (moved or removed) else (r.get("sort_order") or 0)
+        mine = c == key
+        if mine or (r["parent_code"], so) != orig.get(c):
+            body.append({
+                "code": "" if c == "__new__" else c, "name": r["name"], "description": r.get("description"),
+                "parent_code": r["parent_code"], "sort_order": so, "is_active": r["is_active"],
+                "is_new": mine and is_new, "removed": mine and removed,
+            })
+    r = await _client.put("/overseas/categories", json=body)
     r.raise_for_status()
+    out = r.json()
     if is_new and not code:
-        return next((x for x in r.json() if x["code"] not in by), r.json())
-    return next((x for x in r.json() if x["code"] == code), r.json())
+        hit = next((x for x in out if x["code"] not in by), None)
+    else:
+        hit = next((x for x in out if x["code"] == code), None)
+    if hit is None:
+        return out
+    return dict(hit, lifted=[label(c) for c in lifted]) if lifted else hit
+
+
+def _cat_resolve(by: dict[str, dict[str, Any]], key: str, what: str) -> str:
+    """계정 코드 · 구분(한글명) · Cost Element(영문명) 중 무엇이 와도 그 계정의 코드를 돌려준다(대소문자 · 띄어쓰기 무시).
+    이름이 둘 이상에 맞으면 고르지 않고 후보를 돌려준다."""
+    if key in by:
+        return key
+    norm = lambda v: re.sub(r"\s+", "", str(v or "")).lower()
+    k = norm(key)
+    hits = [c for c, r in by.items() if k in (norm(c), norm(r.get("name")), norm(r.get("description")))]
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        names = ", ".join(f"{by[c].get('name')}({by[c].get('description') or c})" for c in hits)
+        raise ValueError(f"'{key}'에 맞는 {what}이 여럿입니다: {names} — 어느 것인지 사용자에게 물어라.")
+    near = [r.get("name") for c, r in by.items() if k and (k in norm(r.get("name")) or k in norm(r.get("description")))]
+    tail = f" 비슷한 계정: {', '.join(near[:5])}" if near else ""
+    raise ValueError(f"{what} '{key}'가 이 달 양식에 없습니다.{tail}")
+
+
+def _cat_under(by: dict[str, dict[str, Any]], c: str, top: str) -> bool:
+    """c가 top의 (손)자식인가."""
+    p, guard = by[c]["parent_code"], 0
+    while p and guard < 20:
+        if p == top:
+            return True
+        p, guard = (by.get(p) or {}).get("parent_code"), guard + 1
+    return False
 
 
 _SHEET_CODES = {"cost": "비용", "variance": "증감분석", "vendor": "외주용역비 내역"}
@@ -984,38 +1458,125 @@ async def delete_extra_sheet(sheet_id: int) -> Any:
 
 @mcp.tool()
 async def list_form_cols(yyyymm: int | None = None, sheet: str = "cost") -> Any:
-    """업로드 양식 시트에 [+ 열 추가]로 붙인 열 — id · sheet · label · 순서. sheet: cost(비용 — 비고 오른쪽, 모든 비용 ·
-    파트 시트 공통, 기본) | rsn(증감분석) | outs(외주용역) | all(세 시트 모두). 열 목록은 시트마다 따로다.
-    yyyymm을 안 주면 지금 편성 중인 달 양식."""
+    """업로드 양식 시트에서 월(12월) 오른쪽에 오는 열(왼쪽부터) — id · sheet · fixed_key · label · 순서. A열부터
+    12월까지(구분 · Cost Element · 월, 증감분석은 연간/당월 블록 전부, 외주용역은 Category ~ Dec)는 자리가 고정이라
+    목록에 없다. fixed_key가 있으면 양식에 처음부터 있던 열(1Q · 2Q · 3Q · 4Q · 연간 · 비고)이고, 없으면 [+ 열 추가]로
+    붙인 열이다. 목록의 열은 모두 순서를 바꾸고 뺄 수 있다. sheet: cost(비용 — 모든 비용 · 파트 시트 공통) |
+    rsn(증감분석) | outs(외주용역) | all(세 시트 모두). sheet를 비우면 사용자가 지금 보는 시트다 — 사용자가 시트를 말했을 때만
+    적어라. 답할 때는 결과 줄의 sheet 값으로 어느 시트 열인지 말해라. yyyymm을 안 주면 지금 편성 중인 달 양식."""
+    sheet = await _sheet_key(sheet)
     return await _get("/overseas/form-cols", {"yyyymm": yyyymm, "sheet": sheet})
 
 
-async def _form_col_id(label: str, sheet: str = "cost") -> int:
-    cols = await _get("/overseas/form-cols", {"sheet": sheet})
+# 처음부터 있던 열을 사람이 부르는 다른 이름 — '1분기 뒤에' · '비고 앞에'처럼 말해도 그 열을 찾는다.
+_FORM_COL_ALIAS = {
+    **{f"q{i}": (f"{i}분기", f"q{i}") for i in range(1, 5)}, "y": ("연간", "합계", "total"),
+    "memo": ("비고", "remarks", "remark"),
+}
+# 고정 칸(A열 ~ 12월)의 끝 — '월 뒤에' · '12월 다음에'는 목록 맨 앞 자리다.
+_MONTH_END = ("월", "월열", "12월", "dec", "jan~dec", "1~12월", "월별")
+
+
+def _find_form_col(cols: list[dict[str, Any]], label: str) -> dict[str, Any] | None:
     norm = lambda x: "".join(str(x).split()).lower()
-    hit = next((c for c in cols if norm(c["label"]) == norm(label)), None)
+    n = norm(label)
+    return next((c for c in cols if norm(c["label"]) == n), None) or next(
+        (c for c in cols if c.get("fixed_key") and n in _FORM_COL_ALIAS.get(c["fixed_key"], ())), None
+    )
+
+
+_SHEET_KO = {"cost": "비용", "rsn": "증감분석", "outs": "외주용역"}
+# 사람이 시트를 부르는 이름 → 양식 열 API의 sheet 값. 파트 시트도 비용 시트다.
+_SHEET_ALIAS = {
+    **{k: "cost" for k in ("cost", "비용", "비용시트", "format", "파트", "파트시트", "total")},
+    **{k: "rsn" for k in ("rsn", "증감분석", "증감분석시트", "증감", "analysis", "variance")},
+    **{k: "outs" for k in ("outs", "외주용역", "외주용역시트", "외주용역비내역", "외주", "vendor", "listofoutsourcingexpenses")},
+    "all": "all",
+}
+
+
+async def _sheet_key(sheet: str | None) -> str:
+    """'비용' · 'Format' · '증감분석 시트'처럼 사람이 부르는 시트 이름도 cost · rsn · outs로 바꾼다 — 그대로 넘기면 API가
+    거절하고, 모델이 그 거절을 '열이 없다'로 읽는다. 바꾼 시트명(공통코드)도 알아듣는다."""
+    n = "".join(str(sheet or "cost").split()).lower()
+    if n in _SHEET_ALIAS:
+        return _SHEET_ALIAS[n]
+    codes = {"cost": "cost", "variance": "rsn", "vendor": "outs"}
+    for r in await _get("/common-codes", {"group_code": "OVERSEAS_SHEET_TYPE"}):
+        if "".join(str(r.get("description") or "").split()).lower() == n and r.get("code") in codes:
+            return codes[r["code"]]
+    raise ValueError(f"sheet '{sheet}'를 알 수 없습니다 — cost(비용 · 파트 시트) · rsn(증감분석) · outs(외주용역) 중 하나로 다시 불러라.")
+
+
+async def _form_col_miss(label: str, sheet: str, cols: list[dict[str, Any]]) -> str:
+    """그 시트에 없는 열 — 다른 시트에 있으면 어느 시트인지 알려 sheet를 고쳐 다시 부르게 한다."""
+    have = ', '.join(c['label'] for c in cols) or '(없음)'
+    msg = f"'{label}' 열이 이 달 양식의 {_SHEET_KO.get(sheet, sheet)} 시트(sheet={sheet})에 없습니다 — 그 시트의 12월 오른쪽 열: {have}."
+    other = [k for k in _SHEET_KO if k != sheet and _find_form_col(await _get("/overseas/form-cols", {"sheet": k}), label)]
+    if other:
+        msg += (f" 그 열은 {' · '.join(f'{_SHEET_KO[k]} 시트(sheet={k})' for k in other)}에 있다 — 사용자가 보는 시트('현재 화면'의 "
+                "form_admin)를 확인해 sheet를 고쳐 다시 불러라. 열이 없다고 답하거나 다른 시트를 권하지 마라.")
+    return msg
+
+
+async def _form_col_id(label: str, sheet: str = "cost") -> int:
+    sheet = await _sheet_key(sheet)
+    cols = await _get("/overseas/form-cols", {"sheet": sheet})
+    hit = _find_form_col(cols, label)
     if hit is None:
-        raise ValueError(f"이 달 양식({sheet} 시트)에 없는 열입니다: {label} — 지금 열: {', '.join(c['label'] for c in cols) or '(없음)'}")
+        raise ValueError(await _form_col_miss(label, sheet, cols))
     return hit["id"]
 
 
 @mcp.tool()
-async def upsert_form_col(label: str, rename_from: str | None = None, sheet: str = "cost") -> Any:
-    """양식 시트(sheet: cost 비용 · 기본 | rsn 증감분석 | outs 외주용역)에 열을 붙이거나(rename_from 없음 — 맨 뒤에
-    붙는다) 이름을 바꾼다(rename_from = 지금 이름). 지금 편성 중인 달 양식부터 붙는다. 이름 변경은 그 열이 붙는 모든 달
-    양식에 같이 바뀌고, 이미 올린 값은 옛 이름 열로 남는다. 그 시트 양식의 고정 머리글(비용: 구분 · Cost Element · 월 ·
-    1Q~4Q · 연간 · 비고 · 계정코드 / 증감분석: 구분 · Cost Element · PLAN · M2609A 꼴 · Difference · vs… · 연간 · 당월 · 비고 /
-    외주용역: Category · Project name · Name of Company/Institution · Description / Purpose · 월 · 분기 · 연간 · Total)이나
-    같은 시트에 이미 있는 열 이름은 못 쓴다."""
+async def upsert_form_col(
+    label: str, rename_from: str | None = None, sheet: str = "cost",
+    after_label: str | None = None, before_label: str | None = None,
+) -> Any:
+    """양식 시트(sheet: cost 비용 | rsn 증감분석 | outs 외주용역 — 비우면 사용자가 지금 보는 시트)에 열을 붙이거나(rename_from 없음) 이름을
+    바꾼다(rename_from = 지금 이름). 새 열은 after_label(그 열 바로 오른쪽) · before_label(그 열 바로 왼쪽)로 자리를
+    정하고, 둘 다 없으면 맨 뒤에 붙는다. 자리로는 list_form_cols의 열(1Q · 연간 · 비고 · 붙인 열)을 주고, '월 뒤에'
+    (12월 바로 오른쪽)면 after_label='12월'을 준다. A열 ~ 12월 사이에는 넣지 못한다.
+    뺀 열의 이름(1Q ~ 4Q · 연간 · 비고)을 label로 주면 그 열이 다시 들어간다. 처음부터 있던 열은 이름을 바꿀 수 없다.
+    지금 편성 중인 달 양식부터 붙는다. 이름 변경은 그 열이 붙는 모든 달 양식에 같이 바뀌고, 이미 올린 값은 옛 이름
+    열로 남는다. 그 시트에 이미 있는 열 이름이나 업로드가 다른 뜻으로 읽는 머리글(월 · PLAN · M2609A 꼴 · Total 등)은 못 쓴다."""
+    sheet = await _sheet_key(sheet)
     if rename_from:
         return await _put(f"/overseas/form-cols/{await _form_col_id(rename_from, sheet)}", {"label": label})
-    return await _post("/overseas/form-cols", {"label": label, "sheet": sheet})
+    if after_label and before_label:
+        raise ValueError("after_label과 before_label은 하나만 준다.")
+    anchor = after_label or before_label
+    hit = None
+    first = False
+    if anchor:
+        before = await _get("/overseas/form-cols", {"sheet": sheet})
+        if "".join(anchor.split()).lower() in _MONTH_END:
+            if before_label:
+                raise ValueError("A열 ~ 12월은 자리가 고정이라 그 사이에는 열을 넣을 수 없습니다 — 12월 오른쪽부터 넣을 수 있습니다.")
+            first = True
+        else:
+            hit = _find_form_col(before, anchor)
+            if hit is None:
+                raise ValueError(await _form_col_miss(anchor, sheet, before))
+    out = await _post("/overseas/form-cols", {"label": label, "sheet": sheet})
+    if hit is None and not first:
+        return out
+    norm = lambda x: "".join(str(x).split()).lower()
+    new = next((c for c in out if c["id"] not in {x["id"] for x in before}), None) or next(
+        c for c in out if norm(c["label"]) == norm(label))
+    ids = [c["id"] for c in out if c["id"] != new["id"]]
+    at = 0 if first else ids.index(hit["id"]) + (1 if after_label else 0)
+    ids[at:at] = [new["id"]]
+    r = await _client.put("/overseas/form-cols/order", json={"ids": ids, "sheet": sheet})
+    r.raise_for_status()
+    return r.json()
 
 
 @mcp.tool()
 async def set_form_col_order(labels: list[str], sheet: str = "cost") -> Any:
-    """양식 시트(sheet: cost · 기본 | rsn | outs)의 열 순서를 바꾼다 — 그 시트의 지금 편성 중인 달 양식 열 이름을 왼쪽부터
-    **빠짐없이** 적는다(list_form_cols로 먼저 목록을 볼 것). 고정 열 뒤에서의 순서이고, 그 열이 붙는 모든 달 양식에 같이 적용된다."""
+    """양식 시트(sheet: cost · 기본 | rsn | outs)에서 12월 오른쪽 열의 순서를 바꾼다 — list_form_cols의 열을 왼쪽부터
+    **빠짐없이** 적는다(A열 ~ 12월은 고정이라 적지 않는다). 그 열이 붙는 모든 달 양식에 같이 적용된다."""
+    sheet = await _sheet_key(sheet)
     ids = [await _form_col_id(l, sheet) for l in labels]
     r = await _client.put("/overseas/form-cols/order", json={"ids": ids, "sheet": sheet})
     r.raise_for_status()
@@ -1024,8 +1585,10 @@ async def set_form_col_order(labels: list[str], sheet: str = "cost") -> Any:
 
 @mcp.tool()
 async def delete_form_col(label: str, sheet: str = "cost") -> Any:
-    """양식 시트(sheet: cost · 기본 | rsn | outs)의 열을 지금 편성 중인 달 양식부터 뺀다. 지난달 양식 · 이미 올린 값은 남는다.
-    이번 달에 만든 열이면 아예 없앤다."""
+    """양식 시트(sheet: cost · 기본 | rsn | outs)의 12월 오른쪽 열(1Q ~ 4Q 각각 · 연간 · 비고 · 붙인 열)을 지금 편성
+    중인 달 양식부터 뺀다 — 업로드는 그 칸이 없어도 읽는다. A열 ~ 12월은 못 뺀다. 지난달 양식 · 이미 올린 값은
+    남는다. 이번 달에 만든 열이면 아예 없앤다."""
+    sheet = await _sheet_key(sheet)
     r = await _client.delete(f"/overseas/form-cols/{await _form_col_id(label, sheet)}")
     r.raise_for_status()
     return r.json()
@@ -1679,11 +2242,12 @@ def _anomaly_change_result(before: list[dict], after: list[dict], category_key: 
 
 @mcp.tool(
     description=(
-        "이상 감지 기준을 바꾼다(해외연구소 전체 공통, 저장된다). rule_key: jump(급변) | "
-        "sum_mismatch(합계 불일치) | missing_reason(사유 누락) | unit_suspect(단위 의심) — "
-        "'급변'·'합계'·'사유'·'단위' 같은 한국어도 받는다.\n"
+        "이상 감지 기준을 바꾼다(해외연구소 전체 공통, 저장된다). rule_key: jump(급변 — 금액 계정) | "
+        "hc_jump(인력 증감 — 인력 행의 월 인원) | sum_mismatch(합계 불일치) | missing_reason(사유 누락) | "
+        "unit_suspect(단위 의심) — '급변'·'인력'·'합계'·'사유'·'단위' 같은 한국어도 받는다. "
+        "hc_jump의 amount는 금액이 아니라 인원(명)이다 — '인원 2명 넘게 바뀌면 알려줘'는 rule_key=hc_jump, amount=2.\n"
         "보낸 항목만 바뀐다: 비율만 바꿔달라면 pct만 넣어라(amount까지 보내면 사용자가 말하지 않은 "
-        "금액 하한이 덮인다). 끄려면 enabled=false, 기본값으로 되돌리려면 reset=true. "
+        "금액 기준이 덮인다). 끄려면 enabled=false, 기본값으로 되돌리려면 reset=true. "
         "source='chat', note에는 사용자가 한 말을 그대로 넣어라(변경 이력에 남는다).\n"
         "특정 계정 행 · 기간 열에만 다르게 걸려면 category_key(계정 키: sal · travel …) · col_key(m1~m12 월 · "
         "q1~q4 분기 · y 연간)를 넣어라 — '급여는 5% 넘으면 알려줘'는 rule_key=jump, category_key=sal, pct=5다. "
@@ -1993,7 +2557,7 @@ async def list_vendor_by_project(
         "인건비 증감을 인원 효과 · 단가 효과로 나눈 금액을 조회한다 — '인원 때문이야 단가 때문이야?', "
         "'SARC 인원 효과 얼마야?'처럼 금액을 말로 듣고 싶어 할 때 쓴다(화면에 펼쳐주기만 하면 될 때는 "
         "화면에는 그 줄이 없으니 숫자는 말로 답해라).\n"
-        "base_version: prev(전실행, 기본값) | prior(전년 실적). period: y(연간, 기본값)|q1~q4|m1~m12. "
+        "base_version: prev(전실행, 기본값) | prior(전년 실적) | plan(경영계획). period: y(연간, 기본값)|q1~q4|m1~m12. "
         "lab_scope: 'ALL'(전체 연구소, 기본값) 또는 연구소 코드('SARC'면 파트 합계) 또는 pk('SARC:CPU'). "
         "yyyymm은 편성 기준연월 YYYYMM 정수(예 202609)다.\n"
         "반환값은 전부 원 단위고 인원만 명이다: hc_effect(인원 효과) · rate_effect(단가 효과) · "
@@ -2002,7 +2566,7 @@ async def list_vendor_by_project(
         "이 값들은 환율이 움직여서 변한 몫(환차)을 뺀 뒤 나눈 것이다 — list_cost_entries로 받은 "
         "인건비·인력을 네가 직접 나눠서 답하지 마라(환차가 섞여 화면과 어긋난다). 반드시 이 도구 "
         "결과를 그대로 써라.\n"
-        "경영계획 대비(plan)는 환율 기준이 없어 나눌 수 없다. 전년 실적(prior) 데이터가 없는 환경에서는 "
+        "경영계획 대비(plan)는 경영 환율로 환산해 나눈다. 전년 실적(prior) 데이터가 없는 환경에서는 "
         "404가 나는데, 그때는 지어내지 말고 '그 비교 기준은 저장된 데이터가 없다'고 답해라.\n"
         "yyyymm·version_type에는 '현재 화면' 정보의 'fx_yyyymm'·'fx_version_type' 값을 그대로 넣어라 — "
         "사용자가 과거 버전(예: 26.08 실적)을 보고 있을 때 이걸 빼면 지금 편성 중인 속보의 분해가 "
@@ -2159,7 +2723,7 @@ async def combine_series(series: list[list[float]], op: str) -> Any:
         "version_type: forecast(속보, 기본값) | actual(실적). base_version: prev(전실행, 기본값) | prior(전년) | "
         "plan(경영계획). period: y(연간, 기본값)|h1(상반기)|h2(하반기)|q1~q4|m1~m12. lab_scope: 'ALL'(전체, 기본값) | 연구소 "
         "코드('SARC'면 파트 합계) | pk('SARC:CPU'). plan_version_code: 경영계획 대비에 쓸 차수(생략하면 ★ 기본 차수).\n"
-        "행마다 오는 값(금액은 전부 원, hc는 명, pct는 %): base(비교 기준) · cur(지금 버전) · diff(증감) · "
+        "행마다 오는 값(금액은 cm 통화 — 기본 원, hc는 명, pct는 %): base(비교 기준) · cur(지금 버전) · diff(증감) · "
         "diff_pct(증감률 %, 기준이 0이면 null) · fx(환차 계) · fx_local(환차 현지→$) · fx_usd(환차 $→원) · "
         "fx_outside(화면 이름 '환차外' = 증감 − 환차 계) · fx_outside_usd_basis(화면 이름 '환차外 ($→원화 기준)' = "
         "증감 − $→원, 현지→$ 효과가 들어 있다). 답할 때 두 값을 화면 이름 그대로 불러라. 행마다 diff = fx + fx_outside가 성립한다. 환차는 $→원을 먼저 뗀다"
@@ -2168,9 +2732,11 @@ async def combine_series(series: list[list[float]], op: str) -> Any:
         "이 질문의 핵심이다. USD가 아닌 통화를 쓰는 연구소만 fx_local이 0이 아니고, USD 연구소는 "
         "현지→$ 단계가 없어 항상 0이다. base_label은 '25.12 실적'처럼 실제 비교 대상이니 그 말을 써라 "
         "('prev' 같은 내부 코드를 노출하지 마라).\n"
+        "cm(표시 통화): krw(원, 기본값) | usd($) | loc(연구소 현지통화 — 환차 없이 증감 전부가 환차外, 통화가 다른 "
+        "연구소를 묶으면 mixed_currency=true라 합계를 말하지 마라). 응답의 currency가 금액의 통화다. 사용자가 통화를 "
+        "말하지 않으면 '현재 화면'의 ana_cur 값을 넣어라.\n"
         "인건비가 왜 늘었는지를 인원/단가로 더 쪼개야 하면 이 도구 다음에 get_labor_split을 써라.\n"
-        "경영계획은 속보/실적 환율 기준이 없어 환차를 가를 수 없다 — 그때는 fx 칸이 0이고 증감 전부가 "
-        "환차外로 들어간다(응답 note에 적혀 온다). 그 0을 '환차가 없었다'로 말하지 마라. 비교 기준에 "
+        "경영계획은 경영 환율로 환산해 환차를 가른다. 비교 기준에 "
         "저장된 데이터가 없으면 404가 나는데, 그때는 숫자를 지어내지 말고 그대로 설명해라."
     )
 )
@@ -2181,12 +2747,14 @@ async def get_variance(
     period: str = "y",
     lab_scope: str = "ALL",
     plan_version_code: str | None = None,
+    cm: str = "krw",
 ) -> Any:
     return await _get(
         "/overseas/variance",
         {
             "yyyymm": yyyymm, "version_type": version_type,
             "base_version": base_version, "period": period, "lab_scope": lab_scope, "plan_version_code": plan_version_code,
+            "cm": cm,
         },
     )
 
@@ -2219,18 +2787,20 @@ async def get_variance_basis(
 
 @mcp.tool(
     description=(
-        "증감률이 큰데 증감사유가 비어 있거나, 사유를 저장한 뒤 금액이 바뀌어 재확인이 필요한 항목을 "
-        "조회한다 — '확정해도 돼?'·'사유 안 쓴 데 있어?'처럼 확정 전 점검을 묻는 질문에 쓴다.\n"
+        "연구소 합계 증감률이 큰데 증감사유가 비어 있거나, 사유를 저장한 뒤 금액이 바뀌어 재확인이 필요한 "
+        "연구소를 조회한다 — '확정해도 돼?'·'사유 안 쓴 데 있어?'처럼 확정 전 점검을 묻는 질문에 쓴다.\n"
+        "사유는 증감분석 화면이 연구소마다 한 칸씩 적는 문장이다(계정별 사유 칸은 없다). lab_scope=ALL이면 "
+        "모든 연구소, 연구소 코드를 주면 그 연구소만 본다. 실적 버전은 화면과 같이 2차 자리의 사유를 본다.\n"
         "경영계획 버전이면 version_type=plan, yyyymm=계획 연도*100+1(202701), version_code=차수(P00 · P02)로 준다.\n"
         "기준이 둘이고 **둘 다 넘을 때만** 걸린다: threshold_pct(증감률 %, 기본 10)와 "
         "threshold_amount(증감액, 원 단위, 기본 0 = 금액으로는 안 걸러냄). '1억 이상 변동만 사유 "
         "써줘'는 threshold_amount=100000000으로 좁히는 요청이다. 금액만으로 보고 싶다면(비율이 "
         "작아도 금액이 크면 걸리게) threshold_pct=0을 같이 넣어라.\n"
-        "missing은 사유가 아예 없는 항목, "
-        "stale은 사유는 있지만 저장 뒤 금액이 바뀐 항목(화면에 '재확인 필요'로 뜬다)이다.\n"
-        "집계 행(개발비(매출)·개발비(A) 등)과 인력·(%) 행은 목록에서 빠진다 — 하위 계정의 합이라 "
-        "사유를 따로 쓰지 않는다.\n"
-        "이 결과로 확정을 막지 마라(서버도 막지 않는다). '이대로 확정하면 이 항목들이 사유 없이 "
+        "missing은 사유가 아예 없는 연구소, "
+        "stale은 사유는 있지만 저장 뒤 금액이 바뀐 연구소(화면에 '재확인 필요'로 뜬다)다. 각 항목의 "
+        "label이 연구소명, lab_code가 연구소 코드, diff · diff_pct가 연구소 합계 증감(원 · %)이다. "
+        "비교 기준 금액이 0인 연구소는 증감률을 낼 수 없어 목록에서 빠진다.\n"
+        "이 결과로 확정을 막지 마라(서버도 막지 않는다). '이대로 확정하면 이 연구소들이 사유 없이 "
         "보고된다'고 알려주고 결정은 사용자가 하게 해라. 사유를 네가 지어내서 저장하지 마라 — "
         "사유는 연구소 회신을 근거로 담당자가 쓰는 문장이다."
     )

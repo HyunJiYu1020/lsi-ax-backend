@@ -18,6 +18,8 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.db.session import FINAL_VIEW
+
 from app.shared.core.periods import PERIOD_IX, QUARTER_END_IX, ym_month, ym_year
 from app.shared.core.values import n
 from app.accounts.overseas.services.fxcalc import rate_arrays
@@ -32,6 +34,7 @@ from app.accounts.overseas.services.extra_rows import (
     months_by_category,
     read_extra_rows,
     scale_materials,
+    derived_17,
     eval_row_formula,
 )
 from app.accounts.overseas.services.state import build_state
@@ -43,6 +46,7 @@ from app.accounts.overseas.services.aggregate import (
     derived_columns,
     lab_monthly_krw,
     lab_table_columns,
+    lab_table_derived_rows,
     labor_ratio_groups,
     pl_rows,
     lab_tables,
@@ -192,8 +196,8 @@ def check_overseas_confirm(
     if not cp.registered:
         warnings.append(f"{year}년 CP 계약이 등록되지 않아 CP 정산 칸이 빈칸이다(합계에서 빠진다).")
 
-    # ④ 증감사유 — 증감률이 기준치를 넘었는데 사유가 비었거나, 사유 저장 뒤 금액이 바뀌어 재확인이
-    # 필요한 항목. 판정은 증감분석 화면과 같은 함수를 쓴다(두 군데서 따로 세면 숫자가 어긋난다).
+    # ④ 증감사유 — 연구소 합계 증감률이 기준치를 넘었는데 사유가 비었거나, 사유 저장 뒤 금액이 바뀌어 재확인이
+    # 필요한 연구소. 판정은 증감분석 화면과 같은 함수를 쓴다(두 군데서 따로 세면 숫자가 어긋난다).
     reason_missing = reason_stale = 0
     try:
         chk = compute_reason_check(db, yyyymm=ym, version_type=version_type)
@@ -202,9 +206,9 @@ def check_overseas_confirm(
         # 비교 기준(전실행 등)이 아직 없으면 사유를 따질 수 없다 — 그건 경고가 아니라 "해당 없음"이다.
         pass
     if reason_missing:
-        warnings.append(f"증감사유가 비어 있는 항목이 {reason_missing}건 있다(증감분석 화면에서 적을 수 있다).")
+        warnings.append(f"증감사유가 비어 있는 연구소가 {reason_missing}곳 있다(증감분석 화면에서 적을 수 있다).")
     if reason_stale:
-        warnings.append(f"사유를 적은 뒤 금액이 바뀌어 재확인이 필요한 항목이 {reason_stale}건 있다.")
+        warnings.append(f"사유를 적은 뒤 금액이 바뀌어 재확인이 필요한 연구소가 {reason_stale}곳 있다.")
 
     # 확정 단서 — "무엇을 알고도 확정했는지"를 짧게 남긴다(버전 화면에 그대로 붙는다).
     parts: list[str] = []
@@ -213,9 +217,9 @@ def check_overseas_confirm(
     if not cp.registered:
         parts.append("CP 계약 미등록")
     if reason_missing:
-        parts.append(f"사유 미작성 {reason_missing}건")
+        parts.append(f"사유 미작성 {reason_missing}곳")
     if reason_stale:
-        parts.append(f"재확인 필요 {reason_stale}건")
+        parts.append(f"재확인 필요 {reason_stale}곳")
     note = " · ".join(parts) + " 확정" if parts else ""
 
     return OverseasConfirmCheck(
@@ -380,15 +384,22 @@ def get_lab_tables(
         inp.rate,
         (cp_total, cp_labor) if (cp_total or cp_labor) else None,
     )
-    # 연구소별 표에 붙인 계산 열(formula.table) — $ 표와 원화 표가 같은 열을 쓴다.
+    # 연구소별 표에 붙인 계산 행 · 열(formula.table) — $ 표와 원화 표가 같은 정의를 쓰고 값은 표마다 계산한다.
+    # 계산 열은 계산 행까지 이어서 계산한다(④ 전체 계정 표와 같다).
     by_table: dict[str, list[tuple[str, str, list[int]]]] = {}
     for c, f in _calc_cols(db, inp):
         if f.get("table"):
             by_table.setdefault(f["table"], []).append((c.label, f.get("op", "sum_months"), list(f["months"])))
+    row_defs = _lab_row_defs(db, inp)
     for key, t in tables.items():
-        cols = by_table.get(LAB_TABLE_PAIRS.get(key, ""))
+        pair = LAB_TABLE_PAIRS.get(key, "")
+        if row_defs.get(pair):
+            t["derived_rows"] = lab_table_derived_rows(row_defs[pair], t["rows"])
+        cols = by_table.get(pair)
         if cols:
-            t["derived_cols"] = lab_table_columns(cols, t["rows"])
+            t["derived_cols"] = lab_table_columns(cols, t["rows"] + [
+                {"values": d["values"], "format": d["format"]} for d in t.get("derived_rows", [])
+            ])
     return LabTablesOut(
         yyyymm=inp.yyyymm,
         version=version,
@@ -490,6 +501,20 @@ def preview_calc_row(
     """집계 ④ [+ 행 추가]에서 계산 행을 [추가]할 때 저장 전에 값을 미리 계산한다 — 값을 보고 [저장]할지 정한다.
     저장하지 않는다. 쿼리는 aggregate-table과 같고, 값도 그 표의 derived_rows와 같은 규칙(재료를 표 단위로
     환산한 뒤 계산)으로 낸다."""
+    table = (body.formula or {}).get("table")
+    if table:
+        # 연구소별 표(집계 ①②③)의 계산 행 — 짝인 $ 표 · 원화 표 둘 다의 값을 준다.
+        if table not in LAB_TABLE_PAIRS:
+            raise HTTPException(400, f"알 수 없는 표: {table!r}")
+        formula = check_row_formula(body.formula, lab_table=True)
+        pair = LAB_TABLE_PAIRS[table]
+        lab = get_lab_tables(yyyymm=yyyymm, version=version, version_type=version_type,
+                             plan_version_code=plan_version_code, db=db)
+        out = {
+            key: lab_table_derived_rows([("", "", formula)], [r.model_dump() for r in t.rows])[0]
+            for key, t in lab.tables.items() if LAB_TABLE_PAIRS.get(key) == pair
+        }
+        return {"formula": {**formula, "table": pair}, "tables": out}
     if mode not in ("usd", "krw"):
         raise HTTPException(400, "mode는 usd | krw만 쓸 수 있다.")
     formula = check_row_formula(body.formula)
@@ -498,7 +523,7 @@ def preview_calc_row(
     if mode == "krw":
         materials = scale_materials(materials, inp.rate)
     v, basis = eval_row_formula(materials, formula)
-    return {"formula": formula, "v": v, "basis": basis}
+    return {"formula": formula, "v": v, "basis": basis, "values": derived_17(v, basis, formula)}
 
 
 @router.post("/overseas/extra-cols/preview", dependencies=[Depends(scenario_pick)])
@@ -524,7 +549,7 @@ def preview_calc_col(
         out = {}
         for key, t in lab.tables.items():
             if LAB_TABLE_PAIRS.get(key) == pair:
-                rows = [r.model_dump() for r in t.rows]
+                rows = [r.model_dump() for r in t.rows] + [d.model_dump() for d in t.derived_rows]
                 out[key] = lab_table_columns([("", op, months)], rows)[0]["values"]
         return {"formula": formula, "tables": out}
     if mode not in ("usd", "krw"):
@@ -580,6 +605,24 @@ def _custom_label_rows(inp, mode: str) -> list[dict]:
         for j, v in enumerate((row.v or [])[:12]):
             g["months"][j] += n(v) * inp.rate[j] if (mode == "krw" and inp.rate) else n(v)
     return list(by_label.values())
+
+
+def _lab_row_defs(db: Session, inp) -> dict[str, list[tuple[str, str, dict]]]:
+    """그 버전의 연구소별 표 계산 행 — {표 짝 키: [(row_key, 이름, 계산식)]}. 저장 순서대로다."""
+    out: dict[str, list[tuple[str, str, dict]]] = {}
+    entries = db.scalars(
+        select(CostEntry).where(
+            CostEntry.account_key == ACCOUNT_KEY,
+            CostEntry.yyyymm == inp.extras_yyyymm,
+            CostEntry.version_type == inp.api_version,
+            CostEntry.scope_code.in_(LAB_TABLE_SCOPES),
+            CostEntry.is_derived.is_(True),
+        ).order_by(CostEntry.id).execution_options(**{FINAL_VIEW: True})
+    )
+    for e in entries:
+        if e.formula:
+            out.setdefault(e.scope_code.split(":", 1)[1], []).append((e.category_code, e.label or "", e.formula))
+    return out
 
 
 def _calc_cols(db: Session, inp) -> list[tuple[ExtraCol, dict]]:

@@ -54,3 +54,17 @@ def test_rejected_move_returns_reason(tool):
 def test_approval_text_names_the_timing():
     t = _default_write_note("save_overseas_category", {"code": "travel", "parent_code": "asset"})
     assert "자산성경비" in t and "지난달" in t
+
+
+def test_after_code_is_next_line_same_parent(tool, db):
+    """'출장비 아래에'(after_code) = 출장비와 같은 상위 안의 바로 다음 줄 — 출장비의 하위가 아니다."""
+    out = tool(is_new=True, name="테스트계정Q", description="Zz Probe Fee", after_code="travel")
+    assert out["parent_code"] == "hr"
+    kids = cost_groups.tree_at(db, ED).group_calc["hr"]
+    assert kids[kids.index("travel") + 1] == out["code"]
+
+
+def test_remove_row(tool, db):
+    tool(code="travel", removed=True)
+    assert "travel" not in cost_groups.tree_at(db, ED).labels
+    assert "travel" in cost_groups.tree_at(db, ED - 1).labels

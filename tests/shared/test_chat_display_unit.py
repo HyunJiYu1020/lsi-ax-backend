@@ -60,3 +60,58 @@ def test_bad_unit_comes_back_as_readable_tool_error():
     text, is_error = asyncio.run(_tool_result_text("set_display_unit", {"unit": "원화"}, {}))
     assert is_error
     assert "dollar" in text and "kdollar" in text
+
+
+def test_list_results_reach_the_model_as_json_arrays():
+    """빈 목록은 '[]', 여러 원소는 JSON 배열 — 빈 문자열이면 모델이 다른 인자로 다시 불러 엉뚱한 목록을 답한다."""
+    from app.shared.endpoints.chat import _result_text
+    import json as _json
+
+    assert _result_text([], False) == "[]"
+    assert _json.loads(_result_text(['{"a": 1}', '{"a": 2}'], False)) == [{"a": 1}, {"a": 2}]
+    assert _result_text(['{"a": 1}'], False) == '{"a": 1}'
+    assert _result_text(["실패"], True) == "실패"
+
+
+def test_form_col_tools_get_the_sheet_the_user_is_looking_at():
+    """sheet를 빼고 부르면 보는 시트로 채우고, 모델이 적은 시트(사용자가 말한 시트)는 그대로 둔다."""
+    from app.shared.endpoints.chat import _inject_sheet
+
+    rsn = {"sheet_kind": "rsn"}
+    assert _inject_sheet("list_form_cols", {}, rsn) == {"sheet": "rsn"}
+    assert _inject_sheet("upsert_form_col", {"label": "x"}, rsn) == {"label": "x", "sheet": "rsn"}
+    assert _inject_sheet("upsert_form_col", {"label": "x", "sheet": "cost"}, rsn)["sheet"] == "cost"
+    assert _inject_sheet("list_form_cols", {}, {}) == {}
+    assert _inject_sheet("list_form_cols", {}, {"sheet_kind": "xs"}) == {}
+    assert _inject_sheet("save_overseas_category", {}, rsn) == {}
+
+
+def test_agg_calc_col_goes_to_the_table_like_the_screen():
+    """집계 계산 열은 화면 [+ 열 추가]처럼 lab_pk='ALL' · 보는 연구소별 표 — 모델이 연구소 코드를 넣어도 바로잡는다."""
+    from app.shared.endpoints.chat import _inject_agg_col_scope as f
+
+    share = {"op": "share_months", "months": list(range(1, 13))}
+    agg = {"step": "집계", "agg_table": "t2k"}
+    out = f("upsert_extra_col", {"lab_pk": "SARC", "is_derived": True, "formula": share}, agg)
+    assert out["lab_pk"] == "ALL" and out["formula"]["table"] == "t2u"
+    out = f("upsert_extra_col", {"is_derived": True, "formula": share}, {"step": "집계", "agg_table": "t1"})
+    assert out["lab_pk"] == "ALL" and "table" not in out["formula"]
+    raw = f("upsert_extra_col", {"label": "메모"}, {"step": "취합", "lab_pk": "SARC"})
+    assert raw["lab_pk"] == "SARC"
+
+
+def test_formula_without_is_derived_is_still_a_calc_col():
+    from app.shared.endpoints.chat import _inject_agg_col_scope as f
+
+    out = f("upsert_extra_col", {"formula": {"op": "share_months", "months": [1], "table": "t2u"}},
+            {"step": "집계", "agg_table": "t2u"})
+    assert out["is_derived"] is True and out["lab_pk"] == "ALL"
+    assert f("upsert_extra_row", {"formula": {"op": "share_elementwise"}}, {"step": "집계"})["is_derived"] is True
+
+
+def test_calc_col_without_op_goes_back_before_approval():
+    from app.shared.endpoints.chat import _calc_col_op_hint as f
+
+    assert "share_months" in f("upsert_extra_col", {"is_derived": True, "formula": {"months": [1]}})
+    assert f("upsert_extra_col", {"is_derived": True, "formula": {"op": "share_months", "months": [1]}}) is None
+    assert f("upsert_extra_col", {"label": "메모"}) is None

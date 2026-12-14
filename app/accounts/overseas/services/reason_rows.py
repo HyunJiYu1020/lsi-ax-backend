@@ -67,9 +67,9 @@ def upsert_reason_rows(
     rows = [r for r in rows if not (r.version_type == "plan" and plan_year_closed(key_of[id(r)][0] // 100))]
 
     # 같은 키가 두 번 들어오면 마지막 값이 이긴다(한 문장 안 중복 키는 ON CONFLICT가 거부한다).
-    # 키에 version_type은 넣지 않고(자리마다 한 벌씩 늘어난다) version_code는 넣는다(차수 구분).
+    # 키에 version_type을 넣는다 — 같은 달의 속보와 실적은 서로 다른 회신이다. version_code는 경영계획 차수 구분이다.
     dedup: dict[tuple, ReasonRow] = {
-        (r.lab_code, *key_of[id(r)], r.category_key, r.block): r for r in rows
+        (r.lab_code, r.version_type, *key_of[id(r)], r.category_key, r.block): r for r in rows
     }
     if not dedup:
         return 0
@@ -90,7 +90,9 @@ def upsert_reason_rows(
     )
     db.execute(
         stmt.on_conflict_do_update(
-            index_elements=["lab_code", "yyyymm", "version_code", "category_key", "block", "scenario_code"],
+            index_elements=[
+                "lab_code", "yyyymm", "version_type", "version_code", "category_key", "block", "scenario_code",
+            ],
             # uploaded_at도 갱신한다 — 덮어쓴 시각이 맞는 값이고, state_token이 이 값으로 변화를 알아챈다.
             set_={**{k: getattr(stmt.excluded, k) for k in _SET_COLS}, "uploaded_at": func.now()},
         )

@@ -2,7 +2,7 @@
 
 막는 게 아니라 알리는 기능이다(공통 RULE: 반영은 막지 않음).
 
-- jump(급변): 전실행 대비 ±N% 그리고 변동액 M 이상(비율만 보면 작은 항목이 전부 걸린다).
+- jump(급변): 전실행 대비 ±N% 이상 또는 변동액 M 이상(둘 중 하나만 넘어도 알린다).
 - missing_reason: 급변이 찍은 칸에 증감사유가 비어 있음.
 - unit_suspect: 절대값이 너무 크거나 전 버전 대비 1000배·1/1000(K$ 칸에 $ 원본을 적은 사고).
 - missing_cell: 숫자를 안 적은 칸. 0("안 썼다")과 빈칸("아직 안 냈다")은 다르다.
@@ -24,9 +24,18 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "label": "급변",
         "enabled": True,
         "pct": 10.0,  # 전실행 대비 ±10%
-        "amount": 10_000.0,  # 그리고 변동액 $10,000(=10K$) 이상
+        "amount": 10_000.0,  # 또는 변동액 $10,000(=10K$) 이상
         "ratio": None,
-        "desc": "전실행 대비 {pct}% 이상 그리고 변동액 {amount} 이상",
+        "desc": "전실행 대비 {pct}% 이상 또는 변동액 {amount} 이상",
+    },
+    # 인력(명) 행을 월 칸마다 전실행 인원과 맞댄다. amount는 이 항목만 명이다(COUNT_RULES).
+    "hc_jump": {
+        "label": "인력 증감",
+        "enabled": True,
+        "pct": 10.0,  # 전실행 대비 ±10%
+        "amount": 1.0,  # 또는 1명 이상
+        "ratio": None,
+        "desc": "월 인원이 전실행 대비 {pct}% 이상 또는 {amount} 이상 차이",
     },
     "sum_mismatch": {
         "label": "합계 불일치",
@@ -155,7 +164,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "pct": 10.0,
         "amount": 1_000.0,
         "ratio": None,
-        "desc": "외주용역 건별 전실행 대비 {pct}% 이상 그리고 {amount} 이상 변동, 신규 · 종료 건",
+        "desc": "외주용역 건별 전실행 대비 {pct}% 이상 또는 {amount} 이상 변동, 신규 · 종료 건",
     },
 }
 
@@ -180,10 +189,12 @@ FORM_COLUMNS: tuple[tuple[str, int, str], ...] = tuple(
 )
 
 RULE_KEYS = tuple(DEFAULTS)
+# amount가 금액($)이 아니라 인원(명)인 항목
+COUNT_RULES = frozenset({"hc_jump"})
 
 # 기준이 보는 시트(화면 검증 항목 표의 '시트' 칸).
 RULE_SHEETS: dict[str, str] = {
-    "jump": "비용", "sum_mismatch": "비용", "unit_suspect": "비용", "missing_cell": "비용",
+    "jump": "비용", "hc_jump": "비용", "sum_mismatch": "비용", "unit_suspect": "비용", "missing_cell": "비용",
     "new_category": "비용", "missing_column": "비용", "actual_changed": "비용", "negative": "비용",
     "period_mismatch": "비용 · 외주용역",
     "missing_reason": "증감분석", "analysis_prev": "증감분석", "analysis_plan": "증감분석",
@@ -202,6 +213,7 @@ CELL_COL = {mon: key for key, mon, _ in FORM_COLUMNS}
 #   열       그 판정이 칸 단위로 보는 열만 — 행 단위로 판정하는 기준은 열이 없다
 RULE_SCOPE: dict[str, tuple[str, tuple[str, ...]]] = {
     "jump": ("leaf", ()),
+    "hc_jump": ("", MONTH_COLS),
     "missing_reason": ("leaf", ()),
     "new_category": ("leaf", ()),
     "sum_mismatch": ("group", MONTH_COLS + PERIOD_COLS),
@@ -223,6 +235,8 @@ RULE_VALUE_FIELDS = ("enabled", "pct", "amount", "ratio")
 # 챗봇이 자연어를 이 키로 옮길 때 쓰는 별칭(도구 설명에도 같이 싣는다).
 RULE_ALIASES = {
     "급변": "jump", "변동": "jump", "증감": "jump",
+    "인력": "hc_jump", "인원": "hc_jump", "인원수": "hc_jump", "인력증감": "hc_jump", "인원증감": "hc_jump",
+    "headcount": "hc_jump",
     "합계": "sum_mismatch", "합계불일치": "sum_mismatch", "소계": "sum_mismatch",
     "사유": "missing_reason", "사유누락": "missing_reason",
     "단위": "unit_suspect", "단위의심": "unit_suspect",
@@ -250,7 +264,7 @@ def merged_rules(rows: list[Any], overrides: dict[str, dict] | None = None) -> d
         if r.rule_key not in out:
             continue
         # NULL 컬럼은 "안 건드렸다"는 뜻이라 기본값을 둔다 — 덮어쓰면 비율만 바꾼 사용자가
-        # 금액 하한을 잃는다. 저장이 부분 갱신이라 읽기도 NULL을 "미설정"으로 읽어야 맞는다.
+        # 금액 기준을 잃는다. 저장이 부분 갱신이라 읽기도 NULL을 "미설정"으로 읽어야 맞는다.
         patch = {"id": getattr(r, "id", None), "enabled": r.enabled}
         for field in ("pct", "amount", "ratio"):
             v = getattr(r, field)
@@ -309,6 +323,20 @@ def _num(v: Any) -> float:
         return 0.0
 
 
+def _over(diff: float, base: float, pct_limit: float, amt_limit: float) -> bool:
+    """전실행 대비 변동이 기준을 넘었나(급변 · 인력 증감 · 외주용역 건별 변동) — 비율 또는 금액 중 하나만 넘어도 걸린다.
+    기준값이 0 · 빈칸이면 그 기준은 쓰지 않고, 둘 다 비면 변동이 있기만 하면 걸린다. 전실행이 0이면 비율을 낼 수 없어
+    금액 기준만 본다."""
+    if diff == 0:
+        return False
+    pct_on, amt_on = pct_limit > 0, amt_limit > 0
+    if not (pct_on or amt_on):
+        return True
+    if amt_on and abs(diff) >= amt_limit:
+        return True
+    return pct_on and base != 0 and abs(diff) / abs(base) * 100 >= pct_limit
+
+
 def _total(months: list[Any]) -> float:
     return sum(_num(x) for x in months or [])
 
@@ -360,6 +388,9 @@ def detect(
     analysis_bases: dict[str, dict[str, list[Any]] | None] | None = None,
     basis_month: int | None = None,
     cols: list[str] | None = None,
+    # 이 달 양식에 있는 기간 열 키 — [업로드 양식 관리]에서 1Q~4Q · 연간을 뺐으면 그 키가 없다. None이면 FORM_COLUMNS 전부.
+    # 양식에 없는 열은 파일에 없어도 열 누락이 아니고, 그 칸은 빈칸 검사에서도 뺀다.
+    want_cols: set[str] | None = None,
     count_keys: set[str] | None = None,
     # 같은 파일 비용 시트 값(계정 → 월). 외주용역 시트 Total 줄을 그 "outs" 줄과 맞댄다.
     cost_vals: dict[str, list[Any]] | None = None,
@@ -412,6 +443,8 @@ def detect(
         for cat, months in vals.items():
             if cat in group_calc:  # 소계·합계 행은 하위 항목이 이미 걸리므로 중복으로 안 올린다
                 continue
+            if cat in (count_keys or ()):  # 인력(명) 행은 hc_jump가 본다 — 금액 하한으로는 걸리지 않는다
+                continue
             jump = at("jump", cat)
             if not jump["enabled"]:
                 continue
@@ -421,7 +454,7 @@ def detect(
                 continue
             cur, base = _total(months), _total(base_vals.get(cat))
             diff = cur - base
-            if abs(diff) < amt_limit:
+            if not _over(diff, base, pct_limit, amt_limit):
                 continue
             if base == 0:
                 # 전실행에 없던 값 — 비율을 낼 수 없어 금액만으로 알린다. 화면의 '신규'(계정 자체가
@@ -432,16 +465,39 @@ def detect(
                     value=cur, base=base, months=hit)
                 continue
             rate = diff / abs(base) * 100
-            if abs(rate) >= pct_limit:
-                # 어느 달이 변동을 끌었는지 같이 집어준다.
-                per = [(abs(_num(m) - _num((base_vals.get(cat) or [None] * 12)[i] if i < len(base_vals.get(cat) or []) else 0)), i) for i, m in enumerate(months or [])]
-                top = max(per)[1] + 1 if per else None
-                jumped[cat] = (top, [])
-                add(
-                    "jump", cat, top,
-                    f"전실행 대비 {rate:+.1f}% ({_k(base)} → {_k(cur)}, {_k(diff)})",
-                    value=cur, base=base, rate=round(rate, 1),
-                )
+            # 어느 달이 변동을 끌었는지 같이 집어준다.
+            per = [(abs(_num(m) - _num((base_vals.get(cat) or [None] * 12)[i] if i < len(base_vals.get(cat) or []) else 0)), i) for i, m in enumerate(months or [])]
+            top = max(per)[1] + 1 if per else None
+            jumped[cat] = (top, [])
+            add(
+                "jump", cat, top,
+                f"전실행 대비 {rate:+.1f}% ({_k(base)} → {_k(cur)}, {_k(diff)})",
+                value=cur, base=base, rate=round(rate, 1),
+            )
+
+    # 인력(명) 행 — 월 칸마다 전실행 인원과 맞댄다. 인원은 달끼리 더하면 뜻이 없어 행 합으로 보지 않는다.
+    # 전실행에 그 달 값이 없으면 0명으로 보고 인원 기준만 본다(비율을 낼 수 없다).
+    if base_vals and count_keys and any_on(rules, "hc_jump"):
+        for cat in sorted(set(count_keys) & set(vals)):
+            base_m = list(base_vals.get(cat) or [])[:12]
+            if not base_m:
+                continue
+            hit = []
+            for i, c in enumerate((vals.get(cat) or [])[:12]):
+                if c is None:
+                    continue
+                r = at("hc_jump", cat, i + 1)
+                if not r["enabled"]:
+                    continue
+                b = _num(base_m[i]) if i < len(base_m) else 0.0
+                d = _num(c) - b
+                if not _over(d, b, _num(r["pct"]), _num(r["amount"])):
+                    continue
+                hit.append((i + 1, b, _num(c), d))
+            if hit:
+                txt = " · ".join(f"{m}월 {_hc(b)} → {_hc(c)} ({'+' if d > 0 else '-'}{_hc(abs(d))})" for m, b, c, d in hit[:4])
+                more = f" 외 {len(hit) - 4}개월" if len(hit) > 4 else ""
+                add("hc_jump", cat, hit[0][0], f"전실행 대비 인원 변동 — {txt}{more}", months=[m for m, *_ in hit])
 
     avg_keys = set(count_keys or ()) if avg_keys is None else set(avg_keys)
 
@@ -530,9 +586,10 @@ def detect(
     mcol = rules["missing_column"]
     if cols is not None:
         have = set(cols)
-        gone = [(key, mon, label) for key, mon, label in FORM_COLUMNS if key not in have]
+        missing = [(key, mon, label) for key, mon, label in FORM_COLUMNS if key not in have]
+        gone = [x for x in missing if want_cols is None or x[0] in want_cols]
         # 빈칸으로 또 세면 계정 수만큼 같은 사건이 쌓인다(월 · 분기 · 연간 열 모두).
-        absent_months = {mon for _, mon, _ in gone}
+        absent_months = {mon for _, mon, _ in missing}
         if gone and mcol["enabled"]:
             add(
                 "missing_column", "", None,
@@ -624,7 +681,7 @@ def detect(
             if cat in group_calc or not on("new_category", cat):
                 continue
             # 급변이 같은 계정을 이미 올렸으면 또 올리지 않는다(같은 사실이 두 표시로 붙는다).
-            # 금액 하한에 못 미쳐 급변이 그냥 보낸 것만 이쪽이 맡는다.
+            # 급변 기준에 못 미쳐 급변이 그냥 보낸 것만 이쪽이 맡는다.
             if cat in jumped:
                 continue
             if _total(months) and not _total(base_vals.get(cat)):
@@ -772,9 +829,7 @@ def detect(
                 continue
             base = base_k[key][1]
             diff = cur - base
-            if abs(diff) < amt_limit:
-                continue
-            if base and abs(diff / base * 100) < pct_limit:
+            if not _over(diff, base, pct_limit, amt_limit):
                 continue
             rate = f"{diff / abs(base) * 100:+.1f}% " if base else ""
             add("outs_prev", "outs", None, f"전실행 대비 {rate}({_k(base)} → {_k(cur)}, {_k(diff)})",

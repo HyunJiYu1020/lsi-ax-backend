@@ -18,6 +18,7 @@ from app.accounts.overseas.endpoints import collect as overseas_collect
 from app.accounts.overseas.endpoints import lab_hr_metrics as overseas_lab_hr_metrics
 from app.accounts.overseas.endpoints import scenario as overseas_scenario
 from app.accounts.overseas.endpoints import cost_adjust as overseas_cost_adjust
+from app.accounts.overseas.endpoints import cost_query as overseas_cost_query
 from app.accounts.overseas.endpoints import variance as overseas_variance
 from app.shared.endpoints import (
     account,
@@ -30,6 +31,7 @@ from app.shared.endpoints import (
     reason,
     reference,
     sheet,
+    skill,
     system,
     version,
 )
@@ -48,6 +50,7 @@ api_router.include_router(reason.router, tags=["variance-reasons"])
 api_router.include_router(cost.router, tags=["cost-entries"])
 api_router.include_router(system.router, tags=["system"])
 api_router.include_router(guideline.router, tags=["guidelines"])
+api_router.include_router(skill.router, tags=["skills"])
 api_router.include_router(chat.router, tags=["chat"])
 
 # ---------- 해외연구소 계정 ----------
@@ -63,6 +66,7 @@ api_router.include_router(overseas_outs_rows.router, tags=["overseas"], dependen
 api_router.include_router(overseas_agg_manual.router, tags=["overseas"], dependencies=_OV)  # 집계표 직접 입력 행 · 열
 api_router.include_router(overseas_scenario.router, tags=["overseas"], dependencies=_OV)    # 취합 시뮬레이션 버전
 api_router.include_router(overseas_cost_adjust.router, tags=["overseas"], dependencies=_OV)  # 편성표 원본 · 조정 · 최종
+api_router.include_router(overseas_cost_query.router, tags=["overseas"], dependencies=_OV)    # 비용 기간 조회
 api_router.include_router(overseas_variance.router, tags=["overseas"], dependencies=_OV)    # 증감분석
 api_router.include_router(overseas_aggregate.router, tags=["overseas"], dependencies=_OV)   # 집계·확정 사전점검
 # 실적결산 · 전표매핑만 "/close/..."를 따로 쓴다 — ERP 전표는 여러 계정이 같이 쓸 자리다.

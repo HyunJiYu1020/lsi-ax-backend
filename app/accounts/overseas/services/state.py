@@ -287,7 +287,15 @@ def build_state(
                 OverseasVendorRow.lab_code.in_(lab_codes),
                 OverseasVendorRow.yyyymm.in_(roles_of_ym or [0]),
             )
-            .order_by(OverseasVendorRow.lab_code, OverseasVendorRow.row_no)
+            # 한 달에 속보와 실적 행이 함께 있어, 구분까지 넣어야 순서가 늘 같다.
+            .order_by(
+                OverseasVendorRow.lab_code,
+                OverseasVendorRow.yyyymm,
+                OverseasVendorRow.version_type,
+                OverseasVendorRow.version_code,
+                OverseasVendorRow.row_no,
+                OverseasVendorRow.id,
+            )
         )
     )
     vendor_months: dict[int, list[float]] = {}
@@ -333,7 +341,8 @@ def build_state(
     ]
 
     return OverseasState(
-        yyyymm=yyyymm(year, month), V=V, actualV=actualV,
+        yyyymm=yyyymm(year, month), version_type="actual" if version_type == "actual" else "forecast",
+        V=V, actualV=actualV,
         reason=reason, vendor=vendor, cp=cp,
         # V["plan"]의 차수. 빈 문자열은 그 해 경영계획 차수가 없다는 뜻(0원이 아니라 데이터 없음).
         plan_version_code=resolved_plan_version_code,
@@ -437,20 +446,23 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     if unknown_pks:
         raise HTTPException(status_code=400, detail=f"알 수 없는 연구소 코드: {sorted(unknown_pks)}")
 
-    # 1) 비용 데이터 — cur만 지금 편성 기준연월(state.yyyymm)의 속보로 저장한다.
+    # 1) 비용 데이터 — cur를 기준연월(state.yyyymm) · 종류(state.version_type, 속보 | 실적)로 저장한다.
     # 행을 모아 bulk_upsert_*에 한 번에 넘긴다(조합마다 upsert하면 DB 왕복이 많다).
     year = ym_year(state.yyyymm)
-    forecast_yyyymm = state.yyyymm if ym_month(state.yyyymm) else None
+    cur_type = state.version_type
+    if cur_type not in ("forecast", "actual"):
+        raise HTTPException(status_code=400, detail=f"version_type은 forecast | actual만 쓸 수 있다: {cur_type!r}")
+    cur_yyyymm = state.yyyymm if ym_month(state.yyyymm) else None
     cost_rows: list[tuple[str, str, str, str, list[float]]] = []
     # 연구소가 파일에 적어 보낸 1Q~4Q·연간. 월 합으로 덮지 않고 그대로 저장한다.
     cost_periods: dict[tuple[str, str, str, str], list[float | None]] = {}
     plan_rows: list[tuple[str, str, int, list[float]]] = []
-    # 쓰는 자리는 cur(이 달 속보)와 plan(경영계획)뿐이다 — 전실행 · 전년은 그 달 화면에서 저장된다.
+    # 쓰는 자리는 cur(보고 있는 속보 · 실적)와 plan(경영계획)뿐이다 — 전실행 · 전년은 그 달 화면에서 저장된다.
     # 합계 시트(SARC:TOTAL)는 받은 값을 쓰지 않는다 — 저장 뒤 파트 합으로 다시 만든다.
     tot_pks = set(total_pks(db).values())
     for version, vd in state.V.items():
         if version == "cur":
-            if not forecast_yyyymm:
+            if not cur_yyyymm:
                 continue
             for pk, cats in vd.d.items():
                 if pk in tot_pks:
@@ -459,13 +471,13 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
                     # MARK UP %는 저장하지 않는다 — 읽는 쪽(집계 · 비용 표)이 개발비(B) ÷ 개발비(매출)로 계산한다.
                     if category_key == "pct":
                         continue
-                    cost_rows.append((pk, "forecast", category_key, forecast_yyyymm, months))
+                    cost_rows.append((pk, cur_type, category_key, cur_yyyymm, months))
             # 업로드가 보낸 분기·연간(state.cost_periods)만 쓴다 — vd.per를 쓰면 지난 분기 값이 다시 박힌다.
             for pk, cats in (state.cost_periods or {}).items():
                 if pk in tot_pks:
                     continue
                 for category_key, cells in cats.items():
-                    cost_periods[(pk, "forecast", category_key, forecast_yyyymm)] = cells
+                    cost_periods[(pk, cur_type, category_key, cur_yyyymm)] = cells
         elif version == "plan":
             for pk, cats in vd.d.items():
                 for category_key, months in cats.items():
@@ -475,27 +487,27 @@ def save_state(db: Session, state: OverseasState) -> dict[str, object]:
     # 보낸 배열이 그 칸의 전부다 — 빈칸(None)은 "미제출"이라 저장된 행을 지운다.
     # 월을 고친 행의 파일 분기·연간을 먼저 지워 월 합으로 재계산되게 한다(같은 저장의 업로드 값이 이긴다).
     # 전실행 잠금 — 고칠 값이 있는데 잠겼으면 저장 전체를 막는다.
-    if forecast_yyyymm and (cost_rows or state.cost_periods_clear):
-        check_version_writable(db, forecast_yyyymm, "forecast", ACCOUNT_KEY)
+    if cur_yyyymm and (cost_rows or state.cost_periods_clear):
+        check_version_writable(db, cur_yyyymm, cur_type, ACCOUNT_KEY)
     # 계정 확정한 버전의 원본은 바꾸지 않는다. 시나리오 저장에도 전체 상태가 실려 오므로
     # 원본 값이 실제로 바뀔 때만 거절하고, 같으면 쓰지 않는다.
-    if forecast_yyyymm and lock_info(db, forecast_yyyymm, "forecast", ACCOUNT_KEY)["confirmed"]:
-        changed = changed_cells(db, cost_rows, forecast_yyyymm, "forecast")
+    if cur_yyyymm and lock_info(db, cur_yyyymm, cur_type, ACCOUNT_KEY)["confirmed"]:
+        changed = changed_cells(db, cost_rows, cur_yyyymm, cur_type)
         if changed or cost_periods or state.cost_periods_clear:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"{version_label(forecast_yyyymm, 'forecast')}은(는) 계정 확정된 버전이라 원본 값을 바꿀 수 없습니다"
+                    f"{version_label(cur_yyyymm, cur_type)}은(는) 계정 확정된 버전이라 원본 값을 바꿀 수 없습니다"
                     + (f"(바뀐 칸: {', '.join(changed[:5])}{' 외' if len(changed) > 5 else ''})" if changed else "")
                     + ". 확정을 취소한 뒤 다시 올리거나, 새 시나리오에서 고치세요."
                 ),
             )
         cost_rows, cost_periods = [], {}
-    if forecast_yyyymm and state.cost_periods_clear:
-        clear_periods(db, "forecast", forecast_yyyymm, state.cost_periods_clear)
+    if cur_yyyymm and state.cost_periods_clear:
+        clear_periods(db, cur_type, cur_yyyymm, state.cost_periods_clear)
     bulk_upsert_cost_entries(db, cost_rows, clear_blanks=True, periods=cost_periods)
-    if forecast_yyyymm and cost_rows:
-        sync_totals(db, forecast_yyyymm, "forecast")
+    if cur_yyyymm and cost_rows:
+        sync_totals(db, cur_yyyymm, cur_type)
     # 경영계획은 ★ 확정되지 않은 차수에만 쓴다 — 덮으면 이미 보고한 숫자가 소급해서 바뀐다.
     # 쓸 수 없으면 막지 않고 건너뛰고 응답에 밝힌다(이 화면에서는 비교용 값이다).
     plan_skipped = ""

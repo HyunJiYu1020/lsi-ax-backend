@@ -1,5 +1,9 @@
-"""[업로드 양식 관리] › [+ 열 추가] — 업로드 양식 시트 오른쪽에 붙는 열. 시트(sheet)마다 목록이 따로다:
-cost(비용 — 비고 오른쪽) · rsn(증감분석 — 비고 오른쪽) · outs(외주용역 — 월 · 분기 · 연간 칸 오른쪽).
+"""[업로드 양식 관리] › 열 순서 — 업로드 양식 시트에서 월(12월) 오른쪽에 오는 열. 시트(sheet)마다 목록이 따로다:
+cost(비용) · rsn(증감분석) · outs(외주용역).
+
+A열부터 12월까지는 업로드가 계정 · 금액을 읽는 칸이라 이 목록에 없고 자리가 고정이다. 목록에는 처음부터 있던 열
+(fixed_key: 1Q · 2Q · 3Q · 4Q · 연간 · 비고)과 [+ 열 추가]로 붙인 열이 같이 있고, 한 줄로 순서를 정하며 모두 뺄 수 있다.
+업로드는 칸을 머리글 글자로 찾으므로 자리가 바뀌어도 읽힌다.
 
 규칙:
 - 열은 만든 달(편성 중인 달)부터 그 뒤 달 양식에 붙는다. 지난달 양식에는 생기지 않는다.
@@ -29,6 +33,16 @@ router = APIRouter()
 MAX_LABEL = 60
 SHEETS = ("cost", "rsn", "outs")
 _SHEET_NAME = {"cost": "비용", "rsn": "증감분석", "outs": "외주용역"}
+# 고정 열 — 이름은 정해져 있고, 뺀 뒤 같은 이름으로 [+ 열 추가]를 하면 그 고정 열이 다시 들어간다.
+FIXED = {
+    "cost": {"q1": "1Q", "q2": "2Q", "q3": "3Q", "q4": "4Q", "y": "연간", "memo": "비고"},
+    "outs": {"q1": "1Q", "q2": "2Q", "q3": "3Q", "q4": "4Q", "y": "연간"},
+}
+_FIXED_RE = {
+    **{f"q{i}": re.compile(rf"^({i}q|q{i}|{i}분기)$") for i in range(1, 5)},
+    "y": re.compile(r"^(연간|합계|total|fy|'?\d{2})$"),
+    "memo": re.compile(r"^(비고|remarks?|memo|notes?)$"),
+}
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 # 양식이 이미 쓰는 머리글 — 같은 글자의 열을 붙이면 업로드가 그 칸으로 읽는다. _norm(소문자, 공백 · 마침표 뺌)한 글자로 비교한다.
 _RESERVED = {
@@ -65,8 +79,8 @@ def _list(db: Session, yyyymm: int, sheet: str) -> list[FormColOut]:
     if sheet != "all":
         q = q.where(OverseasFormCol.sheet == sheet)
     rows = sorted(db.scalars(q), key=lambda r: (SHEETS.index(r.sheet), r.sort_order, r.id))
-    return [FormColOut(id=r.id, sheet=r.sheet, label=r.label, sort_order=r.sort_order, from_yyyymm=r.from_yyyymm,
-                       to_yyyymm=r.to_yyyymm)
+    return [FormColOut(id=r.id, sheet=r.sheet, fixed_key=r.fixed_key, label=r.label,
+                       sort_order=r.sort_order, from_yyyymm=r.from_yyyymm, to_yyyymm=r.to_yyyymm)
             for r in rows]
 
 
@@ -95,12 +109,20 @@ def _check_label(label: str, sheet: str, others: list[FormColOut]) -> str:
 
 @router.post("/overseas/form-cols", response_model=list[FormColOut])
 def create_form_col(body: FormColIn, db: Session = Depends(get_db)) -> list[FormColOut]:
-    """열을 만든다 — 그 시트 양식에 지금 편성 중인 달부터 붙는다(맨 오른쪽). 만든 뒤 그 시트의 그 달 목록을 돌려준다."""
+    """열을 만든다 — 그 시트 양식에 지금 편성 중인 달부터 붙는다(맨 오른쪽). 만든 뒤 그 시트의 그 달 목록을 돌려준다.
+    뺀 고정 열의 이름(예: 2Q · 연간 · 비고)이면 그 고정 열을 다시 넣는다."""
     ym = edit_month(db)
     cur = _list(db, ym, body.sheet)
+    nxt = max((c.sort_order for c in cur), default=0) + 1
+    key = next((k for k in FIXED.get(body.sheet, {}) if _FIXED_RE[k].match(_norm(body.label))), None)
+    if key:
+        if any(c.fixed_key == key for c in cur):
+            raise HTTPException(400, f"‘{FIXED[body.sheet][key]}’ 열은 이미 {_SHEET_NAME[body.sheet]} 시트 양식에 있습니다.")
+        db.add(OverseasFormCol(sheet=body.sheet, fixed_key=key, label=FIXED[body.sheet][key], sort_order=nxt, from_yyyymm=ym))
+        db.commit()
+        return _list(db, ym, body.sheet)
     label = _check_label(body.label, body.sheet, cur)
-    db.add(OverseasFormCol(sheet=body.sheet, label=label, sort_order=max((c.sort_order for c in cur), default=0) + 1,
-                           from_yyyymm=ym))
+    db.add(OverseasFormCol(sheet=body.sheet, label=label, sort_order=nxt, from_yyyymm=ym))
     db.commit()
     return _list(db, ym, body.sheet)
 
@@ -129,6 +151,8 @@ def rename_form_col(col_id: int, body: FormColIn, db: Session = Depends(get_db))
     cur = _list(db, ym, r.sheet) if r is not None else []
     if r is None or col_id not in {c.id for c in cur}:
         raise HTTPException(404, "이 달 양식에 없는 열입니다.")
+    if r.fixed_key:
+        raise HTTPException(400, f"‘{r.label}’은(는) 업로드가 머리글로 찾는 고정 열이라 이름을 바꿀 수 없습니다 — 순서를 바꾸거나 뺄 수는 있습니다.")
     r.label = _check_label(body.label, r.sheet, [c for c in cur if c.id != col_id])
     db.commit()
     return _list(db, ym, r.sheet)

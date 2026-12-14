@@ -53,11 +53,17 @@ def _cond(rule_key, category_key="", col_key="", enabled=True, pct=None, amount=
 # ---------- 판정 규칙 (DB 없이) ----------
 
 
-def test_jump_needs_both_pct_and_amount():
-    """급변은 비율과 금액을 **둘 다** 넘어야 걸린다 — 잡비 $1K → $2K(+100%)까지 걸리면
-    연구소 12개에서 경고가 수십 개 떠서 아무도 안 읽는다."""
-    small = _detect({"oth": [1 * K] * 12}, {"oth": [0.5 * K] * 12})  # +100%지만 변동액 $6K
-    assert [f["rule"] for f in small] == []
+def test_jump_needs_either_pct_or_amount():
+    """급변은 비율 또는 금액 중 하나만 넘어도 걸린다 — 작은 계정의 큰 비율도, 큰 계정의 작은 비율도 본다.
+    둘 다 못 미치면 안 걸린다."""
+    small = _detect({"oth": [1 * K] * 12}, {"oth": [0.5 * K] * 12})  # +100%, 변동액 $6K — 비율로 걸린다
+    assert [f["rule"] for f in small if f["rule"] == "jump"] == ["jump"]
+
+    wide = _detect({"sal": [1010 * K] * 12}, {"sal": [1000 * K] * 12})  # +1%, 변동액 $120K — 금액으로 걸린다
+    assert [f["rule"] for f in wide if f["rule"] == "jump"] == ["jump"]
+
+    quiet = _detect({"oth": [10.5 * K] * 12}, {"oth": [10 * K] * 12})  # +5%, 변동액 $6K — 둘 다 못 미친다
+    assert [f["rule"] for f in quiet] == []
 
     big = _detect({"travel": [12 * K] * 12}, {"travel": [10 * K] * 12})  # +20%, 변동액 $24K
     jump = [f for f in big if f["rule"] == "jump"]
@@ -65,6 +71,48 @@ def test_jump_needs_both_pct_and_amount():
 
     flat = _detect({"sal": [1000 * K] * 12}, {"sal": [1000 * K] * 12})  # 금액은 크지만 변동 없음
     assert [f for f in flat if f["rule"] == "jump"] == []
+
+
+def test_hc_jump_flags_each_month_by_headcount():
+    """인력 증감은 월 칸마다 전실행 인원과 맞댄다 — 10% 또는 1명 이상 차이 난 달만, 한 건으로 묶어 그 달 칸을 짚는다.
+    인력 행은 금액 급변으로는 보지 않는다."""
+    base = [10] * 12
+    cur = [10] * 12
+    cur[2], cur[6] = 12, 9  # 3월 +2명(20%), 7월 -1명(10%)
+    f = _detect({"hc": cur}, {"hc": base})
+    hit = [x for x in f if x["rule"] == "hc_jump"]
+    assert len(hit) == 1 and hit[0]["months"] == [3, 7] and hit[0]["month"] == 3
+    assert "3월 10명 → 12명 (+2명)" in hit[0]["message"] and "7월 10명 → 9명 (-1명)" in hit[0]["message"]
+    assert not [x for x in f if x["rule"] == "jump"]
+
+
+def test_hc_jump_needs_either_pct_or_count():
+    """100명 중 1명(1%)은 인원 기준(1명)으로 걸리고, 기준을 바꾸면 따라간다."""
+    cur = [100] * 12
+    cur[0] = 101
+    hc = lambda **over: [x["months"] for x in _detect({"hc": cur}, {"hc": [100] * 12}, **over) if x["rule"] == "hc_jump"]
+    assert hc() == [[1]]
+    assert hc(hc_jump={"amount": 2.0}) == []  # 1% · 1명 — 10% · 2명 둘 다 못 미친다
+    assert hc(hc_jump={"pct": 1.0, "amount": 2.0}) == [[1]]  # 비율로 걸린다
+
+
+def test_hc_jump_month_condition_and_blank():
+    """빈칸(미제출)은 비교하지 않고, 12월 열에만 끈 조건이 있으면 그 달은 건너뛴다."""
+    cur = [None] + [20] * 11
+    f = _detect({"hc": cur}, {"hc": [10] * 12}, rows=[_cond("hc_jump", col_key="m12", enabled=False)])
+    hit = next(x for x in f if x["rule"] == "hc_jump")
+    assert hit["months"] == list(range(2, 12))
+
+
+def test_hc_jump_rule_shows_count_unit():
+    out = next(r for r in anomaly_rules_list() if r.rule_key == "hc_jump")
+    assert out.amount_unit == "명" and out.desc == "월 인원이 전실행 대비 10% 이상 또는 1명 이상 차이"
+    assert next(r for r in anomaly_rules_list() if r.rule_key == "jump").amount_unit == "$"
+
+
+def anomaly_rules_list():
+    from app.accounts.overseas.services.anomaly_rules import rules_list
+    return rules_list(anomaly.merged_rules([]))
 
 
 def test_jump_reports_the_month_that_drove_it():
@@ -135,7 +183,7 @@ def test_missing_reason_follows_the_jump_rule():
     assert any(f["rule"] == "missing_reason" for f in _detect(vals, base, reasons={}))
     assert not any(f["rule"] == "missing_reason" for f in _detect(vals, base, reasons={"travel": "채용 지연"}))
     # 급변 기준을 올려서 그 항목이 안 걸리면 사유 누락도 같이 사라진다.
-    assert not any(f["rule"] == "missing_reason" for f in _detect(vals, base, reasons={}, jump={"pct": 50}))
+    assert not any(f["rule"] == "missing_reason" for f in _detect(vals, base, reasons={}, jump={"pct": 50, "amount": 30 * K}))
 
 
 def test_missing_reason_marks_the_same_cell_as_the_jump():
@@ -729,17 +777,18 @@ def test_period_check_follows_the_account_setting():
 
 def test_row_condition_overrides_the_sheet_wide_rule_for_that_account_only():
     """"급여는 5% 넘으면 알려줘" — 급여 행만 5%로 보고 나머지는 전체 기준(10%) 그대로다.
-    조건이 안 정한 금액 하한은 전체 기준 것을 물려받는다."""
-    vals = {"sal": [107 * K] * 12, "travel": [107 * K] * 12}       # 둘 다 +7%, 변동액 $84K
-    base = {"sal": [100 * K] * 12, "travel": [100 * K] * 12}
+    조건이 안 정한 금액 기준은 전체 기준 것을 물려받는다."""
+    vals = {"sal": [10.7 * K] * 12, "travel": [10.7 * K] * 12}       # 둘 다 +7%, 변동액 $8.4K
+    base = {"sal": [10 * K] * 12, "travel": [10 * K] * 12}
     assert [f for f in _detect(vals, base) if f["rule"] == "jump"] == []
 
     hit = [f["category_key"] for f in _detect(vals, base, rows=[_cond("jump", "sal", pct=5)]) if f["rule"] == "jump"]
     assert hit == ["sal"]
 
-    # +0.5%, 변동액 $6K — 조건의 비율(0.1%)은 넘지만 물려받은 금액 하한($10K)에 못 미친다
-    small = {"sal": [100.5 * K] * 12}
-    assert [f for f in _detect(small, base, rows=[_cond("jump", "sal", pct=0.1)]) if f["rule"] == "jump"] == []
+    # +7%, 변동액 $84K — 조건의 비율(50%)에는 못 미치지만 물려받은 금액 기준($10K)을 넘는다
+    big = {"sal": [107 * K] * 12}
+    assert [f["category_key"] for f in _detect(big, {"sal": [100 * K] * 12}, rows=[_cond("jump", "sal", pct=50)])
+            if f["rule"] == "jump"] == ["sal"]
 
 
 def test_column_condition_turns_a_check_off_for_that_column_only():
@@ -827,21 +876,21 @@ def test_approval_sentence_says_add_or_change_in_screen_words(db):
 
     n = len(ov.list_anomaly_rules(db=db))
     add = svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5))
-    assert add.startswith("검증 항목을 추가합니다 — 급변 · 급여 행: 전실행 대비 5% 이상 그리고 변동액 $10K 이상")
+    assert add.startswith("검증 항목을 추가합니다 — 급변 · 급여 행: 전실행 대비 5% 이상 또는 변동액 $10K 이상")
     assert "sal" not in add and "pct" not in add
     assert len(ov.list_anomaly_rules(db=db)) == n
 
     ov.upsert_anomaly_rule(AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5), db=db)
     again = svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", pct=7))
-    assert again == ("검증 항목 기준을 바꿉니다 — 급변 · 급여 행: 전실행 대비 5% 이상 그리고 변동액 $10K 이상"
-                     " → 전실행 대비 7% 이상 그리고 변동액 $10K 이상")
+    assert again == ("검증 항목 기준을 바꿉니다 — 급변 · 급여 행: 전실행 대비 5% 이상 또는 변동액 $10K 이상"
+                     " → 전실행 대비 7% 이상 또는 변동액 $10K 이상")
     assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", pct=5)).startswith("바뀌는 것이 없습니다")
     assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", category_key="sal", enabled=False)) == "검증 항목을 끕니다 — 급변 · 급여 행"
 
     # 기본 항목(전체)
     assert svc.change_note(db, AnomalyRuleIn(rule_key="급변", pct=50)) == (
-        "검증 항목 기준을 바꿉니다 — 급변 · 전체: 전실행 대비 10% 이상 그리고 변동액 $10K 이상"
-        " → 전실행 대비 50% 이상 그리고 변동액 $10K 이상")
+        "검증 항목 기준을 바꿉니다 — 급변 · 전체: 전실행 대비 10% 이상 또는 변동액 $10K 이상"
+        " → 전실행 대비 50% 이상 또는 변동액 $10K 이상")
     assert svc.change_note(db, AnomalyRuleIn(rule_key="missing_reason", enabled=False)) == "검증 항목을 끕니다 — 사유 누락 · 전체"
     assert svc.change_note(db, AnomalyRuleIn(rule_key="jump", reset=True)).startswith("검증 항목을 기본값으로 되돌립니다 — 급변 · 전체")
     # 열에 거는 항목 · 끈 채로 추가 · 이름 붙여 추가

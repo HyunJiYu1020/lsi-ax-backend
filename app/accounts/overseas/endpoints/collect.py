@@ -20,7 +20,7 @@ from app.shared.core.reason_translate import (
     normalize,
     summarize_reasons,
 )
-from app.accounts.overseas.endpoints.scenario_pick import scenario_pick
+from app.accounts.overseas.endpoints.scenario_pick import prev_scenario_pick, scenario_pick
 from app.db.session import get_db
 from app.accounts.overseas.models import (
     OverseasLab, OverseasLabRevision, OverseasLabSheet, OverseasVendorRow, OverseasVendorRowDetail,
@@ -30,6 +30,7 @@ from app.shared.models.common import CostEntry, CostEntryDetail, ExtraCol, Sheet
 from app.shared.models.generic import AnomalyRuleLog, CarryDef, RowAlias, TextTranslation
 from app.shared.models.system import CommonCode
 from app.accounts.overseas.cost_groups import CATEGORY_LABELS
+from app.shared.core.config import settings
 from app.shared.core.enums import CodeGroup
 from app.shared.core.periods import PERIOD_IX, ym_year
 from app.shared.core.values import n
@@ -297,6 +298,9 @@ def save_cp_sheet(body: CpSheetIn, db: Session = Depends(get_db)) -> dict[str, o
             ),
         )
     effective_from = edit_month(db)
+    # 개발 모드에서는 보고 있는 달 시점으로 저장한다(지난 해 계약 등록용). 운영 모드는 편성 기준월만.
+    if settings.app_mode == "dev" and body.as_of:
+        effective_from = to_yyyymm(body.as_of) or effective_from
     sheet = CpSheet(**body.model_dump(include=set(CpSheet.model_fields)))
     # 직급마다 ①과 ③ 합이 맞아야 저장한다 — 틀리면 분기 정산에 쓰는 ③ 금액을 믿을 수 없다.
     checked = calc_sheet(sheet)
@@ -509,7 +513,7 @@ def get_vendor_by_project(
     return vendor_by_project(db, version, base_version, lab_code, period, ix, basis_yyyymm(db, yyyymm), version_type, plan_version_code)
 
 
-@router.get("/overseas/vendor-variance", response_model=VendorVarianceResult)
+@router.get("/overseas/vendor-variance", response_model=VendorVarianceResult, dependencies=[Depends(prev_scenario_pick)])
 def get_vendor_variance(
     yyyymm: int | None = None,
     version: str = "cur",
@@ -520,6 +524,9 @@ def get_vendor_variance(
     db: Session = Depends(get_db),
 ) -> VendorVarianceResult:
     """외주용역 증감을 환차(현지→$ · $→원) · 환차外로 나눈 표. 분해 식은 비용 증감분석과 같은 함수다.
+
+    prev_sc: 증감분석의 '전실행 시나리오' — 비교 기준이 전실행이면 그 시나리오의 외주용역 행과 비교한다
+    (개발비 표 /overseas/variance-table과 같은 규칙). 안 주면 최종 시나리오.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
@@ -1271,8 +1278,17 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
         raise HTTPException(status_code=400, detail=NO_ROW_NAME)
     # 파생 행은 계산식만 저장하고 조회 때마다 평가한다 — 원본이 바뀌면 따라 바뀌어야 한다.
     formula = None
+    # 연구소별 표(집계 ①②③)의 계산 행은 표마다 범위("ALL:<표>")가 따로고, 재료는 그 표의 줄(연구소 · 합계)이다.
+    # 자리(anchor_key)는 없다 — 표 맨 아래에 붙는다.
+    lab_table = body.lab_pk in LAB_TABLE_SCOPES
+    if lab_table:
+        if not body.is_derived:
+            raise HTTPException(400, "연구소별 표 범위에는 계산 행만 둘 수 있다.")
+        body.anchor_key = None
     if body.is_derived:
-        formula = check_row_formula(body.formula)
+        formula = check_row_formula(body.formula, lab_table=lab_table)
+        if lab_table:
+            formula["table"] = body.lab_pk.split(":", 1)[1]
     # ALL 범위는 파생 행 전용 — 원시 행은 실재하는 연구소에 붙어야 한다.
     check_lab_pk(db, body.lab_pk, allow_all=body.is_derived)
     if not body.is_derived:
@@ -1371,7 +1387,7 @@ def upsert_extra_row(body: ExtraRowIn, db: Session = Depends(get_db)) -> ExtraRo
         # 저장된 금액을 실어 보낸다 — 빈 배열이면 "금액이 지워졌다"로 읽힌다.
         entry = db.get(CostEntry, entry_id)
         result.v = entry_months_bulk(db, [entry], "orig").get(entry_id, [])
-    if body.is_derived:
+    if body.is_derived and not lab_table:
         # 저장한 계산식을 바로 평가해 값과 근거를 같이 돌려준다(다시 조회하지 않아도 되게).
         result.formula = formula
         result.v, result.basis = eval_row_formula(

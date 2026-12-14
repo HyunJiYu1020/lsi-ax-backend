@@ -74,7 +74,6 @@ from app.accounts.overseas.services.variance import (
     DEFAULT_REASON_THRESHOLD_AMOUNT,
     DEFAULT_REASON_THRESHOLD_PCT,
     DRIVER_OPS,
-    GROUP_KEYS,
     VERSION_TYPE_LABELS,
     RECHECK_TOLERANCE_KRW,
     active_labs,
@@ -147,17 +146,18 @@ def get_variance(
     lab_scope: str = "ALL",
     plan_version_code: str | None = None,
     stage: str = "",
+    cm: str = "krw",
     db: Session = Depends(get_db),
 ) -> VarianceResult:
     """계정별 증감분석 표(한 기간) — 화면과 같은 값. 환차와 환차外를 갈라 준다
-    (금액을 직접 빼면 환율로 변한 몫이 섞인다).
+    (금액을 직접 빼면 환율로 변한 몫이 섞인다). cm: 표시 통화 krw(원) | usd($) | loc(연구소 현지통화).
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
     check_version_type_with_plan(version_type)
     check_stage(stage, version_type)
     return compute_variance(
-        db, basis_yyyymm(db, yyyymm), version_type, base_version, period, lab_scope, plan_version_code, stage
+        db, basis_yyyymm(db, yyyymm), version_type, base_version, period, lab_scope, plan_version_code, stage, cm
     )
 
 
@@ -169,16 +169,18 @@ def get_variance_table(
     lab_scope: str = "ALL",
     plan_version_code: str | None = None,
     stage: str = "",
+    cm: str = "krw",
     db: Session = Depends(get_db),
 ) -> VarianceTable:
     """증감분석 화면 표 전체 — 17기간 × 계정 전부. 한 기간용 `/overseas/variance`와 같은 함수(`variance_cells`)를 쓴다.
+    cm: 표시 통화 krw(원) | usd($) | loc(연구소 현지통화) — 연구소별 요약 표(/overseas/variance-labs)와 같다.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
     check_version_type_with_plan(version_type)
     check_stage(stage, version_type)
     return compute_variance_table(
-        db, basis_yyyymm(db, yyyymm), version_type, base_version, lab_scope, plan_version_code, stage
+        db, basis_yyyymm(db, yyyymm), version_type, base_version, lab_scope, plan_version_code, stage, cm
     )
 
 
@@ -189,16 +191,25 @@ def get_variance_labs(
     version_type: str = "forecast",
     plan_version_code: str | None = None,
     stage: str = "",
+    with_basis: bool = False,
+    cm: str = "krw",
     db: Session = Depends(get_db),
 ) -> VarianceLabsResult:
-    """증감분석 연구소별 요약 표 — 17기간 × 연구소(계정별 표와 축이 반대인 짝). 연구소가 행이라
+    """증감분석 연구소별 요약 표 — 19기간(연간 · 반기 · 분기 · 월) × 연구소(계정별 표와 축이 반대인 짝). 연구소가 행이라
     lab_scope를 받지 않고, 전체 합계는 맨 윗줄(is_total)로 같이 내려간다.
+
+    with_basis: 엑셀 '계산 근거'용 줄(`basis` — 연구소 × 월 × 전체/인건비의 $ 금액과 환율)을 같이 준다.
+    cm: 표시 통화 krw(원) | usd($) | loc(연구소 현지통화).
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수."""
     check_version_type_with_plan(version_type)
     check_stage(stage, version_type)
-    return compute_variance_labs(db, basis_yyyymm(db, yyyymm), version_type, base_version, plan_version_code, stage)
+    if cm not in ("krw", "usd", "loc"):
+        raise HTTPException(400, f"cm은 krw · usd · loc 중 하나다: {cm}")
+    return compute_variance_labs(
+        db, basis_yyyymm(db, yyyymm), version_type, base_version, plan_version_code, stage, with_basis, cm
+    )
 
 
 @router.get("/overseas/variance-sim", response_model=VarianceSimResult)
@@ -493,9 +504,10 @@ def check_variance_reasons(
     db: Session = Depends(get_db),
     version_code: str = "",
 ) -> VarianceReasonCheck:
-    """확정 직전 경고 — 증감률이 기준치를 넘었는데 사유가 비었거나 재확인이 필요한 칸.
+    """확정 직전 경고 — 연구소 합계 증감률이 기준치를 넘었는데 사유가 비었거나 재확인이 필요한 연구소.
 
-    집계 화면의 확정 사전점검과 같은 함수로 판정한다.
+    증감분석 화면이 연구소마다 적는 사유 칸을 본다. 집계 화면의 확정 사전점검과 같은 함수로 판정한다.
+    lab_scope: ALL이면 모든 연구소, 연구소 코드면 그 연구소만.
 
     plan_version_code: 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
     지금 보는 차수다. 안 주면 ★ 기본 차수. 경영계획 화면은 version_code(차수)로 줘도 같다."""
@@ -672,7 +684,7 @@ def get_actual_first(
     j = month - 1
 
     rows: list[ActualFirstRow] = []
-    agg = {"usd": 0.0, "krw": 0.0, "base": 0.0, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": 0.0}
+    agg = {"usd": 0.0, "krw": 0.0, "base": 0.0, "base_usd": 0.0, "fx_local": 0.0, "fx_usd": 0.0, "fx_outside": 0.0}
     for code, lab in by_code.items():
         row = stored.get(code)
         currency = lab.currency or "USD"
@@ -713,7 +725,8 @@ def get_actual_first(
         rows.append(
             ActualFirstRow(
                 lab_code=code, lab_name=lab.name, currency=currency, local_amount=local, usd_amount=k_cur,
-                krw_amount=krw, base_krw=base_krw, diff=krw - base_krw, diff_pct=pct_of(krw, base_krw),
+                krw_amount=krw, base_krw=base_krw, base_usd=base_k, base_local=base_k * lrb if lc else base_k,
+                diff=krw - base_krw, diff_pct=pct_of(krw, base_krw),
                 fx=fx_local + fx_usd, fx_local=fx_local, fx_usd=fx_usd, fx_outside=fx_outside,
                 fx_outside_usd_basis=fx_outside + fx_local,
                 reason_text=row.reason_text if row else "", usd_from_source=usd_from_source,
@@ -722,6 +735,7 @@ def get_actual_first(
         agg["usd"] += k_cur
         agg["krw"] += krw
         agg["base"] += base_krw
+        agg["base_usd"] += base_k
         agg["fx_local"] += fx_local
         agg["fx_usd"] += fx_usd
         agg["fx_outside"] += fx_outside
@@ -729,7 +743,7 @@ def get_actual_first(
     # 합계의 현지통화 칸은 비워 둔다(0으로 둔다) — 통화가 서로 다른 금액을 더한 수는 뜻이 없다.
     total = ActualFirstRow(
         lab_code="TOTAL", lab_name="합계", currency="", local_amount=0.0, usd_amount=agg["usd"],
-        krw_amount=agg["krw"], base_krw=agg["base"], diff=agg["krw"] - agg["base"],
+        krw_amount=agg["krw"], base_krw=agg["base"], base_usd=agg["base_usd"], diff=agg["krw"] - agg["base"],
         diff_pct=pct_of(agg["krw"], agg["base"]), fx=agg["fx_local"] + agg["fx_usd"],
         fx_local=agg["fx_local"], fx_usd=agg["fx_usd"], fx_outside=agg["fx_outside"],
         fx_outside_usd_basis=agg["fx_outside"] + agg["fx_local"],
@@ -741,6 +755,9 @@ def get_actual_first(
         stage=stage_out(db, yyyymm),
         rows=rows,
         total=total,
+        usd_rate_cur=rate_cur["USD"][j],
+        usd_rate_base=rate_base["USD"][j],
+        unmapped_count=_unmapped_vouchers(db, yyyymm),
         fallback_note=(
             basis.fallback_note
             or (
@@ -789,6 +806,16 @@ def upsert_actual_first(body: ActualFirstIn, db: Session = Depends(get_db)) -> A
     return next((r for r in result.rows if r.lab_code == body.lab_code), result.total)
 
 
+def _unmapped_vouchers(db: Session, yyyymm: int) -> int:
+    """실적결산 가공 화면과 같은 기준의 미매핑 전표 수(그 화면 응답의 unmapped_count)."""
+    from app.accounts.overseas.endpoints.close import get_overseas_mapping
+
+    try:
+        return get_overseas_mapping(yyyymm, db).unmapped_count
+    except HTTPException:
+        return 0
+
+
 @router.get("/overseas/actual-stage-shift", response_model=ActualStageShiftResult)
 def get_actual_stage_shift(yyyymm: int, db: Session = Depends(get_db)) -> ActualStageShiftResult:
     """2차 화면 맨 위의 "1차 → 2차 변동".
@@ -807,7 +834,7 @@ def get_actual_stage_shift(yyyymm: int, db: Session = Depends(get_db)) -> Actual
     tot_leaves = resolve_leaves("tot")
 
     rows: list[ActualStageShift] = []
-    tot_first = tot_second = 0.0
+    tot_first = tot_second = tot_first_usd = tot_second_usd = 0.0
     for code, lab in by_code.items():
         first = stored.get(code)
         currency = lab.currency or "USD"
@@ -831,15 +858,19 @@ def get_actual_stage_shift(yyyymm: int, db: Session = Depends(get_db)) -> Actual
         rows.append(
             ActualStageShift(
                 lab_code=code, lab_name=lab.name, first_krw=first_krw, second_krw=second_krw,
+                first_usd=usd, second_usd=second_k,
                 diff=second_krw - first_krw, diff_pct=pct_of(second_krw, first_krw),
                 first_reason=first.reason_text if first else "",
             )
         )
         tot_first += first_krw
         tot_second += second_krw
+        tot_first_usd += usd
+        tot_second_usd += second_k
 
     total = ActualStageShift(
         lab_code="TOTAL", lab_name="합계", first_krw=tot_first, second_krw=tot_second,
+        first_usd=tot_first_usd, second_usd=tot_second_usd,
         diff=tot_second - tot_first, diff_pct=pct_of(tot_second, tot_first),
     )
     return ActualStageShiftResult(

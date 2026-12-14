@@ -109,7 +109,7 @@ DB는 마스터(`overseas_vendor_rows`) + 월별 디테일(`overseas_vendor_row_
 `text_translations`에 원문·번역을 같이 저장하고, 화면(`ovTrKo`)은 그 값을 우선 쓴다.
 서버 번역이 아직 안 왔거나 실패했을 때만 목업 시절 사전(`OV_KO`·`ovTrRule`)으로 폴백한다.
 
-**위 외의 `/overseas/*` 엔드포인트**(`sheet-rows`, `cost-entries`,
+**위 외의 `/overseas/*` 엔드포인트**(`sheet-rows`, `cost-entries`, `cost-query`, `cost-queries`, `cost-analysis`,
 `lab-sheets`, `step`, `reason-translations`)는 화면에 전용 버튼이 없고, **AI 플로팅 챗봇을 통해서만** 호출된다 — 4절 참고.
 
 ### 2-2. `frontend` (React/Vite) — 일부 연결

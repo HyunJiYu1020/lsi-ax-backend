@@ -145,6 +145,39 @@ def eval_row_formula(by_category: dict[str, list[float]], formula: dict) -> tupl
     }
     return values, basis
 
+_QIX = ((0, 1, 2), (3, 4, 5), (6, 7, 8), (9, 10, 11))
+_YIX = tuple(range(12))
+
+
+def derived_17(values: list[float], basis: dict | None, formula: dict | None) -> list[float | None]:
+    """파생 행의 17칸(월 12 + 1Q~4Q + 연간). 비율형은 월 결과를 더하면 뜻이 없어 구간마다 다시 나눈다.
+    - 비중(share) : 분기 = 그 분기 (행 합 ÷ 기준 합) × 100, 연간 = 근거의 연간 결과
+    - 나누기(div) : 분기 = 그 분기 분자 합 ÷ 분모 합, 연간 = 근거의 연간 결과
+    - [+ 행 추가]에서 고른 1Q~4Q · 연간 방식(formula.period = sum | avg)이 있으면 그 방식으로 접는다
+    - 그 밖(합 · 차 · 곱)은 월 결과의 합"""
+    from app.accounts.overseas.services.aggregate import to_17
+
+    v = [float(x or 0) for x in (values or [])[:12]]
+    v += [0.0] * (12 - len(v))
+    b, per = basis or {}, (formula or {}).get("period")
+    annual = (b.get("annual") or {}).get("result")
+
+    def ratio(nu: list, de: list, scale: float):
+        def seg(ix: tuple[int, ...]) -> float:
+            m = sum(float(de[j] or 0) for j in ix if j < len(de))
+            return sum(float(nu[j] or 0) for j in ix if j < len(nu)) / m * scale if m else 0.0
+        return v + [seg(q) for q in _QIX] + [float(annual) if annual is not None else seg(_YIX)]
+
+    if b.get("op") == "share_elementwise" and b.get("share"):
+        return ratio(b["share"].get("num") or [], b["share"].get("base") or [], 100.0)
+    if per in ("sum", "avg"):
+        return to_17(v, per)
+    ops = b.get("operands") or []
+    if b.get("op") != "div_elementwise" or len(ops) < 2:
+        return to_17(v, "sum")
+    return ratio(ops[0].get("months") or [], ops[1].get("months") or [], 1.0)
+
+
 def _eval_share(by_category, formula, operand_keys, series, width) -> tuple[list[float], dict]:
     """비중 행 — (operands 합) ÷ base × 100. 기준이 0인 달은 계산할 수 없어 0으로 둔다(근거에 드러난다).
     근거의 share.num · share.base는 화면이 분기 칸을 "그 분기 합끼리" 다시 나누는 데 쓴다."""
@@ -273,6 +306,9 @@ def read_extra_rows(
     if values == "final":
         stmt = stmt.execution_options(**{FINAL_VIEW: True})
     entries = list(db.scalars(stmt))
+    # 연구소별 표(집계 ①②③)의 계산 행은 계정이 아니라 표 줄을 재료로 쓴다 — 그 표에서만 계산한다(lab-tables).
+    if lab_pk not in LAB_TABLE_SCOPES:
+        entries = [e for e in entries if e.scope_code not in LAB_TABLE_SCOPES]
     months_by_entry = entry_months_bulk(db, entries, values)
     # 파일에 적혀 온 1Q~4Q·연간(QUARTER·YEAR 디테일). 고정 계정과 같은 이유로 월 합 대신 이 값을
     # 그대로 보여줘야 해서 함께 내려준다 — 추가 행의 QUARTER·YEAR 디테일은 업로드가 per를 보냈을
@@ -301,12 +337,13 @@ def read_extra_rows(
                 materials = months_by_category(db, entry.scope_code, entry.version_type, yyyymm)
                 by_category_cache[cache_key] = scale_materials(materials, rate) if rate else materials
             values, basis = eval_row_formula(by_category_cache[cache_key], entry.formula)
+        values17 = derived_17(values, basis, entry.formula) if entry.is_derived and entry.formula else None
         out.append(
             ExtraRowOut(
                 lab_pk=entry.scope_code, version_type=entry.version_type, row_key=entry.category_code, label=entry.label,
                 label_en=entry.label_en or "", yyyymm=yyyymm, anchor_key=entry.anchor_key, v=values,
                 per=None if entry.is_derived else per_by_entry.get(entry.id),
-                is_derived=entry.is_derived, formula=entry.formula, basis=basis,
+                is_derived=entry.is_derived, formula=entry.formula, basis=basis, values=values17,
             )
         )
     return out
@@ -340,6 +377,8 @@ def lab_table_scope(table: str) -> str:
 
 
 LAB_TABLE_SCOPES = frozenset(lab_table_scope(t) for t in LAB_TABLE_PAIRS)
+# 연구소별 표의 계산 행 재료 중 "그 표의 합계 줄". 다른 재료는 표 줄의 key(연구소 코드 · 파트 pk)다.
+LAB_ROW_TOTAL = "_total"
 
 # 원시 행/열은 취합에서만, 파생 행/열은 집계에서만 지울 수 있다 — 추가한 화면에서만 치우게 해서
 # 다른 단계 담당자가 남의 행을 모르고 지우는 걸 막는다. 단계 이름은 화면 상단 진행 표시의 짧은
@@ -369,7 +408,7 @@ def check_delete_step(step: str | None, is_derived: bool, what: str, confirmed: 
     )
 
 
-def check_row_formula(formula: dict | None) -> dict:
+def check_row_formula(formula: dict | None, lab_table: bool = False) -> dict:
     """파생 행의 계산식을 검증한다. 1차 범위는 '같은 연구소·버전·연월 안의 계정/행 참조'로 한정한다 —
     다른 연구소나 다른 연월을 섞는 수식은 참조 표현이 훨씬 복잡해져 아직 받지 않는다."""
     if not isinstance(formula, dict):
@@ -382,7 +421,7 @@ def check_row_formula(formula: dict | None) -> dict:
         raise HTTPException(status_code=400, detail="formula.operands는 계정 키 문자열 목록이어야 합니다.")
     if op == "share_elementwise":
         # 비중 = (operands 합) ÷ base × 100. 분기 · 연간은 기간 합끼리 다시 나눈다(period는 받지 않는다).
-        base = formula.get("base") or SHARE_BASE_DEFAULT
+        base = formula.get("base") or (LAB_ROW_TOTAL if lab_table else SHARE_BASE_DEFAULT)
         if not isinstance(base, str) or not operands:
             raise HTTPException(status_code=400, detail="share_elementwise는 operands(1개 이상)와 base(기준 계정 키)가 필요합니다.")
         return {"op": op, "operands": operands, "base": base}

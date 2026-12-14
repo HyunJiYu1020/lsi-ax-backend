@@ -6,6 +6,7 @@
 - 실행 방법·시드·마이그레이션 → [README.md](./README.md)
 - 엔드포인트별 설계 이유 → [API.md](./API.md)
 - 프런트가 어디로 붙는지·무엇이 서버고 무엇이 브라우저인지 → [CONNECTIONS.md](./CONNECTIONS.md)
+- 챗봇 조회를 축 · 값의 조합으로 여는 구조와 비용 기간 조회 규칙 → [QUERY.md](./QUERY.md)
 
 ---
 

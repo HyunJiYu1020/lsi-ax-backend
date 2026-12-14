@@ -128,7 +128,7 @@ def test_labor_line_needs_headcount_on_both_sides():
 
 
 def test_labor_line_says_so_when_split_is_impossible():
-    """경영계획 대비처럼 환율 기준이 없으면 인원 · 단가로 가를 수 없다(labor_split이 거부한다).
+    """인건비 분해를 낼 수 없으면(splittable=False) 인원 · 단가를 말하지 않는다.
     표의 분해 줄도 그때는 비어 있으니 문장도 분해를 말하지 않는다 — 인원 변동까지만 적는다."""
     line = next(x for x in rd.draft_lines(inputs(splittable=False)) if x.startswith("인건비 "))
 
@@ -259,6 +259,9 @@ def test_draft_numbers_match_the_table_cell(db):
             continue
         checked += 1
         head = row.reason_draft.split("\n")[1]
+        if abs(cell.diff) < rd.MIN_AMOUNT and abs(cell.fx) < rd.MIN_AMOUNT:
+            assert head == "· 변동 없음", row.lab_code
+            continue
         assert head == (
             f"· 전체 {rd.eok(cell.diff)} = 환차 {rd.eok(cell.fx)}"
             f" + 환차外 {rd.eok(cell.fx_outside)}"
@@ -278,8 +281,8 @@ def test_draft_is_stable_across_calls(db):
 
 @pytest.mark.parametrize("base_version", ["prev", "prior", "plan"])
 def test_every_base_version_produces_a_draft(db, base_version):
-    """비교 기준 셋 다 초안이 나온다. 경영계획 대비는 환차를 가를 수 없어 문장이 짧아지지만
-    (인원 · 단가 분해 불가), 줄 자체가 없어지면 안 된다.
+    """비교 기준 셋 다 초안이 나온다. 경영계획 대비도 경영 환율로 환산해
+    인원 · 단가까지 나눈다.
 
     경영계획은 ★ 차수가 아니라 **데이터가 있는 차수**를 골라 넘긴다 — 이 테스트가 보려는 건
     "경영계획 대비 초안이 나오는가"이지 어느 차수가 ★인가가 아니다. ★ 차수(예: 2026 P01)에 아직
@@ -301,7 +304,7 @@ def test_every_base_version_produces_a_draft(db, base_version):
     assert all(r.reason_draft.startswith(rd.DRAFT_TAG) for r in labs)
     if base_version == "plan":
         labor = [x for r in labs for x in r.reason_draft.split("\n") if x.startswith("· 인건비 ")]
-        assert labor and all("분해 불가" in x for x in labor)
+        assert labor and not any("분해 불가" in x for x in labor)
 
 
 def test_account_move_is_noted_last():

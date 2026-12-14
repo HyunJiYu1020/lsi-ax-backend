@@ -32,7 +32,7 @@ def replace_vendor_rows(
     db: Session, basis_year: int, rows: list[VendorRow], known_lab_codes: set[str],
     default_yyyymm: int = 0,
 ) -> int:
-    """rows에 등장하는 (연구소, 기준월, 경영계획 차수) 조합을 통째로 바꿔 넣는다. 바뀐 조합 수를 돌려준다.
+    """rows에 등장하는 (연구소, 속보/실적/경영계획, 기준월, 경영계획 차수) 조합을 통째로 바꿔 넣는다. 바뀐 조합 수를 돌려준다.
 
     default_yyyymm은 행에 기준월이 없을 때 채울 값이다 — 둘 다 없으면 400.
     commit은 호출부가 한다(다른 쓰기와 한 트랜잭션으로 묶는다).
@@ -45,14 +45,16 @@ def replace_vendor_rows(
     # 마감된 연도의 경영계획 자리는 막지 않고 건너뛴다 — 화면이 모든 자리를 같이 다시 보낸다.
     rows = [r for r in rows if not (r.version_type == "plan" and plan_year_closed(key_of[id(r)][0] // 100))]
 
-    # 교체 단위는 (연구소, 기준월, 경영계획 차수)다 — 차수를 빼면 다른 차수·1월 속보 행까지 지운다.
+    # 교체 단위는 (연구소, version_type, 기준월, 경영계획 차수)다 — version_type을 빼면 같은 달 속보 · 실적이
+    # 서로를 지우고, 차수를 빼면 다른 차수 행까지 지운다.
     # 같은 자료가 cur·prev 두 자리로 올 수 있어 키가 겹치면 뒤엣것만 남긴다(유니크 키 충돌 방지).
-    rows = list({(r.lab_code, *key_of[id(r)], r.row_no): r for r in rows}.values())
-    units = {(r.lab_code, *key_of[id(r)]) for r in rows}
-    for lab_code, ym, code in units:
+    rows = list({(r.lab_code, r.version_type, *key_of[id(r)], r.row_no): r for r in rows}.values())
+    units = {(r.lab_code, r.version_type, *key_of[id(r)]) for r in rows}
+    for lab_code, version_type, ym, code in units:
         db.execute(
             delete(OverseasVendorRow).where(
                 OverseasVendorRow.lab_code == lab_code,
+                OverseasVendorRow.version_type == version_type,
                 OverseasVendorRow.yyyymm == ym,
                 OverseasVendorRow.version_code == code,
             )

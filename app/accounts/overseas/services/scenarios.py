@@ -513,7 +513,7 @@ def _copy_vendor(db: Session, yyyymm: int, version_type: str, code: str, lab_cod
     src, dst = aliased(OverseasVendorRow), aliased(OverseasVendorRow)
     pair = [
         src.yyyymm == yyyymm, src.version_type == version_type, src.scenario_code == SCENARIO_ORIGIN,
-        dst.lab_code == src.lab_code, dst.yyyymm == src.yyyymm, dst.row_no == src.row_no,
+        dst.lab_code == src.lab_code, dst.yyyymm == src.yyyymm, dst.version_type == src.version_type, dst.row_no == src.row_no,
         dst.scenario_code == code, OverseasVendorRowDetail.vendor_row_id == src.id,
     ]
     if lab_code:

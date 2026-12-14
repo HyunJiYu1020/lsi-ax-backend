@@ -28,3 +28,6 @@ node_modules/
 _look.mjs
 *.tmp.mjs
 *.tmp.js
+
+# 가공용 코드 실행(sandbox)의 개발용 가상환경 — sandbox/requirements.txt로 다시 만든다
+.sandbox-venv

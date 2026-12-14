@@ -15,11 +15,13 @@
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import delete
 
 from app.accounts.overseas.endpoints import variance as ov
 from app.accounts.overseas.services import variance as varsvc
 from app.accounts.overseas.endpoints.collect import LabView
 from app.shared.models.close import CloseAccountStage
+from app.shared.models.generic import VarianceReason
 from app.accounts.overseas.services.entries import current_basis_month
 from app.accounts.overseas.schemas import (
     ActualFirstIn,
@@ -260,8 +262,12 @@ def test_variance_rows_internally_consistent(db):
         if row.unit == "krw":
             assert row.diff == pytest.approx(row.fx + row.fx_outside, abs=1.0), row.category_key
     by = {x.category_key: x for x in r.rows}
-    assert by["labor"].diff == pytest.approx(sum(by[k].diff for k in ("sal", "bonus", "welf")), abs=1.0)
-    assert by["tot"].diff == pytest.approx(by["A"].diff + by["B"].diff, abs=1.0)
+    # 개발비(매출) · 인건비의 CP 몫은 계약 금액이라 하위 합(PL)과 조정 줄(cp_adjust)만큼 다르다.
+    table = ov.get_variance_table(yyyymm=2026 * 100 + month, base_version="prev", db=db)
+    adj = {x.category_key: x.diff for x in table.cp_adjust.get("y", [])}
+    assert by["labor"].diff == pytest.approx(
+        sum(by[k].diff for k in ("sal", "bonus", "welf")) + adj.get("labor", 0.0), abs=1.0)
+    assert by["tot"].diff == pytest.approx(by["A"].diff + by["B"].diff + adj.get("tot", 0.0), abs=1.0)
 
 
 def test_plan_comparison_splits_fx_with_plan_rates(db):
@@ -389,15 +395,16 @@ def test_lab_summary_reasons_are_read_in_one_call(db):
 
 def _check(db, month, **kw):
     """확정 경고 조회 — 반복되는 인자를 한곳에 모아 둔다."""
+    kw.setdefault("lab_scope", "ALL")
     return ov.check_variance_reasons(
         yyyymm=2026 * 100 + month, base_version="prev", period="y",
-        version_type="forecast", stage="", lab_scope="ALL", plan_version_code=None, db=db, **kw,
+        version_type="forecast", stage="", plan_version_code=None, db=db, **kw,
     )
 
 
 def test_reason_check_lists_only_big_moves_without_reason(db):
-    """확정 경고는 증감률이 기준치를 넘었는데 사유가 없는 칸만 모은다. 집계 행(개발비(매출) 등)과
-    인력·(%) 행은 빠진다 — 하위 계정의 합이라 같은 사유를 두 번 쓰게 된다."""
+    """확정 경고는 연구소 합계 증감률이 기준치를 넘었는데 사유가 없는 연구소만 모은다 — 사유 칸이
+    연구소마다 하나(category_key="tot")라서다."""
     month = current_basis_month(db) or 9
     # 인자를 키워드로 넘긴다 — 이 엔드포인트는 선택 파라미터가 계속 늘어서(threshold_amount 등)
     # 위치로 넘기면 새 파라미터가 끼어들 때 db가 그 자리로 밀려 들어간다(실제로 한 번 그랬다).
@@ -406,9 +413,55 @@ def test_reason_check_lists_only_big_moves_without_reason(db):
     except HTTPException as e:
         pytest.skip(f"비교 기준 데이터가 없어 스킵: {e.detail}")
     assert chk.threshold_pct == 0.01
-    keys = {g.category_key for g in chk.missing + chk.stale}
-    assert not (keys & {"tot", "A", "hr", "labor", "asset", "hc", "pct"})
+    gaps = chk.missing + chk.stale
+    assert all(g.category_key == "tot" and g.lab_code and g.lab_code != "ALL" for g in gaps)
+    assert len({g.lab_code for g in gaps}) == len(gaps)
     assert all(abs(g.diff_pct) >= 0.01 for g in chk.missing)
+
+
+def test_reason_check_sees_reason_saved_on_screen(db):
+    """증감분석 화면이 연구소 칸에 저장한 사유가 있으면 그 연구소는 '사유 없음'에서 빠진다 —
+    점검이 화면이 쓰지 않는 자리(전체 연구소 · 계정별)를 보면 다 써도 늘 '없다'고 답한다.
+    db 픽스처의 트랜잭션은 끝나면 롤백된다 — 아래에서 지우는 사유도 개발 DB에는 남는다."""
+    month = current_basis_month(db) or 9
+    ym = 2026 * 100 + month
+    try:
+        first = _check(db, month, threshold_pct=0)
+    except HTTPException as e:
+        pytest.skip(f"비교 기준 데이터가 없어 스킵: {e.detail}")
+    labs = [g.lab_code for g in first.missing]
+    if not labs:
+        st = varsvc._variance_setup(db, ym, "forecast", "prev", "ALL", None)
+        labs = [code for code, _, _ in varsvc._lab_groups(st)]
+    lab = labs[0]
+    db.execute(
+        delete(VarianceReason).where(
+            VarianceReason.yyyymm == ym, VarianceReason.version_type == "forecast",
+            VarianceReason.base_version == "prev", VarianceReason.period == "y",
+            VarianceReason.lab_scope == lab, VarianceReason.category_key == "tot",
+        )
+    )
+    before = _check(db, month, threshold_pct=0)
+    if lab not in {g.lab_code for g in before.missing}:
+        pytest.skip(f"{lab}의 비교 기준 금액이 0이라 점검 대상이 아니어서 스킵")
+    try:
+        ov.upsert_variance_reason(
+            VarianceReasonIn(
+                **{**_reason_key(yyyymm=ym), "lab_scope": lab}, category_key="tot",
+                reason_text="화면에서 쓴 사유", commit=True,
+            ),
+            db,
+        )
+    except HTTPException as e:
+        pytest.skip(f"그 버전이 잠겨 저장할 수 없어 스킵: {e.detail}")
+    after = _check(db, month, threshold_pct=0)
+    assert {g.lab_code for g in after.missing} == {g.lab_code for g in before.missing} - {lab}
+
+    # 연구소 하나만 물으면 그 연구소만 본다.
+    assert [g.lab_code for g in _check(db, month, threshold_pct=0, lab_scope=lab).missing] == []
+    other = next((g.lab_code for g in after.missing), None)
+    if other:
+        assert [g.lab_code for g in _check(db, month, threshold_pct=0, lab_scope=other).missing] == [other]
 
 
 def test_reason_check_amount_threshold_narrows(db):
@@ -426,7 +479,7 @@ def test_reason_check_amount_threshold_narrows(db):
     assert tight.threshold_amount == 1e8
     assert all(g.diff is None or abs(g.diff) >= 1e8 for g in tight.missing)
     # 좁힌 결과는 넓은 결과의 부분집합이어야 한다 — 금액 기준이 OR로 붙으면 오히려 늘어난다.
-    assert {g.category_key for g in tight.missing} <= {g.category_key for g in loose.missing}
+    assert {g.lab_code for g in tight.missing} <= {g.lab_code for g in loose.missing}
     # 어떤 기준으로 걸러낸 결과인지 문장에 밝힌다 — 안 밝히면 "사유 다 썼다"를 전체 기준으로 읽는다.
     assert "1.0억원 이상" in tight.note
 
@@ -693,3 +746,115 @@ def test_lab_rows_add_up_to_the_total_row(db):
                       "labor_outside_usd_basis", "non_labor_outside_usd_basis"):
             got = sum(getattr(r.cells[period], field) for r in each)
             assert got == pytest.approx(getattr(total.cells[period], field), abs=1.0), f"{period}/{field}"
+
+
+def test_basis_rows_recompute_to_the_lab_cells(db):
+    """엑셀 '계산 근거' 줄($ · 환율)에서 엑셀 수식대로 다시 계산하면 연구소 줄의 연간 칸이 나온다.
+
+    근거 시트는 서버 결과를 옮겨 적는 게 아니라 입력값에서 수식으로 다시 계산한다 — 근거 줄이 서버가
+    실제로 쓴 금액 · 환율과 다르면 파일 안의 검산이 어긋난다(CP 계약 금액 · 추가 행 · 환율 없는 통화가 틀리기 쉬운 자리).
+    """
+    try:
+        labs = ov.get_variance_labs(yyyymm=202609, base_version="prev", with_basis=True, db=db)
+    except HTTPException as e:
+        pytest.skip(f"비교할 데이터가 없다: {e.detail}")
+
+    assert labs.basis, "with_basis=true인데 근거 줄이 없다"
+    got: dict[tuple[str, str], dict[str, float]] = {}
+    for r in labs.basis:
+        local_cur, local_base = r.cur_usd * r.cur_loc_rate, r.base_usd * r.base_loc_rate
+        acc = got.setdefault((r.lab_code, r.part), {"diff": 0.0, "fx_usd": 0.0, "fx_local": 0.0, "fx_outside": 0.0})
+        acc["diff"] += r.cur_usd * r.cur_krw_rate - r.base_usd * r.base_krw_rate
+        acc["fx_usd"] += r.cur_usd * (r.cur_krw_rate - r.base_krw_rate)
+        acc["fx_local"] += (local_cur / r.cur_loc_rate - local_cur / r.base_loc_rate) * r.base_krw_rate
+        acc["fx_outside"] += (local_cur - local_base) / r.base_loc_rate * r.base_krw_rate
+    each = [r for r in labs.labs if not r.is_total]
+    assert {code for code, _ in got} == {r.lab_code for r in each}
+    for row in each:
+        cell, tot, labor = row.cells["y"], got[(row.lab_code, "전체")], got[(row.lab_code, "인건비")]
+        for field in ("diff", "fx_usd", "fx_local", "fx_outside"):
+            assert tot[field] == pytest.approx(getattr(cell, field), abs=1.0), f"{row.lab_code}/{field}"
+        assert labor["fx_outside"] == pytest.approx(cell.labor_outside, abs=1.0), f"{row.lab_code}/인건비"
+
+
+def test_basis_rows_are_left_out_unless_asked(db):
+    """화면이 표를 그릴 때는 근거 줄을 싣지 않는다 — 288줄이 매번 따라오면 응답만 무거워진다."""
+    try:
+        labs = ov.get_variance_labs(yyyymm=202609, base_version="prev", db=db)
+    except HTTPException as e:
+        pytest.skip(f"비교할 데이터가 없다: {e.detail}")
+    assert labs.basis == []
+
+
+# ---------- CP 계약 금액 ----------
+def test_cp_total_and_labor_use_the_contract_and_the_rest_stays_pl(monkeypatch):
+    """CP의 개발비(매출) · 인건비는 계약 분기 금액($)이다 — 현지→$ 환차가 없고 추가 행도 안 더한다.
+    하위 계정은 올라온 PL(현지통화 환차 포함) 그대로다."""
+    from app.accounts.overseas.services.cp_basis import CpBasis
+
+    labs = {"CP": _lab("CP", "ILS")}
+    rates = ({"USD": [1400.0] * 12, "ILS": [3.6] * 12}, {"USD": [1300.0] * 12, "ILS": [3.0] * 12})
+    data = {"CP": {"sal": [100.0] * 12}}
+    cp = CpBasis({"tot": 1000.0, "labor": 600.0}, {"tot": 900.0, "labor": 500.0}, True)
+    args = (None, labs, ["CP"], data, data, tuple(range(12)), (2026, 9, "forecast"), (2026, 8, "actual"), True,
+            {"CP": {"it": [40.0] * 12}}, {}, rates)
+    cells = varsvc.variance_cells(*args, cp=cp)
+    assert cells["tot"]["cur"] == pytest.approx(4 * 1000 * 1400)
+    assert cells["tot"]["base"] == pytest.approx(4 * 900 * 1300)
+    assert cells["labor"]["fx_outside"] == pytest.approx(4 * 100 * 1300)
+    assert cells["tot"]["fx_local"] == cells["labor"]["fx_local"] == 0
+    assert cells["sal"]["cur"] == pytest.approx(12 * 100 * 1400)
+    assert cells["sal"]["fx_local"] != 0
+    # 현지통화 표에서는 CP 전체가 계약 통화($)다.
+    loc = varsvc.variance_cells(*args, cm="loc", cp=cp)
+    assert loc["sal"]["cur"] == pytest.approx(1200) and loc["tot"]["cur"] == pytest.approx(4000)
+
+
+def test_cp_stays_on_pl_for_both_sides_when_one_year_has_no_contract(monkeypatch):
+    """한쪽 해에 계약이 없으면 양쪽 다 PL이다 — 계약 금액 전부가 증감으로 잡히면 안 된다."""
+    from app.accounts.overseas.services import cp_basis as cb
+
+    monkeypatch.setattr(cb, "cp_quarter_amounts", lambda db, year, as_of: (10.0, 6.0) if year == 2026 else (0.0, 0.0))
+    cur, prior = (2026, 9, "forecast", ""), (2025, 12, "actual", "")
+    cp = cb.cp_basis(None, cur, prior, True, True, 202609, 202609, "26.09 속보", "25.12 실적")
+    assert not cp.contract and not cp.applies("CP", "tot")
+    assert "25.12 실적" in cp.note and "26.09 속보" not in cp.note
+    # CP가 아예 안 올라온 버전은 계약을 찾지 않고 0이다.
+    cp = cb.cp_basis(None, cur, prior, True, False, 202609, 202609, "26.09 속보", "25.12 실적")
+    assert cp.contract and cp.usd("base", "tot", 2) == 0 and cp.usd("cur", "tot", 2) == 10.0
+    assert cp.usd("cur", "tot", 0) == 0
+
+
+def test_next_year_plan_reads_the_contract_uploaded_this_year(monkeypatch):
+    from app.accounts.overseas.services import cp_basis as cb
+
+    asked = []
+    monkeypatch.setattr(cb, "cp_quarter_amounts", lambda db, year, as_of: asked.append((year, as_of)) or (1.0, 1.0))
+    cb.cp_basis(None, (2027, 0, "plan", "P01"), (2026, 9, "forecast", ""), True, True, 202609, 202609, "", "")
+    assert asked == [(2027, 202701), (2026, 202609)]
+
+
+def test_cp_variance_matches_contract_split_and_adjust_rows(db):
+    """연구소별 요약의 CP 줄 = 계약 금액, 인건비 분해 합 = 인건비 환차外, 조정 줄 = 계약 − PL."""
+    from app.accounts.overseas.services.aggregate import cp_quarter_amounts
+
+    try:
+        labs = ov.get_variance_labs(yyyymm=202609, base_version="prev", db=db)
+        table = ov.get_variance_table(yyyymm=202609, base_version="prev", lab_scope="CP", db=db)
+    except HTTPException as e:
+        pytest.skip(f"비교할 데이터가 없다: {e.detail}")
+    if not table.cp_contract:
+        pytest.skip(f"CP 계약이 없다: {table.cp_note}")
+    assert cp_quarter_amounts(db, 2026, 202609)[0] > 0
+    cp = next(r for r in labs.labs if r.lab_code == "CP")
+    assert cp.cells["m8"].cur == 0 and cp.cells["m9"].cur > 0
+    for r in labs.labs:
+        c = r.cells["y"]
+        if r.is_total or r.lab_code == "CP":
+            assert c.hc_effect + c.rate_effect + c.unsplit == pytest.approx(c.labor_outside, abs=1.0)
+    assert cp.cells["y"].fx_local == 0
+    rows = {r.category_key: r for r in table.periods["y"]}
+    adj = {r.category_key: r for r in table.cp_adjust["y"]}
+    assert set(adj) == {"tot", "labor"}
+    pl_labor = sum(rows[k].cur for k in ("sal", "bonus", "welf"))
+    assert rows["labor"].cur - pl_labor == pytest.approx(adj["labor"].cur, abs=1.0)

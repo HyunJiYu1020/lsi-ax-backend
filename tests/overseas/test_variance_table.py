@@ -230,14 +230,13 @@ def test_labor_split_sums_to_the_labor_row(db):
         assert sp.fx_outside == pytest.approx(labor.fx_outside, **MONEY)
 
 
-def test_plan_comparison_has_no_labor_split(db):
-    """경영계획 대비는 분해가 빈 dict다 — 환율 기준이 없어 인원·단가로 나눌 수 없다.
-
-    0으로 채워 내려보내면 "분해했는데 효과가 0"으로 읽힌다. 화면도 같은 제약이라 그 줄을 안 그린다.
-    """
+def test_plan_comparison_has_labor_split(db):
+    """경영계획 대비도 경영 환율로 환산해 인원 · 단가로 나눈다."""
     t = _table(db, base_version="plan")
-    assert t.labor_split == {}, "경영계획 대비인데 분해가 들어 있다"
-    assert t.periods, "표 자체는 나와야 한다(환차만 못 가른다)"
+    assert sorted(t.labor_split) == sorted(t.periods)
+    for period, sp in t.labor_split.items():
+        labor = next(r for r in t.periods[period] if r.category_key == "labor")
+        assert sp.fx_outside == pytest.approx(labor.fx_outside, **MONEY)
 
 
 def test_endpoint_and_table_use_the_same_split(db):
@@ -287,3 +286,94 @@ def test_single_period_endpoint_accepts_half_years(db):
     # 증감사유는 요약 표 기간에만 쓰므로 반기를 받지 않는다.
     with pytest.raises(HTTPException):
         check_period("h1")
+
+
+# ---------- 표시 통화(cm) — 계정별 상세가 연구소별 요약 표와 같은 통화 · 같은 식이어야 한다 ----------
+def _table_cm(db, cm, lab_scope="ALL"):
+    from app.accounts.overseas.services.entries import current_basis_month
+    from app.accounts.overseas.services.variance import compute_variance_table
+    from fastapi import HTTPException
+
+    month = current_basis_month(db) or 1
+    try:
+        return compute_variance_table(db, 2026 * 100 + month, "forecast", "prev", lab_scope, None, cm=cm)
+    except HTTPException as e:
+        pytest.skip(f"prev/{lab_scope}: 비교할 데이터가 없다 — {e.detail}")
+
+
+def _labs_cm(db, cm):
+    from app.accounts.overseas.services.entries import current_basis_month
+    from app.accounts.overseas.services.variance import compute_variance_labs
+
+    month = current_basis_month(db) or 1
+    return compute_variance_labs(db, 2026 * 100 + month, "forecast", "prev", None, cm=cm)
+
+
+@pytest.mark.parametrize("cm", ["krw", "usd"])
+def test_detail_total_matches_lab_summary_in_each_currency(db, cm):
+    """계정별 상세 '전체 연구소'의 개발비(매출) 줄 = 연구소별 요약 표 '전체 연구소' 줄 — 통화를 바꿔도."""
+    t = _table_cm(db, cm)
+    top = next(r for r in _labs_cm(db, cm).labs if r.is_total)
+    for period in ("y", "q1", "m1"):
+        row = next(r for r in t.periods[period] if r.category_key == "tot")
+        cell = top.cells[period]
+        assert row.diff == pytest.approx(cell.diff, **MONEY)
+        assert row.fx_local == pytest.approx(cell.fx_local, **MONEY)
+        assert row.fx_outside == pytest.approx(cell.fx_outside, **MONEY)
+    assert t.cm == cm and t.currency == {"krw": "KRW", "usd": "USD"}[cm]
+
+
+def test_usd_detail_has_no_dollar_to_won_step(db):
+    """달러 표에는 $→원 환차가 없다 — 모든 줄 fx_usd = 0, 증감 = 현지→$ + 환차外."""
+    t = _table_cm(db, "usd")
+    for rows in t.periods.values():
+        for r in rows:
+            if r.unit:
+                continue
+            assert r.fx_usd == 0
+            assert r.diff == pytest.approx(r.fx_local + r.fx_outside, **MONEY)
+
+
+def test_usd_detail_is_won_detail_divided_by_rate_not_equal(db):
+    """달러 표 금액은 원화 표와 다른 값이다(원화 그대로 내려오면 화면이 K$라고 적고 원을 보인다)."""
+    krw, usd = _table_cm(db, "krw"), _table_cm(db, "usd")
+    k = next(r for r in krw.periods["y"] if r.category_key == "tot")
+    u = next(r for r in usd.periods["y"] if r.category_key == "tot")
+    if not k.cur:
+        pytest.skip("개발비(매출) 금액이 0이다")
+    assert abs(u.cur) < abs(k.cur)
+
+
+def test_local_detail_of_one_lab_matches_its_summary_row(db):
+    """현지통화: 연구소 하나를 고르면 그 연구소 통화로, 환차 없이 증감 전부가 환차外다 — 요약 표 그 연구소 줄과 같다."""
+    by_cur = _labs_by_currency(db)
+    code = next((c[0] for cur, c in by_cur.items() if cur != "USD" and c), None)
+    if not code:
+        pytest.skip("현지통화 연구소가 없다")
+    t = _table_cm(db, "loc", code)
+    row = next(r for r in _labs_cm(db, "loc").labs if r.lab_code == code)
+    tot = next(r for r in t.periods["y"] if r.category_key == "tot")
+    assert not t.mixed_currency
+    assert t.currency == row.currency
+    assert tot.diff == pytest.approx(row.cells["y"].diff, **MONEY)
+    assert tot.fx_local == 0 and tot.fx_usd == 0
+    assert tot.fx_outside == pytest.approx(tot.diff, **MONEY)
+
+
+def test_local_detail_of_all_labs_says_currencies_are_mixed(db):
+    """현지통화로 전체 연구소를 보면 통화가 섞여 더할 수 없다 — mixed_currency로 알린다."""
+    if len(_labs_by_currency(db)) < 2:
+        pytest.skip("통화가 하나뿐이다")
+    t = _table_cm(db, "loc")
+    assert t.mixed_currency
+    assert " · " in t.currency
+
+
+def test_unknown_currency_is_rejected(db):
+    from fastapi import HTTPException
+
+    from app.accounts.overseas.services.variance import compute_variance_table
+
+    with pytest.raises(HTTPException) as e:
+        compute_variance_table(db, 202611, "forecast", "prev", "ALL", None, cm="eur")
+    assert e.value.status_code == 400

@@ -165,7 +165,8 @@ class OverseasReasonRow(Base):
     __tablename__ = "overseas_reason_rows"
     __table_args__ = (
         UniqueConstraint(
-            "lab_code", "yyyymm", "version_code", "category_key", "block", "scenario_code", name="uq_overseas_reason_rows_key"
+            "lab_code", "yyyymm", "version_type", "version_code", "category_key", "block", "scenario_code",
+            name="uq_overseas_reason_rows_key",
         ),
         CheckConstraint(YYYYMM_CHECK, name="ck_overseas_reason_rows_yyyymm_format"),
         CheckConstraint(SCENARIO_CODE_CHECK, name="ck_overseas_reason_rows_scenario_code"),
@@ -296,7 +297,9 @@ class OverseasVendorRow(Base):
 
     __tablename__ = "overseas_vendor_rows"
     __table_args__ = (
-        UniqueConstraint("lab_code", "yyyymm", "version_code", "row_no", "scenario_code", name="uq_overseas_vendor_rows_key"),
+        UniqueConstraint(
+            "lab_code", "yyyymm", "version_type", "version_code", "row_no", "scenario_code", name="uq_overseas_vendor_rows_key"
+        ),
         CheckConstraint(YYYYMM_CHECK, name="ck_overseas_vendor_rows_yyyymm_format"),
         CheckConstraint(SCENARIO_CODE_CHECK, name="ck_overseas_vendor_rows_scenario_code"),
         CheckConstraint(UPLOAD_VERSION_TYPE_CHECK, name="ck_overseas_vendor_rows_version_type"),
@@ -501,8 +504,9 @@ class OverseasExtraSheet(Base):
 
 
 class OverseasFormCol(Base):
-    """[+ 열 추가]로 시트 양식에 붙인 열(시트마다 목록이 따로). 값은 비용이면 extra_cols, 증감분석 · 외주용역이면
-    그 행의 extra로 들어온다. 만든 달부터 붙고 지운 달부터 빠진다(올린 값은 그대로)."""
+    """시트 양식에서 월 열 오른쪽에 오는 열(시트마다 목록이 따로) — 처음부터 있던 열(fixed_key: 1Q · 2Q · 3Q · 4Q · 연간 ·
+    비고)과 [+ 열 추가]로 붙인 열이 한 목록에서 순서를 정한다. 붙인 열 값은 비용이면 extra_cols, 증감분석 · 외주용역이면 그 행의 extra로 들어온다.
+    만든 달부터 붙고 지운 달부터 빠진다(올린 값은 그대로)."""
 
     __tablename__ = "overseas_form_cols"
     __table_args__ = (
@@ -510,13 +514,20 @@ class OverseasFormCol(Base):
                         name="ck_overseas_form_cols_from_yyyymm"),
         CheckConstraint("to_yyyymm IS NULL OR to_yyyymm > from_yyyymm", name="ck_overseas_form_cols_to_yyyymm"),
         CheckConstraint("sheet IN ('cost', 'rsn', 'outs')", name="ck_overseas_form_cols_sheet"),
-        {"comment": "해외연구소 업로드 양식(비용 · 증감분석 · 외주용역 시트)에 붙인 열. 시트마다 목록이 따로다."},
+        CheckConstraint(
+            "fixed_key IS NULL OR fixed_key IN ('q1', 'q2', 'q3', 'q4', 'y', 'memo')", name="ck_overseas_form_cols_fixed_key"
+        ),
+        {"comment": "해외연구소 업로드 양식(비용 · 증감분석 · 외주용역 시트)의 월 오른쪽 열 — 처음부터 있던 열과 붙인 열. 시트마다 목록이 따로다."},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     sheet: Mapped[str] = mapped_column(
         String(10), default="cost", server_default=text("'cost'"),
         comment="어느 시트 양식의 열인가: cost(비용) | rsn(증감분석) | outs(외주용역). 이름 겹침 · 순서는 시트마다 따로 본다",
+    )
+    fixed_key: Mapped[str | None] = mapped_column(
+        String(10), nullable=True,
+        comment="양식에 처음부터 있던 열이면 그 종류: q1~q4(1Q~4Q) | y(연간) | memo(비고). NULL이면 [+ 열 추가]로 붙인 열",
     )
     label: Mapped[str] = mapped_column(String(60), comment="열 머리글. 업로드 때 이 글자로 열을 찾는다")
     sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="양식 열 순서")

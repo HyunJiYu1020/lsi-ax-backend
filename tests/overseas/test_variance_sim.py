@@ -179,3 +179,17 @@ def test_quick_select_patterns(db):
     assert (yoy.a_period, yoy.b_period) == ("r:1-9", "r:1-9")
     inf = sim.infer_pattern(db, 202609, "forecast", None, 202609, "forecast", None, "q3", "q2")
     assert inf.ok and (inf.b_rel, inf.a_period_rel, inf.b_period_rel) == ("same", "cq", "pq")
+
+
+def test_cp_is_shown_in_contract_dollars(db):
+    """CP 줄은 계약 금액($)이라 현지→$ 환차가 없고, 현지통화 표에는 USD (계약)로 적는다. 계산 근거 합도 같다."""
+    kw = dict(a_yyyymm=202609, a_version_type="forecast", b_yyyymm=202608, b_version_type="actual")
+    krw, loc = _sim(db, **kw, with_basis=True), _sim(db, **kw, cm="loc")
+    if not krw.cp_contract:
+        pytest.skip(f"CP 계약이 없다: {krw.cp_note}")
+    cp = next(r for r in krw.labs if r.lab_code == "CP").cells["y"]
+    assert cp.fx_local == 0 and cp.cur > 0
+    assert next(r for r in loc.labs if r.lab_code == "CP").currency == "USD (계약)"
+    rows = [b for b in krw.basis if b.lab_code == "CP"]
+    assert {b.currency for b in rows} == {"USD"}
+    assert sum(b.a_usd * b.a_krw_rate for b in rows) == pytest.approx(cp.cur, **MONEY)

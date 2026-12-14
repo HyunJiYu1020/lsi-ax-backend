@@ -15,8 +15,9 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.shared.core import anomaly, llm_client
-from app.shared.core.chat_prompts import build_system_prompt, screen_tools
+from app.shared.core import anomaly, llm_client, number_check, sandbox, skills
+from app.shared.core.chat_prompts import build_system_prompt, screen_id, screen_tools
+from app.shared.core.chat_prompts_overseas import FORM_ADMIN_HIDDEN_TOOLS, FORM_ADMIN_TOOLS, screen_of
 from app.shared.core.guidelines import (
     APPLIES_TO,
     SCOPE_LABELS,
@@ -29,8 +30,10 @@ from app.shared.core.guidelines import (
     similar_guidelines,
 )
 from app.accounts.overseas.cost_groups import GROUP_CALC, resolve_leaves
-from app.accounts.overseas.schemas import AnomalyRuleIn
-from app.accounts.overseas.services import anomaly_rules, upload_pending
+from app.accounts.overseas.schemas import AnomalyRuleIn, CostQuerySpec
+from app.accounts.overseas.services import anomaly_rules, cost_metric, saved_query, upload_pending
+from app.accounts.overseas.services.extra_rows import COL_FORMULA_OPS, LAB_TABLE_PAIRS
+from app.accounts.overseas.services.labs import ALL_SCOPE
 from app.accounts.overseas.services.aggregate import NO_ANCHOR, TOP_ANCHOR, TOP_REF_ANCHOR
 from app.mcp_server import ANCHOR_KEYS, ANCHOR_REF_ONLY, CATEGORY_LABELS, mcp
 
@@ -42,6 +45,10 @@ READ_PREFIXES = ("list_", "get_")
 SAFE_NON_PREFIXED_TOOLS = {
     "calculate", "combine_series", "set_display_unit", "translate_reasons", "match_row_labels",
     "set_variance_filter",
+    # 조회 결과를 격리된 곳에서 가공할 뿐 데이터를 바꾸지 않는다.
+    "run_cost_analysis",
+    # 스킬 설명서를 읽을 뿐이다.
+    "load_skill",
     "pin_fx_currency",
     "set_row_visibility",
     "scan_anomalies",
@@ -59,7 +66,7 @@ MAX_TURNS = 10  # 도구 호출 연쇄의 무한 루프 방지 상한. 모자라
 
 class ChatMessage(BaseModel):
     role: str  # "user" | "assistant" | "tool"
-    content: Any  # 공급자별 메시지 포맷 그대로 왕복
+    content: Any  # llm_client.py의 메시지 모양 그대로 왕복
 
 
 class PendingTool(BaseModel):
@@ -103,7 +110,10 @@ def _is_write_tool(name: str, args: dict[str, Any] | None = None) -> bool:
     return not name.startswith(READ_PREFIXES) and name not in SAFE_NON_PREFIXED_TOOLS
 
 
-def _is_destructive_tool(name: str) -> bool:
+def _is_destructive_tool(name: str, args: dict[str, Any] | None = None) -> bool:
+    # 양식 계정 [행 삭제]는 save_overseas_category(removed=true)로 들어온다 — delete_* 와 같이 두 번 묻는다.
+    if name == "save_overseas_category" and (args or {}).get("removed"):
+        return True
     return name.startswith(DESTRUCTIVE_PREFIXES)
 
 
@@ -121,8 +131,17 @@ async def _mcp_tools() -> list[Any]:
 async def _screen_mcp_tools(context: dict[str, Any]) -> list[Any]:
     """지금 화면에서 쓰는 도구만 준다(chat_prompts.screen_tools). 화면을 가릴 수 없으면 전부."""
     allowed = screen_tools(context)
-    tools = await _mcp_tools()
+    off = _switched_off()
+    # 이 화면에 보일 스킬이 없으면 설명서 읽기 도구도 주지 않는다(부를 것이 없는 도구는 엉뚱한 호출만 부른다).
+    if not skills.for_screen(screen_id(context)):
+        off = off | {"load_skill"}
+    tools = [t for t in await _mcp_tools() if t.name not in off]
     return tools if allowed is None else [t for t in tools if t.name in allowed]
+
+
+def _switched_off() -> frozenset[str]:
+    """이 서버에서 꺼 둔 기능의 도구 — 모델에게 주지 않는다. 가공(코드 실행)은 격리 수단이 켜진 서버에서만 준다."""
+    return frozenset() if sandbox.available() else frozenset({"run_cost_analysis"})
 
 
 def _off_screen_hint(name: str, context: dict[str, Any]) -> str | None:
@@ -132,6 +151,21 @@ def _off_screen_hint(name: str, context: dict[str, Any]) -> str | None:
     allowed = screen_tools(context)
     if allowed is None or name in allowed:
         return None
+    if name in FORM_ADMIN_TOOLS and not context.get("form_admin"):
+        return (
+            f"도구 실행 실패: '{name}'는 업로드 양식을 고치는 도구라 [업로드 양식 관리] 창에서만 쓴다. 재시도하지 말고, "
+            "취합 화면에서 [업로드 양식 관리] 창을 연 뒤 다시 요청해 달라고 사용자에게 안내해라."
+        )
+    # [업로드 양식 관리] 창에서 뺀 연구소 추가 행 · 열 도구 — 집계 화면에 같은 도구가 있어 화면 안내로 보내면
+    # 사용자를 엉뚱한 화면으로 보낸다. 창에서 말하는 행 · 열은 양식의 계정 행 · 열이라 양식 도구로 다시 부르게 한다.
+    if context.get("form_admin") and name in FORM_ADMIN_HIDDEN_TOOLS:
+        return (
+            f"도구 실행 실패: [업로드 양식 관리] 창에서는 한 연구소의 추가 행 · 열 도구('{name}')를 쓰지 않는다. "
+            "다른 화면으로 가라고 안내하지 말고 같은 요청을 양식 도구로 다시 불러라 — 계정 행 추가 · 옮기기 · 삭제는 "
+            "save_overseas_category(새 행이면 is_new=true · name · description(Cost Element, 모르면 사용자에게 물어라)과 "
+            "자리 parent_code · after_code · before_code 중 하나), "
+            "양식 열은 upsert_form_col, 외주용역 시트 줄은 upsert_outs_row다."
+        )
     return (
         f"도구 실행 실패: '{name}'는 지금 화면에서 쓰는 도구가 아니다. 재시도하지 말고, 시스템 프롬프트의 화면 안내에서 "
         "이 일을 하는 화면을 골라 그 화면으로 가서 다시 요청해 달라고 사용자에게 안내해라."
@@ -186,6 +220,40 @@ _DERIVED_ADD_TOOLS = {"upsert_extra_row": "행", "upsert_extra_col": "열"}
 _STEP_SCOPED_DELETE_TOOLS = {"delete_extra_row", "delete_extra_col"}
 
 
+def _raw_extra_add_hint(name: str, args: dict[str, Any], context: dict[str, Any], db: Session) -> str | None:
+    """비용 표의 추가 행 · 열(원시)은 업로드로만 생긴다 — 챗봇은 새로 만들지 않는다.
+
+    집계 화면에는 계산 행 · 열 때문에 같은 도구가 있어, 원시(is_derived=False)로 부르면 여기서 막는다. 이미
+    올라온 추가 행을 옮기거나 이름을 고치는 것 · 이미 있는 추가 열의 칸 값을 고치는 것은 화면 [수정]과 같아 둔다."""
+    if name not in ("upsert_extra_row", "upsert_extra_col", "upsert_cost_extra") or args.get("is_derived"):
+        return None
+    from sqlalchemy import select
+    from app.accounts.overseas.endpoints.collect import ACCOUNT_KEY
+    from app.shared.models.common import CostEntry, ExtraCol
+    lab_pk, vt, ym = args.get("lab_pk"), args.get("version_type"), args.get("yyyymm")
+    if name == "upsert_extra_row":
+        hit = db.scalar(select(CostEntry.id).where(
+            CostEntry.account_key == ACCOUNT_KEY, CostEntry.scope_code == lab_pk, CostEntry.version_type == vt,
+            CostEntry.yyyymm == ym, CostEntry.category_code == args.get("row_key"), CostEntry.label.is_not(None),
+        ).limit(1))
+    elif name == "upsert_cost_extra":
+        hit = db.scalar(select(ExtraCol.id).where(
+            ExtraCol.account_key == ACCOUNT_KEY, ExtraCol.scope_key == lab_pk, ExtraCol.version_type == vt,
+            ExtraCol.yyyymm == ym, ExtraCol.label == args.get("label"), ExtraCol.is_derived.is_(False),
+        ).limit(1))
+    else:
+        hit = None
+    if hit is not None:
+        return None
+    what = "열" if name != "upsert_extra_row" else "행"
+    return (
+        f"도구 실행 실패: 비용 표에는 연구소가 올린 행 · 열만 보인다 — 챗봇이 비용 표에 추가 {what}을 새로 만들 수 없다. "
+        "재시도하지 말고 이렇게 안내해라: 모든 연구소 양식에 넣을 계정 행 · 열이면 [업로드 양식 관리] 창에서 추가하고, "
+        "연구소가 그 양식으로 다시 올리면 비용 표에 나타난다. 다른 값을 계산해서 보여 줄 행 · 열이면 집계 화면에서 "
+        "계산 행 · 열로 만든다."
+    )
+
+
 def _derived_row_block_hint(name: str, args: dict[str, Any], context: dict[str, Any]) -> str | None:
     """파생 행/열(is_derived=True)은 '집계' 탭을 보고 있을 때만 허용한다. 지금 탭은
     context['step']에만 있어서 이 판정은 여기서 한다."""
@@ -198,6 +266,21 @@ def _derived_row_block_hint(name: str, args: dict[str, Any], context: dict[str, 
         f"도구 실행 실패: 지금 화면 탭은 '{context.get('step') or '알 수 없음'}'이다. 다른 항목을 "
         f"계산해 만든 파생 {what}은 '집계' 탭을 보고 있을 때만 추가할 수 있다. 재시도하지 "
         "말고, '집계' 탭으로 이동한 뒤 다시 요청해달라고 사용자에게 설명해라."
+    )
+
+
+def _calc_col_op_hint(name: str, args: dict[str, Any]) -> str | None:
+    """계산 열의 계산 방법(formula.op)이 없거나 모르는 값이면 승인 카드 전에 돌려보낸다 — 빠진 채로 승인 카드를 만들면
+    무엇을 계산하는지 엉뚱하게 적히고(비중을 '평균'으로), 서버는 승인 뒤에야 거절한다."""
+    if name != "upsert_extra_col" or not args.get("is_derived"):
+        return None
+    op = (args.get("formula") or {}).get("op")
+    if op in COL_FORMULA_OPS:
+        return None
+    return (
+        f"도구 실행 실패: 계산 열의 formula.op가 {'없다' if not op else f'알 수 없는 값({op})이다'}. "
+        "사용자가 말한 계산에 맞춰 sum_months(합) · avg_months(평균) · share_months(비중 %) 중 하나를 넣어 다시 불러라 — "
+        "'비중 · 차지하는 비율 · %'는 share_months다."
     )
 
 
@@ -461,11 +544,14 @@ def _write_block_hint(
     return (
         _screen_write_hint(name, context)
         or upload_pending.write_hint(name, args, context.get("upload_preview"))
+        or _raw_extra_add_hint(name, args, context, db)
         or _derived_row_block_hint(name, args, context)
+        or _calc_col_op_hint(name, args)
         or _anchor_missing_hint(name, args)
         or _derived_row_table_hint(name, args)
         or _group_category_hint(name, args)
         or _guideline_dup_hint(name, args, db)
+        or _saved_query_dup_hint(name, args, db)
         or _anomaly_empty_hint(name, args)
         or _anomaly_period_hint(name, args)
         or _anomaly_target_hint(name, args)
@@ -486,12 +572,132 @@ def _force_all_scope(name: str, args: dict[str, Any]) -> dict[str, Any]:
     return {**args, "lab_pk": ALL_SCOPE}
 
 
+# 비용 기간 조회를 바탕으로 하는 도구 — 기준 버전을 화면 값으로 채우고, 경영계획 화면에서는 부르지 않는다.
+_COST_QUERY_TOOLS = {"get_cost_table", "get_cost_metric", "run_cost_analysis"}
+
+
+def _cost_table_hint(name: str, context: dict[str, Any]) -> str | None:
+    """기간 조회는 기준 버전이 속보 · 실적이어야 한다 — 경영계획을 보는 중이면 부르지 않는다."""
+    if name not in _COST_QUERY_TOOLS or context.get("key") != "overseas":
+        return None
+    if name in _switched_off():
+        return "도구 실행 실패: 가공(코드 실행)이 이 서버에서 꺼져 있다. 재시도하지 말고, 가공은 지금 할 수 없다고 알려라."
+    if context.get("yyyymm_api") and context.get("version_type"):
+        return None
+    return (
+        "도구 실행 실패: 지금 화면은 경영계획 버전이라 기간 조회를 쓸 수 없다. 재시도하지 말고, 속보나 실적 버전으로 "
+        "바꾼 뒤 다시 요청해 달라고 사용자에게 안내해라."
+    )
+
+
+def _cost_group_all_labs_hint(name: str, args: dict[str, Any], context: dict[str, Any]) -> str | None:
+    """취합 화면에서 전체 연구소의 집계 행 합계는 기간 조회로 받는다 — 화면과 같은 함수가 낸 값이어야 한다.
+
+    get_cost_group을 연구소 없이 부르면 올라온 행을 전부 더한다: 파트가 있는 연구소는 파트와 합계 행이 겹치고,
+    다음 해 값까지 올린 연구소는 두 해가 더해져 화면의 전체 합계보다 커진다. 기간 조회를 쓸 수 없는 화면
+    (경영계획 버전)에서는 돌려보낼 곳이 없어 그대로 둔다."""
+    if name != "get_cost_group" or args.get("lab_pk") or screen_of(context) != "취합":
+        return None
+    if not (context.get("yyyymm_api") and context.get("version_type")):
+        return None
+    group = str(args.get("group_key") or "")
+    # 리프가 하나뿐인 집계(외주용역비)는 비용표에 그 리프의 줄로만 나온다.
+    leaves = GROUP_CALC.get(group) or ()
+    key = leaves[0] if len(leaves) == 1 else group
+    return (
+        "도구 실행 실패: 연구소를 정하지 않은 get_cost_group은 화면의 전체 합계와 다른 값을 낸다(합계 행과 파트를 겹쳐 더한다). "
+        f"전체 연구소 합계는 get_cost_table(categories=['{key}'], split='sum')로 받아라 — "
+        "연구소마다 보려면 split='lab'이다. 연구소 하나의 값이 필요하면 lab_pk를 넣어 get_cost_group을 다시 불러라."
+    )
+
+
+def _inject_cost_table(name: str, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """기간 조회의 기준 버전(기준월 · 속보/실적 · 시나리오)은 화면이 보낸 값으로 채운다 — 모델이 고르면 다른 달
+    표를 읽고도 사용자는 지금 화면의 값으로 받아들인다. 취합에서 원본을 보는 중이면(scenario_code 빈 값) 원본이다."""
+    if name not in _COST_QUERY_TOOLS or not (context.get("yyyymm_api") and context.get("version_type")):
+        return args
+    out = {**args, "yyyymm": context["yyyymm_api"], "version_type": context["version_type"]}
+    if context.get("step") == "취합":
+        out["scenario_code"] = context.get("scenario_code") or "ORG"
+    return out
+
+
+# 증감분석 화면의 비교 기준(전실행 · 경영계획 · 전년)을 받는 도구와, 표시 통화(원화 · 달러 · 현지통화)를 받는 도구.
+_ANA_BASE_TOOLS = frozenset({
+    "get_variance", "get_labor_split", "check_variance_reasons", "list_variance_drivers", "get_actual_first",
+})
+_ANA_CM_TOOLS = frozenset({"get_variance"})
+
+
+def _inject_ana_view(name: str, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """증감분석 화면에서 모델이 비교 기준 · 표시 통화를 빼고 부르면 화면에서 고른 값(ana_base · ana_cur)으로 채운다.
+    사용자가 '경영계획 대비는?'처럼 따로 말해서 모델이 값을 넣었으면 그 값을 그대로 둔다."""
+    if screen_of(context) != "증감분석":
+        return args
+    out = dict(args)
+    if name in _ANA_BASE_TOOLS and not out.get("base_version") and context.get("ana_base") in ("prev", "plan", "prior"):
+        out["base_version"] = context["ana_base"]
+    if name in _ANA_CM_TOOLS and not out.get("cm") and context.get("ana_cur") in ("krw", "usd", "loc"):
+        out["cm"] = context["ana_cur"]
+    return out
+
+
 def _inject_step(name: str, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     """삭제 도구에 현재 화면 단계(context['step'])를 끼워 넣는다 — 모델이 채우면 틀릴 수 있다."""
     if name not in _STEP_SCOPED_DELETE_TOOLS:
         return args
     step = context.get("step")
     return {**args, "step": step} if step else args
+
+
+# 시트를 받는 양식 열 도구 — sheet를 빼고 부르면 도구 기본값(비용)이 아니라 사용자가 보는 시트로 채운다.
+_SHEET_TOOLS = frozenset({"list_form_cols", "upsert_form_col", "set_form_col_order", "delete_form_col"})
+
+
+def _inject_sheet(name: str, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """양식 열 도구에 지금 보는 시트(context['sheet_kind'])를 끼워 넣는다 — 모델이 sheet를 빠뜨리면 도구 기본값인
+    비용 시트로 가서, 증감분석 시트를 보던 사용자에게 비용 시트 열을 그 시트 열이라고 답한다. 모델이 시트를 적었으면
+    (사용자가 다른 시트를 말한 경우) 그대로 둔다. 승인 문구와 실행이 같은 시트를 쓰도록 호출을 받자마자 채운다."""
+    kind = context.get("sheet_kind")
+    if name not in _SHEET_TOOLS or args.get("sheet") or kind not in ("cost", "rsn", "outs"):
+        return args
+    return {**args, "sheet": kind}
+
+
+def _inject_agg_col_scope(name: str, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """집계 화면의 계산 열(upsert_extra_col, is_derived)은 한 연구소가 아니라 표 하나에 붙는다 — 화면 [+ 열 추가]처럼
+    lab_pk를 'ALL'로, 연구소별 표(①②③)를 보고 있으면 formula.table을 그 표로 채운다. 모델에게 맡기면 연구소를
+    되묻거나 연구소 코드를 넣어, 그 연구소의 열로 저장돼 집계 표에 안 보인다."""
+    # 계산식(formula.op)이 있으면 계산 행 · 열이다 — 모델이 is_derived를 빠뜨리면 원시 열로 읽혀 '비용 표에는 못
+    # 만든다'로 막힌다. 화면은 계산을 고르면 늘 is_derived=True로 보낸다.
+    if name in ("upsert_extra_col", "upsert_extra_row") and not args.get("is_derived") and (args.get("formula") or {}).get("op"):
+        args = {**args, "is_derived": True}
+    if name != "upsert_extra_col":
+        return args
+    if not args.get("is_derived") or context.get("step") != "집계":
+        # 사람이 값을 넣는 원시 열은 연구소 하나의 열이다 — 비웠으면 화면에 떠 있는 연구소.
+        return args if args.get("lab_pk") or not context.get("lab_pk") else {**args, "lab_pk": context["lab_pk"]}
+    formula = dict(args.get("formula") or {})
+    table = context.get("agg_table")
+    if not formula.get("table") and table in LAB_TABLE_PAIRS:
+        formula["table"] = LAB_TABLE_PAIRS[table]
+    return {**args, "lab_pk": ALL_SCOPE, "formula": formula}
+
+
+def _result_text(parts: list[str], is_error: bool) -> str:
+    """도구 결과를 모델에 줄 글로 바꾼다. 목록을 돌려주는 도구는 원소마다 파트가 하나씩 와서, 이어 붙이면
+    "{..}{..}"가 되고 빈 목록은 빈 문자열이 된다 — 모델이 빈 결과를 '답이 없다'로 읽고 다른 인자로 다시 불러
+    엉뚱한 목록을 답한다. 그래서 여러 파트는 JSON 배열로 묶고, 빈 결과는 "[]"로 준다."""
+    if is_error:
+        return "".join(parts)
+    if not parts:
+        return "[]"
+    if len(parts) == 1:
+        return parts[0]
+    try:
+        return json.dumps([json.loads(t) for t in parts], ensure_ascii=False, indent=1)
+    except ValueError:
+        return "\n".join(parts)
 
 
 def _is_empty_list_result(text: str) -> bool:
@@ -552,10 +758,15 @@ async def _tool_result_text(name: str, args: dict[str, Any], context: dict[str, 
         hint = _stage_block_hint(context) or _stage_group_row_hint(name, args)
         if hint:
             return hint, True
-    hint = _hr_screen_hint(name, args, context)
+    hint = (
+        _hr_screen_hint(name, args, context)
+        or _cost_table_hint(name, context)
+        or _cost_group_all_labs_hint(name, args, context)
+    )
     if hint:
         return hint, True
     args = upload_pending.inject(name, _inject_scenario(name, args, context), context)
+    args = _inject_ana_view(name, _inject_cost_table(name, args, context), context)
     args = _force_all_scope(name, _to_stored_dollar(name, _inject_step(name, args, context), context))
     try:
         result = await mcp.call_tool(name, args)
@@ -571,7 +782,7 @@ async def _tool_result_text(name: str, args: dict[str, Any], context: dict[str, 
                 pass
             return f"도구 실행 실패 ({cause.response.status_code}): {detail}", True
         return f"도구 실행 중 오류: {cause}", True
-    text = "".join(c.text for c in result.content if hasattr(c, "text"))
+    text = _result_text([c.text for c in result.content if hasattr(c, "text")], bool(result.is_error))
     if name.startswith("list_") and "lab_pk" in args and _is_empty_list_result(text):
         hint = await _lab_mismatch_hint(args, context)
         if hint:
@@ -602,6 +813,235 @@ def _anomaly_write_note(name: str, args: dict[str, Any], db: Session | None) -> 
     except (KeyError, TypeError, ValueError):
         # 인자를 읽을 수 없는 호출이다 — 실행하면 서버가 사유와 함께 거절한다.
         return None
+    return None
+
+
+def _saved_query_spec(args: dict[str, Any]) -> CostQuerySpec | None:
+    try:
+        return CostQuerySpec(**{k: v for k, v in args.items() if k in CostQuerySpec.model_fields and v is not None})
+    except ValueError:
+        return None  # 조건이 틀렸으면 실행 때 서버가 이유를 돌려준다
+
+
+def _saved_query_dup_hint(name: str, args: dict[str, Any], db: Session) -> str | None:
+    """같은 이름의 조회가 이미 있으면 **승인 카드를 띄우기 전에** 되묻게 한다.
+
+    POST /overseas/cost-queries의 409는 승인 뒤에 걸려 두 번 승인하게 되므로 여기서 먼저 묻는다."""
+    if name != "save_cost_query" or args.get("overwrite"):
+        return None
+    prev = saved_query.find(db, str(args.get("name") or ""))
+    if prev is None:
+        return None
+    return (
+        f"'{prev.name}' 조회가 이미 있다 — 지금 저장된 조건: {prev.summary}. 저장하지 말고, 이 조건을 사용자에게 알린 뒤 "
+        "새 조건으로 바꿀지 다른 이름으로 저장할지 물어라. 바꾸겠다고 하면 overwrite=true로 다시 불러라."
+    )
+
+
+def _said_by_user(messages: list[dict[str, Any]]) -> str:
+    """대화에서 사용자가 직접 친 글만 모은다(도구 결과도 user role로 오가지만 글이 아니라 뺀다)."""
+    out = []
+    for m in messages:
+        if m.get("role") != "user":
+            continue
+        content = m.get("content")
+        parts = content if isinstance(content, list) else [{"text": content}]
+        out += [
+            str(p["text"])
+            for p in parts
+            if isinstance(p, dict) and p.get("text") and not str(p["text"]).startswith(NUMBER_CHECK_TAG)
+        ]
+    return "\n".join(out)
+
+
+# 서버가 답을 돌려보내며 붙이는 글의 머리말. 사용자 글과 같은 자리(user role)에 들어가므로 이 머리말로 가린다.
+NUMBER_CHECK_TAG = "[서버 검사]"
+# 한 질문에서 답을 돌려보내는 횟수. 넘으면 그 답은 버리고 안내만 보낸다.
+NUMBER_CHECK_RETRIES = 2
+NUMBER_CHECK_FAILED = (
+    "답에 서버 계산으로 확인되지 않는 숫자가 있어 보여드리지 않습니다. "
+    "연구소 · 계정 · 기간을 구체적으로 적어 다시 질문해 주세요."
+)
+
+
+def _is_number_check(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    parts = content if isinstance(content, list) else [{"text": content}]
+    return message.get("role") == "user" and any(
+        isinstance(p, dict) and str(p.get("text") or "").startswith(NUMBER_CHECK_TAG) for p in parts
+    )
+
+
+def _server_values(messages: list[dict[str, Any]], context: dict[str, Any], guidelines: str) -> list[Any]:
+    """답의 숫자를 대조할 원본 — 도구 결과, 사용자가 친 글, 화면이 보낸 값, 등록된 지침. 모델이 쓴 글과 도구 인자는
+    넣지 않는다(모델이 만든 숫자라 근거가 못 된다)."""
+    out: list[Any] = [context, guidelines, _said_by_user(messages)]
+    for m in messages:
+        if m.get("role") != "user" or not isinstance(m.get("content"), list):
+            continue
+        for p in m["content"]:
+            if isinstance(p, dict) and "function_response" in p:
+                out.append((p["function_response"] or {}).get("response"))
+    return out
+
+
+def _number_check_hint(
+    reply: str, messages: list[dict[str, Any]], context: dict[str, Any], guidelines: str
+) -> str | None:
+    """답에 서버가 내지 않은 숫자가 있으면 돌려보낼 글을 만든다 — 계산은 서버 도구만 한다.
+
+    해외연구소 취합 화면에서만 건다(다른 화면은 도구가 달라 따로 맞춰야 한다)."""
+    if screen_of(context) != "취합":
+        return None
+    missing = number_check.unverified(reply, _server_values(messages, context, guidelines))
+    if not missing:
+        return None
+    return (
+        f"{NUMBER_CHECK_TAG} 방금 답은 사용자에게 보내지 않았다. 답에 쓴 숫자 가운데 도구 결과에 없는 것이 있다: "
+        f"{', '.join(missing[:20])}. 네가 머리로 계산했거나 지어낸 숫자다. 이 숫자가 필요하면 서버에서 계산하고"
+        "(평균 · 인당 값 · 비중 · 증감률은 get_cost_metric, 그 밖의 합 · 차이는 calculate), "
+        "그 결과에 나온 숫자를 그대로 옮겨 적어 다시 답해라(K$ ↔ $ 환산과 반올림만 된다 — 억 · 만 단위로 바꾸거나 "
+        "어림수로 고쳐 쓰지 마라). 서버에서 계산할 수 없는 숫자는 빼고 답해라."
+    )
+
+
+def _number_checks_this_question(messages: list[dict[str, Any]]) -> int:
+    """사용자의 마지막 질문 뒤로 답을 돌려보낸 횟수."""
+    count = 0
+    for m in reversed(messages):
+        if _is_number_check(m):
+            count += 1
+        elif _said_by_user([m]):
+            break
+    return count
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[\s'\"‘’“”]", "", text)
+
+
+def _saved_query_name_hint(name: str, args: dict[str, Any], messages: list[dict[str, Any]]) -> str | None:
+    """조회 이름은 사용자가 말한 것만 쓴다 — 모델이 지은 이름으로 저장되면 나중에 그 이름으로 찾지 못한다.
+
+    프롬프트로만 시키면 조건을 줄여 이름을 짓고 저장하므로, 이름이 사용자 글에 없으면 승인 카드 전에 멈춘다."""
+    if name != "save_cost_query":
+        return None
+    want = _squash(str(args.get("name") or ""))
+    if want and want in _squash(_said_by_user(messages)):
+        return None
+    return (
+        "사용자가 조회 이름을 말하지 않았다 — 이름을 지어 저장하지 마라. 저장하지 말고, 어떤 이름으로 저장할지 사용자에게 물어라. "
+        "사용자가 이름을 말하면 그 이름 그대로 다시 불러라."
+    )
+
+
+def _last_said_by_user(messages: list[dict[str, Any]]) -> str:
+    """사용자가 마지막으로 친 글(도구 결과는 뺀다)."""
+    for m in reversed(messages):
+        text = _said_by_user([m])
+        if text:
+            return text
+    return ""
+
+
+def _cost_average_hint(name: str, args: dict[str, Any], messages: list[dict[str, Any]]) -> str | None:
+    """평균을 물었는데 조회 도구로 받으면 모델이 합계를 평균이라 답하거나 월 값을 머리로 나눈다 — 금액의 분기 · 연간 값은
+    합계라서 조회 결과에 평균이 없다. 프롬프트로만 시키면 가끔 그러므로 표준 계산식 도구로 돌려보낸다.
+    인력만 묻는 연 · 분기 조회는 값이 이미 평균이라 그대로 둔다."""
+    if name != "get_cost_table":
+        return None
+    if "평균" not in _last_said_by_user(messages):
+        return None
+    cats = [str(c).removeprefix("k:") for c in args.get("categories") or []]
+    if cats and all(c in ("hc", "인력") for c in cats) and args.get("grain") in ("year", "quarter"):
+        return None
+    return (
+        "사용자는 평균을 물었다. 이 조회의 분기 · 연간 금액은 합계이고 평균은 들어 있지 않다 — 월 값을 네가 나누지도 마라. "
+        "같은 연구소 · 계정 · 연도 조건으로 get_cost_metric(metric='average')를 불러라(해외-23). 월평균인지 연평균인지 "
+        "사용자가 말하지 않았으면 basis를 비워서 불러라."
+    )
+
+
+def _asked_before_last_reply(tag: str, messages: list[dict[str, Any]]) -> bool:
+    """사용자의 마지막 글이 서버가 낸 물음(tag가 든 도구 결과)에 대한 답인가 — 그 물음과 마지막 글 사이에 사용자의
+    다른 글이 없어야 한다."""
+    seen_last = False
+    for m in reversed(messages):
+        if _said_by_user([m]):
+            if seen_last:
+                return False
+            seen_last = True
+            continue
+        content = m.get("content")
+        if seen_last and m.get("role") == "user" and isinstance(content, list) and any(
+            isinstance(p, dict) and tag in str((p.get("function_response") or {}).get("response") or "") for p in content
+        ):
+            return True
+    return False
+
+
+def _metric_scope(args: dict[str, Any]) -> tuple[Any, ...]:
+    return (args.get("metric"), args.get("basis"), args.get("split") or "sum", tuple(sorted(args.get("labs") or [])))
+
+
+def _metric_done_before(args: dict[str, Any], messages: list[dict[str, Any]]) -> bool:
+    """이 대화에서 같은 계산 · 기준 · 범위로 이미 계산했나 — '이거 엑셀로 줘'처럼 이어서 물으면 다시 묻지 않는다.
+    서버가 물음을 돌려준 호출(계산하지 않은 것)은 세지 않는다."""
+    want = _metric_scope(args)
+    for i, m in enumerate(messages[:-1]):
+        if m.get("role") != "model" or not isinstance(m.get("content"), list):
+            continue
+        for p in m["content"]:
+            call = p.get("function_call") if isinstance(p, dict) else None
+            if not call or call.get("name") not in ("get_cost_metric", "run_cost_analysis"):
+                continue
+            if _metric_scope(call.get("args") or {}) != want:
+                continue
+            reply = messages[i + 1].get("content")
+            text = str(reply)
+            if isinstance(reply, list) and "function_response" in text and "[basis-ask:" not in text and "도구 실행 실패" not in text:
+                return True
+    return False
+
+
+def _cost_metric_basis_hint(name: str, args: dict[str, Any], messages: list[dict[str, Any]]) -> str | None:
+    """표준 계산식의 기준과 범위는 사용자가 고른다 — 모델이 골라 넣으면 사용자는 어느 식 · 어느 범위로 계산됐는지 모른 채
+    숫자를 받는다.
+
+    프롬프트로만 시키면 묻지 않고 하나를 골라 부르므로, 서버가 판정한다. 기준: 고를 것이 여럿인데 사용자가 그 기준을
+    말하지 않았다. 범위: 사용자가 전체 · 연구소별 · 연구소 이름을 말하지 않았다. 서버의 물음에 답한 직후면 묻지 않는다."""
+    metric, basis = args.get("metric"), args.get("basis")
+    if name not in ("get_cost_metric", "run_cost_analysis") or metric not in cost_metric.METRICS:
+        return None
+    if _asked_before_last_reply(cost_metric.ASK_TAG.format(metric=metric), messages):
+        return None
+    if _metric_done_before(args, messages):
+        return None
+    text = _squash(_last_said_by_user(messages))
+    opts = cost_metric.options(metric, args.get("from_year"), args.get("to_year"), args.get("split") or "sum", args.get("labs"))
+    chosen = basis in {b.key for b in opts} and (len(opts) == 1 or cost_metric.said(metric, basis, text))
+    need_basis = len(opts) > 1 and not chosen
+    need_scope = not cost_metric.scope_said(text)
+    if not need_basis and not need_scope:
+        return None
+    return cost_metric.ask_text(metric, opts if need_basis else [], ask_scope=need_scope)
+
+
+def _saved_query_write_note(name: str, args: dict[str, Any], db: Session | None) -> str | None:
+    """조회 저장 · 삭제의 승인 카드 문장 — 무엇이 저장되고 무엇이 저장되지 않는지를 서버가 적는다."""
+    if name == "save_cost_query":
+        spec = _saved_query_spec(args)
+        if spec is None:
+            return None
+        prev = saved_query.find(db, str(args.get("name") or "")) if db is not None else None
+        head = (
+            f"조회 '{prev.name}'의 조건을 바꿉니다 — 지금: {prev.summary} → 바뀔 조건: {saved_query.summary(spec)}."
+            if prev is not None
+            else f"조회 '{str(args.get('name') or '').strip()}'을(를) 저장합니다 — {saved_query.summary(spec)}."
+        )
+        return head + " 버전은 저장하지 않습니다: 열 때마다 화면이 보는 버전으로 다시 읽습니다."
+    if name == "delete_cost_query":
+        return f"저장한 조회 '{args.get('name')}'을(를) 삭제합니다. 조회 조건만 지워지고 비용 값은 그대로입니다."
     return None
 
 
@@ -670,11 +1110,23 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
     if name == "save_overseas_category":
         label = lambda k: "최상위(참고 행)" if not k else CATEGORY_LABELS.get(k, k)
         who = g("name") or CATEGORY_LABELS.get(g("code"), g("code"))
+        if g("after_code"):
+            where = f"'{label(g('after_code'))}' 바로 다음 줄(같은 상위 계정)"
+        elif g("before_code"):
+            where = f"'{label(g('before_code'))}' 바로 앞 줄(같은 상위 계정)"
+        elif g("to_top"):
+            where = "최상위(참고 행) 맨 아래"
+        elif g("parent_code"):
+            where = f"'{label(g('parent_code'))}'의 하위 계정 맨 아래"
+        else:
+            where = ""
+        if g("removed"):
+            return f"해외연구소 비용 계정 '{who}'를 지금 편성 중인 달 양식부터 뺍니다 — 하위 계정이 있으면 그 자리로 한 단계 올라가고, 지난달 값은 남습니다."
         if g("is_new"):
-            return f"해외연구소 비용 계정 '{who}'({g('code')})를 {label(g('parent_code'))} 밑에 새로 만듭니다 — 지금 편성 중인 달부터 모든 연구소 양식에 들어갑니다."
+            return f"해외연구소 비용 계정 '{who}'를 {where}에 새로 만듭니다 — 지금 편성 중인 달부터 모든 연구소 양식에 들어갑니다."
         parts = []
-        if g("to_top") or g("parent_code"):
-            parts.append(f"상위 계정을 {label(None if g('to_top') else g('parent_code'))}(으)로 바꿉니다 — 지금 편성 중인 달부터 모든 연구소에 적용, 지난달 계층 · 소계는 그대로")
+        if where:
+            parts.append(f"{where}(으)로 옮깁니다 — 지금 편성 중인 달부터 모든 연구소에 적용, 지난달 계층 · 소계는 그대로")
         if g("name"):
             parts.append(f"이름을 '{g('name')}'(으)로")
         if g("description"):
@@ -702,7 +1154,9 @@ def _default_write_note(name: str, args: dict[str, Any]) -> str | None:
         if g("rename_from"):
             return f"{sh} 시트 양식 열 '{g('rename_from')}' 이름을 '{g('label')}'(으)로 바꿉니다 — 그 열이 붙는 모든 달 양식에 적용, 이미 올린 값은 옛 이름 열로 남습니다."
         where = "모든 비용 · 파트 시트에 붙습니다" if sh == "비용" else f"{sh} 시트에 붙습니다"
-        return f"{sh} 시트 양식에 '{g('label')}' 열을 맨 뒤에 붙입니다 — 지금 편성 중인 달 양식부터, {where}."
+        at = (f"'{g('after_label')}' 열 바로 오른쪽에" if g("after_label")
+              else f"'{g('before_label')}' 열 바로 왼쪽에" if g("before_label") else "맨 뒤에")
+        return f"{sh} 시트 양식에 '{g('label')}' 열을 {at} 붙입니다 — 지금 편성 중인 달 양식부터, {where}."
     if name == "set_form_col_order":
         return f"{sh} 시트 양식 열 순서를 " + " → ".join(g("labels") or []) + " 로 바꿉니다 — 그 열이 붙는 모든 달 양식에 적용됩니다."
     if name == "delete_form_col":
@@ -783,7 +1237,9 @@ async def _run_turn(
     db: Session | None = None,
 ) -> ChatResponse:
     turn = await llm_client.chat_turn(
-        messages, build_system_prompt(context, guidelines), await _screen_mcp_tools(context)
+        messages,
+        build_system_prompt(context, guidelines, skills.prompt_block(skills.for_screen(screen_id(context)))),
+        await _screen_mcp_tools(context),
     )
     messages = messages + [turn.message]
 
@@ -792,9 +1248,17 @@ async def _run_turn(
         if not text.strip():
             # 빈 응답을 그대로 돌려주면 아무 반응이 없는 것처럼 보여서 재시도 문구를 준다.
             text = "모델이 빈 응답을 반환했습니다(일시적인 과부하일 수 있습니다). 다시 시도해 주세요."
+        check = _number_check_hint(text, messages[:-1], context, guidelines)
+        if check is not None:
+            if depth < MAX_TURNS and _number_checks_this_question(messages) < NUMBER_CHECK_RETRIES:
+                return await _run_turn(messages + [{"role": "user", "content": check}], context, depth + 1, guidelines, db)
+            # 확인하지 못한 답은 대화 기록에도 남기지 않는다 — 남으면 다음 질문에서 모델이 그 숫자를 다시 쓴다.
+            text = NUMBER_CHECK_FAILED
+            messages = messages[:-1] + [{"role": "model", "content": [{"text": text}]}]
         return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=text)
 
     call_id, name, args = turn.call
+    args = _inject_agg_col_scope(name, _inject_sheet(name, args, context), context)
     off_screen = _off_screen_hint(name, context)
     if off_screen is not None:
         if depth >= MAX_TURNS:
@@ -802,7 +1266,9 @@ async def _run_turn(
         messages = messages + [llm_client.tool_result_message(call_id, off_screen, True)]
         return await _run_turn(messages, context, depth + 1, guidelines, db)
     if _is_write_tool(name, args):
-        block_hint = _write_block_hint(name, args, context, db) if db is not None else None
+        block_hint = _saved_query_name_hint(name, args, messages) or (
+            _write_block_hint(name, args, context, db) if db is not None else None
+        )
         if block_hint is not None:
             if depth >= MAX_TURNS:
                 return ChatResponse(messages=[ChatMessage(**m) for m in messages], reply=block_hint)
@@ -814,6 +1280,7 @@ async def _run_turn(
                 upload_pending.write_note(name, args, context.get("upload_preview"))
                 or _anomaly_write_note(name, args, db)
                 or _guideline_write_note(name, args, db)
+                or _saved_query_write_note(name, args, db)
                 or turn.text
                 or _default_write_note(name, args)
             ),
@@ -821,9 +1288,14 @@ async def _run_turn(
                 tool_use_id=call_id,
                 name=name,
                 input=upload_pending.pin_file(name, args, context.get("upload_preview")),
-                destructive=_is_destructive_tool(name),
+                destructive=_is_destructive_tool(name, args),
             ),
         )
+
+    average_hint = _cost_average_hint(name, args, messages) or _cost_metric_basis_hint(name, args, messages)
+    if average_hint is not None and depth < MAX_TURNS:
+        messages = messages + [llm_client.tool_result_message(call_id, average_hint, True)]
+        return await _run_turn(messages, context, depth + 1, guidelines, db)
 
     if depth >= MAX_TURNS:
         text, _ = await _tool_result_text(name, args, context)

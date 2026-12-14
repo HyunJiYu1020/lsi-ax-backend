@@ -9,7 +9,6 @@
 - 상위로 고를 수 있는 건 이미 하위가 있는 계정(소계)이거나 최상위다. 하위 없는 계정 밑에 붙이면 금액을
   받던 그 계정이 소계로 바뀌어 저장된 금액이 계산에서 빠진다. 자기 자신 · 자기 하위 밑으로는 못 옮긴다.
 - 옮긴 뒤 하위가 하나도 안 남는 소계가 생기면 막는다 — 소계가 금액 칸으로 바뀐다.
-- 인원(hc) · 개발비 합계(A)는 옮길 수 없다 — 표의 뼈대다.
 - [행 삭제](removed)는 지금 편성 중인 달부터 계정을 뺀다 — 그 달 이력에 is_removed를 남기고, 지난달 계층 · 값은 그대로다.
   사용 중지(is_active)는 모든 달에서 숨긴다(저장된 금액은 그대로 남는다). 뺀 계정 · 사용 중지한 계정은 다시 넣을 수 있다.
 - 분기 · 연간 집계 방식(period_agg: sum | avg)은 계정마다 하나, 모든 달 공통이다(overseas_category_settings).
@@ -45,10 +44,7 @@ def _norm(s: str | None) -> str:
     return re.sub(r"\s+", "", (s or "")).lower()
 
 
-FIXED = {"hc", "A"}
-# 지울 수 없는 행 — 개발비(매출) · 개발비 · 인건비 · MARK UP · %(인건비는 인건비율 · 인당 단가 계산이 쓴다).
 # 하위가 있는 소계를 지울 때는 화면이 하위를 상위로 올려 같이 보낸다(남은 하위가 있으면 막는다).
-NO_DELETE = {"tot", "A", "labor", "B", "pct"}
 SHEET_GROUP = CodeGroup.OVERSEAS_SHEET_TYPE.value
 # 엑셀 시트 이름 규칙 — 31자까지, 이 글자들은 못 쓴다.
 SHEET_BAD = re.compile(r"[\[\]:*?/\\]")
@@ -145,6 +141,8 @@ def save_categories(body: list[CategoryEditIn], db: Session = Depends(get_db)) -
         seen.add(b.code)
         if not b.name.strip():
             errs.append(f"{b.code}: 한글명이 비어 있습니다.")
+        if b.is_new and not (b.description or "").strip():
+            errs.append(f"{b.name.strip() or b.code}: Cost Element(영문명)가 비어 있습니다.")
         if b.is_new:
             if not CODE_RE.match(b.code):
                 errs.append(f"{b.code or '(빈 코드)'}: 코드는 영문자로 시작하고 영문 · 숫자 · _만 40자까지 쓸 수 있습니다.")
@@ -170,15 +168,11 @@ def save_categories(body: list[CategoryEditIn], db: Session = Depends(get_db)) -
             code=b.code, name=b.name.strip(), description=(b.description or "").strip() or None,
             parent_code=parent, sort_order=b.sort_order, is_active=b.is_active, removed=b.removed,
         )
-        if b.removed and b.code in NO_DELETE:
-            errs.append(f"{name_of(b.code)}: 삭제할 수 없는 행입니다.")
         # 뺐던 계정을 다시 넣는 것도 새로 넣는 것과 같다 — 고른 상위가 지금 살아 있는 소계여야 한다.
         moved = b.is_new or parent != old["parent_code"] or (bool(old.get("removed")) and not b.removed)
         if not moved or b.removed:
             continue
-        if not b.is_new and b.code in FIXED:
-            errs.append(f"{name_of(b.code)}: 표의 뼈대 행이라 상위 계정을 바꿀 수 없습니다.")
-        elif parent and (parent not in now or not now[parent]["is_active"]):
+        if parent and (parent not in now or not now[parent]["is_active"]):
             errs.append(f"{name_of(b.code)}: 상위 계정 {parent}가 없거나 사용 중지된 계정입니다.")
         elif parent and parent not in has_kids_before:
             errs.append(f"{name_of(b.code)}: 상위 계정은 소계(하위가 있는 계정)만 고를 수 있습니다.")

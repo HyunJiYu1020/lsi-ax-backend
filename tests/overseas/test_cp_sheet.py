@@ -178,3 +178,31 @@ def test_years_list_has_viewed_year_and_saved_years(db):
     after = get_cp_sheet(year=int(YEAR) + 1, db=db)
     assert not after.pocs and YEAR in after.years and str(int(YEAR) + 1) not in after.years
     assert after.years == sorted(after.years)
+
+
+def test_dev_mode_saves_at_the_month_being_viewed(db, monkeypatch):
+    """개발 모드에서는 지난 달 화면에서도 저장할 수 있고, 그 달 시점 세트로 들어간다 — 지난 해 계약 등록용."""
+    from app.shared.core.config import settings
+
+    monkeypatch.setattr(settings, "app_mode", "dev")
+    past = 209412
+    assert not get_cp_sheet(year=int(YEAR), as_of=past, db=db).read_only
+    computed = calc_cp_sheet(body=_filled())
+    body = CpSheetIn(**computed.model_dump(include=set(CpSheet.model_fields)), as_of=past, confirm_shrink=True)
+    res = save_cp_sheet(body=body, db=db)
+    assert res["status"] == "ok" and res["yyyymm"] == past
+    got = get_cp_sheet(year=int(YEAR), as_of=past, db=db)
+    assert got.yyyymm == past and got.pocs[0].total == computed.pocs[0].total
+
+
+def test_prod_mode_ignores_the_viewed_month(db, monkeypatch):
+    """운영 모드는 화면이 보낸 달을 보지 않는다 — 지난 달은 조회 전용이고, 저장은 편성 기준월이다."""
+    from app.accounts.overseas.services.labs import edit_month
+    from app.shared.core.config import settings
+
+    monkeypatch.setattr(settings, "app_mode", "prod")
+    past = 209412
+    assert get_cp_sheet(year=int(YEAR), as_of=past, db=db).read_only
+    computed = calc_cp_sheet(body=_filled())
+    body = CpSheetIn(**computed.model_dump(include=set(CpSheet.model_fields)), as_of=past, confirm_shrink=True)
+    assert save_cp_sheet(body=body, db=db)["yyyymm"] == edit_month(db)

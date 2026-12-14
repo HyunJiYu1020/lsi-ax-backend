@@ -3,7 +3,7 @@
  1) 이름 · 영문명 · 순서 · 새 계정이 한 번에 저장되고, 서버 계정 정의(cost_groups)도 바로 따라온다.
  2) 기존 계정의 상위 변경은 편성 중인 달부터 적용되고, 그 앞 달 계층 · 소계는 그대로다.
  3) 막아야 하는 저장: 겹치는 코드 · 계산 행 코드 · 하위 없는 계정 밑에 추가 · 하위가 남은 소계 중지 · 겹치는 이름 ·
-    자기 하위 밑으로 이동 · 뼈대 행 이동 · 빈 소계가 생기는 이동.
+    자기 하위 밑으로 이동 · 빈 소계가 생기는 이동.
  4) 사용 현황은 원본에 0이 아닌 월 금액이 있는 계정만, 연구소는 파트를 묶어 센다.
  5) 시트명 저장 · 검사.
 
@@ -110,7 +110,6 @@ def test_move_rejects(db):
     assert any("소계" in e for e in _fail(db, [_edit(R["travel"], parent_code="sal")]))
     # 자기 하위(인건비) 밑으로 인원성경비를 넣으면 고리가 생긴다.
     assert any("자기 하위" in e for e in _fail(db, [_edit(R["hr"], parent_code="labor")]))
-    assert any("뼈대" in e for e in _fail(db, [_edit(R["A"], parent_code="itx")]))
     # 인건비의 하위를 전부 내보내면 인건비가 빈 소계가 된다.
     body = [_edit(R[c], parent_code="asset") for c in ("sal", "bonus", "welf")]
     assert any("하나도 남지 않습니다" in e for e in _fail(db, body))
@@ -145,10 +144,11 @@ def _fail_sheet(db, body) -> list[str]:
 
 def test_rejects(db):
     R = _rows(db)
-    new = lambda code, parent="gen", name="새 계정": CategoryEditIn(
-        code=code, name=name, parent_code=parent, is_new=True)
+    new = lambda code, parent="gen", name="새 계정", desc="New Probe": CategoryEditIn(
+        code=code, name=name, description=desc, parent_code=parent, is_new=True)
     assert any("이미 있는" in e for e in _fail(db, [new("tel")]))
     assert any("계산 행" in e for e in _fail(db, [new("pct")]))
+    assert any("Cost Element" in e for e in _fail(db, [new("zznoen", desc="")]))
     assert any("영문자로 시작" in e for e in _fail(db, [new("1abc")]))
     # 급여(sal)는 금액을 받는 계정이라 그 밑에 붙이면 급여가 소계로 바뀐다.
     assert any("소계" in e for e in _fail(db, [new("zzsub", parent="sal")]))
@@ -236,11 +236,6 @@ def test_remove_applies_from_edit_month_and_can_come_back(db):
 
 def test_remove_rejects(db):
     R = _rows(db)
-    assert any("삭제할 수 없는 행" in e for e in _fail(db, [_edit(R["A"], removed=True)]))
-    # 인건비는 하위까지 같이 지워도 뺄 수 없다
-    kids = [_edit(r, removed=True) for r in R.values() if r.parent_code == "labor"]
-    assert kids
-    assert any("인건비: 삭제할 수 없는 행" in e for e in _fail(db, kids + [_edit(R["labor"], removed=True)]))
     # 사용 중인 하위가 있는 소계는 뺄 수 없다
     assert any("삭제할 수 없습니다" in e for e in _fail(db, [_edit(R["hr"], removed=True)]))
 
@@ -264,3 +259,15 @@ def test_remove_last_kid_keeps_parent(db):
     save_categories([_edit(k, removed=True) for k in kids], db=db)
     after = {r.code: r for r in list_categories(as_of=ED, include_removed=True, db=db)}
     assert not after["labor"].removed and all(after[k.code].removed for k in kids)
+
+
+def test_skeleton_rows_editable(db):
+    """인건비 · 개발비도 하위와 같이 지울 수 있고, 인력 · 개발비도 상위 계정을 바꿀 수 있다."""
+    R = _rows(db)
+    kids = [_edit(r, removed=True) for r in R.values() if r.parent_code == "labor"]
+    save_categories(kids + [_edit(R["labor"], removed=True)], db=db)
+    assert "labor" not in _rows(db)
+    R = _rows(db)
+    hc_parent = next(c for c, r in R.items() if c != "hc" and r.parent_code and any(k.parent_code == c for k in R.values()))
+    save_categories([_edit(R["hc"], parent_code=hc_parent)], db=db)
+    assert _rows(db)["hc"].parent_code == hc_parent

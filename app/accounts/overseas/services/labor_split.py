@@ -20,6 +20,8 @@ from sqlalchemy.orm import Session
 
 from app.accounts.overseas.cost_groups import resolve_leaves
 from app.accounts.overseas.schemas import LaborSplitLab, LaborSplitResult
+from app.accounts.overseas.services.aggregate import CP_PK
+from app.accounts.overseas.services.cp_basis import NO_CP, CpBasis, cp_basis
 from app.accounts.overseas.services.fxcalc import rate_arrays
 from app.accounts.overseas.services.versions import (
     active_labs,
@@ -58,6 +60,8 @@ class LaborSplitInputs:
     local_curs: set[str]
     # rate_arrays의 cache — 이 준비물로 17기간을 돌 때 같은 환율표를 기간마다 다시 읽지 않게 한다.
     rate_cache: dict = field(default_factory=dict, compare=False)
+    # CP 인건비를 계약 금액으로 볼지 — 증감분석 인건비 줄과 같은 금액이어야 한다.
+    cp: CpBasis = NO_CP
 
 
 def prepare(
@@ -111,24 +115,21 @@ def prepare(
         if not pks:
             raise HTTPException(404, f"그런 연구소가 없다: {scope!r}")
 
-    # 환율 기준(연·월·속보실적). 경영계획은 속보/실적 환율 기준이 없어 환차·환차外를 나눌 수
-    # 없다 — 한쪽에라도 끼면 막는다(화면도 같은 제약이고, 증감 표는 그 경우 분해를 싣지 않는다).
-    if version_type == "plan" or basis.version_type == "plan":
-        raise HTTPException(
-            400, "경영계획 대비는 환율 기준(속보/실적)이 없어 인원·단가로 나눌 수 없다. 화면 표를 보라."
-        )
     cur_spec = (year, month, version_type)
     base_spec = basis_spec(basis)[:3]
 
-    # 현지통화 → $ 환차를 따로 나누는 통화. core.js의 ovLcOf와 똑같이 "통화가 USD가 아니면 현지통화"로
-    # 본다 — CP도 통화가 ILS라 여기 포함된다.
+    # 현지통화 → $ 환차를 따로 나누는 통화 — 통화가 USD가 아니면 현지통화로 본다.
     local_curs = {
         lab.currency for pk, lab in labs.items()
         if pk in pks and lab.currency and lab.currency != "USD"
     }
+    cp = cp_basis(
+        db, cur_spec, base_spec, bool(cur_d.get(CP_PK)), bool(base_d.get(CP_PK)),
+        ym, ym, resolved.basis_label, basis.resolved_label,
+    )
     return LaborSplitInputs(
         ym, base_version, scope, labs, pks, cur_d, base_d,
-        cur_spec, base_spec, local_curs,
+        cur_spec, base_spec, local_curs, cp=cp,
     )
 
 
@@ -143,11 +144,14 @@ def split_for(db: Session, inp: LaborSplitInputs, period: str, ix: tuple[int, ..
     for pk in sorted(inp.pks):
         lab = inp.labs[pk]
         cats_cur, cats_base = inp.cur_d.get(pk, {}), inp.base_d.get(pk, {})
-        lc = lab.currency if lab.currency and lab.currency != "USD" else None
+        contract = inp.cp.applies(pk, "labor")
+        lc = lab.currency if lab.currency and lab.currency != "USD" and not contract else None
         amt_cur = amt_base = hc_cur = hc_base = 0.0
         for j in ix:
             k_cur = sum(n(cats_cur.get(leaf, [None] * 12)[j]) for leaf in leaves)
             k_base = sum(n(cats_base.get(leaf, [None] * 12)[j]) for leaf in leaves)
+            if contract:
+                k_cur, k_base = inp.cp.usd("cur", "labor", j), inp.cp.usd("base", "labor", j)
             rb = rate_base["USD"][j]
             lrc = rate_cur.get(lc, [0.0] * 12)[j] if lc else 0.0
             lrb = rate_base.get(lc, [0.0] * 12)[j] if lc else 0.0
@@ -166,7 +170,7 @@ def split_for(db: Session, inp: LaborSplitInputs, period: str, ix: tuple[int, ..
         rate_eff = hc_cur * (p_cur - p_base) if splittable else 0.0
         unsplit = 0.0 if splittable else amt_cur - amt_base
         rows.append(LaborSplitLab(
-            lab_pk=pk, lab_name=lab.name, currency=lab.currency or "USD",
+            lab_pk=pk, lab_name=lab.name, currency="USD" if contract else lab.currency or "USD",
             hc_base=hc_base, hc_cur=hc_cur, per_head_base=p_base, per_head_cur=p_cur,
             hc_effect=hc_eff, rate_effect=rate_eff, unsplit=unsplit,
             fx_outside=hc_eff + rate_eff + unsplit,

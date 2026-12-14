@@ -183,3 +183,47 @@ def test_rename_and_delete_follow_own_sheet(db):
     left = delete_form_col(cid, db=db)
     assert all(c.sheet == "outs" for c in left) and cid not in [c.id for c in left]
     assert "같은이름" in _sheet_labels(db, "cost")
+
+
+def test_fixed_cols_listed_and_movable(db):
+    """비용 시트 목록은 12월 오른쪽 열 — 1Q · 2Q · 3Q · 4Q · 연간 · 비고가 각각 한 열이고, 붙인 열과 한 줄로 순서를 바꾼다."""
+    out = create_form_col(FormColIn(label="열다"), db=db)
+    fixed = [c for c in out if c.fixed_key]
+    assert [c.fixed_key for c in fixed] == ["q1", "q2", "q3", "q4", "y", "memo"]
+    new = next(c for c in out if c.label == "열다")
+    rest = [c.id for c in out if c.id != new.id]
+    ids = rest[:2] + [new.id] + rest[2:]
+    got = order_form_cols(FormColOrderIn(ids=ids), db=db)
+    assert [c.fixed_key or c.label for c in got][:4] == ["q1", "q2", "열다", "q3"]
+
+
+def test_fixed_col_delete_and_restore(db):
+    """고정 열도 뺄 수 있고, 같은 이름으로 다시 추가하면 그 고정 열이 돌아온다. 이름은 못 바꾼다."""
+    memo = next(c for c in list_form_cols(db=db) if c.fixed_key == "memo")
+    with pytest.raises(HTTPException) as ei:
+        rename_form_col(memo.id, FormColIn(label="메모칸"), db=db)
+    assert "고정 열" in ei.value.detail
+    delete_form_col(memo.id, db=db)
+    assert all(c.fixed_key != "memo" for c in list_form_cols(db=db))
+    back = create_form_col(FormColIn(label="Remarks"), db=db)
+    assert [c.label for c in back if c.fixed_key == "memo"] == ["비고"]
+
+
+def test_outs_fixed_cols(db):
+    keys = [c.fixed_key for c in list_form_cols(sheet="outs", db=db) if c.fixed_key]
+    assert keys == ["q1", "q2", "q3", "q4", "y"]
+
+
+def test_head_cols_not_in_list(db):
+    """A열 ~ 12월(구분 · Cost Element · 월, 증감분석 블록, 외주용역 머리 칸)은 자리가 고정이라 목록에 없다."""
+    assert [c for c in list_form_cols(sheet="rsn", db=db) if c.fixed_key] == []
+    assert all(c.fixed_key in (None, "q1", "q2", "q3", "q4", "y", "memo") for c in list_form_cols(sheet="all", db=db))
+
+
+def test_quarter_delete_and_restore_one(db):
+    """분기 열은 하나씩 뺀다 — 2Q만 빼고, '2Q'로 다시 추가하면 그 열만 돌아온다."""
+    q2 = next(c for c in list_form_cols(db=db) if c.fixed_key == "q2")
+    left = delete_form_col(q2.id, db=db)
+    assert [c.fixed_key for c in left if c.fixed_key] == ["q1", "q3", "q4", "y", "memo"]
+    back = create_form_col(FormColIn(label="2Q"), db=db)
+    assert [c.label for c in back if c.fixed_key == "q2"] == ["2Q"]

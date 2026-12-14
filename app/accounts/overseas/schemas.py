@@ -140,9 +140,11 @@ class CpRowsIn(BaseModel):
 
 class OverseasState(BaseModel):
     # 편성 기준연월 YYYYMM(202609, 프론트 S.basis). cur/prev/plan은 이 연도, prior는 이 연도-1이고
-    # cur의 "속보" 스냅샷을 이 달 기준으로 저장한다
+    # V["cur"]를 이 달 기준으로 저장한다
     yyyymm: int
-    V: dict[str, VersionData]  # version -> VersionData (cur는 "속보" = 기준월까지 반영)
+    # V["cur"]가 속보(forecast)인가 실적(actual)인가 — PUT은 이 종류로 저장한다.
+    version_type: str = "forecast"
+    V: dict[str, VersionData]  # version -> VersionData (cur는 yyyymm · version_type 버전의 값)
     actualV: dict[str, ActualSnapshot] = {}  # version -> 실적 스냅샷. 지금은 cur만 쓰임
     reason: list[ReasonRow] = []  # 증감사유 업로드 (연구소×버전×항목×구간 키로 upsert, cost처럼 누적)
     vendor: list[VendorRow] = []  # 외주용역 상세 (연구소×버전 단위로 전체 교체 — 업로드마다 행 수가 달라짐)
@@ -301,6 +303,8 @@ class ExtraRowIn(BaseModel):
 class ExtraRowOut(ExtraRowIn):
     # 파생 행의 계산 근거("인건비 1,000 ÷ 인력 10 = 100") — 재료별 월 값과 계산 결과.
     basis: dict | None = None
+    # 파생 행의 17칸(월 12 + 1Q~4Q + 연간). 비율형은 분기·연간을 "구간 재료 합끼리" 다시 계산한다(derived_17).
+    values: list[float | None] | None = None
 
 
 class ExtraColIn(BaseModel):
@@ -787,6 +791,11 @@ class VarianceResult(BaseModel):
     lab_scope: str
     plan_version_code: str = ""  # 경영계획 대비 자리가 읽은 차수(base_version=plan일 때)
     rows: list[VarianceRow]
+    # 표시 통화 krw(원) | usd($) | loc(연구소 현지통화). currency는 금액이 실제로 적힌 통화(loc에서 연구소가 여럿이면
+    # " · "로 이어진다), mixed_currency는 loc에서 통화가 둘 이상 섞여 더할 수 없는 범위다(금액 대신 안내를 그린다).
+    cm: str = "krw"
+    currency: str = ""
+    mixed_currency: bool = False
     fallback_note: str = ""
     note: str = ""
 
@@ -830,7 +839,7 @@ class VarianceLabCell(BaseModel):
     fx_outside_usd_basis: float = 0 # 계 = labor_outside_usd_basis + non_labor_outside_usd_basis
     labor_outside_usd_basis: float = 0 # 인건비
     non_labor_outside_usd_basis: float = 0 # 인건비外
-    # 인건비 분해 — 환율 기준이 없어 분해할 수 없으면 전부 0이고 splittable=false다.
+    # 인건비 분해 — 분해할 수 없으면 전부 0이고 splittable=false다.
     splittable: bool = False
     hc_base: float = 0
     hc_cur: float = 0
@@ -842,14 +851,36 @@ class VarianceLabCell(BaseModel):
 
 
 class VarianceLabRow(BaseModel):
-    """연구소 한 줄(= 표의 한 행). cells의 키는 기간 코드(y · q1~q4 · m1~m12)다."""
+    """연구소 한 줄(= 표의 한 행). cells의 키는 기간 코드(y · h1~h2 · q1~q4 · m1~m12)다."""
 
     lab_code: str
     lab_name: str
     is_total: bool = False # 맨 윗줄 "전체 연구소" 합계행
     cells: dict[str, VarianceLabCell]
-    # 증감사유 칸의 [분석 초안] 블록(연간 기준, cells와 같은 값으로 쓴다). 합계행은 빈 문자열.
+    # 증감사유 칸의 [분석 초안] 블록(연간 기준, 원화 값으로 쓴다). 합계행은 빈 문자열.
     reason_draft: str = ""
+    currency: str = ""  # 표의 '통화' 칸. 합계행은 빈 문자열, 현지통화 표의 CP는 'USD (계약)'
+    # 현지통화 표에서 통화가 둘 이상 섞인 줄 — 금액을 더할 수 없어 화면은 '–'로 그린다.
+    mixed_currency: bool = False
+
+
+class VarianceLabBasisRow(BaseModel):
+    """엑셀 '계산 근거' 한 줄 — 연구소 × 월 × (전체 | 인건비). 금액은 $(K$ 아님), 환율은 그 달 적용 환율.
+
+    결과(원화 · 환차)는 싣지 않는다 — 엑셀이 이 입력값에서 수식으로 다시 계산해 서버 값과 맞대어 보게 하려는 것이다.
+    인건비外는 전체 − 인건비라 줄을 따로 내지 않는다."""
+
+    lab_code: str
+    lab_name: str
+    currency: str  # 계산에 쓴 통화. 현지 환율이 없거나 계약 금액으로 보는 CP는 USD
+    month: int  # 1~12
+    part: str  # 전체 | 인건비
+    cur_usd: float
+    base_usd: float
+    cur_krw_rate: float  # 원/$
+    base_krw_rate: float
+    cur_loc_rate: float  # 현지/$ (USD로 계산한 줄은 1)
+    base_loc_rate: float
 
 
 class VarianceLabsResult(BaseModel):
@@ -867,6 +898,10 @@ class VarianceLabsResult(BaseModel):
     base_label: str
     plan_version_code: str = ""  # 경영계획 대비 자리가 읽은 차수(base_version=plan일 때)
     labs: list[VarianceLabRow]
+    # with_basis=true일 때만 채운다(엑셀 '계산 근거').
+    basis: list[VarianceLabBasisRow] = []
+    cp_contract: bool = False  # CP 개발비(매출) · 인건비를 계약 금액(분기 말)으로 계산했나
+    cp_note: str = ""  # CP를 어떻게 봤는지 화면에 적을 문장. 계약이 없어 PL로 비교했으면 그 까닭
     fallback_note: str = ""
     note: str = ""
 
@@ -934,10 +969,19 @@ class VarianceTable(BaseModel):
     plan_version_code: str = ""  # 경영계획 대비 자리가 읽은 차수(base_version=plan일 때)
     periods: dict[str, list[VarianceRow]]
     # 기간별 인건비 분해(인원 · 단가 효과). 따로 부르면 기간마다 호출이 늘어 같은 응답에 담는다.
-    # 경영계획 대비는 환율 기준이 없어 빈 dict.
+    # 분해할 수 없으면 빈 dict.
     labor_split: dict[str, LaborSplitTotals] = {}
     # 연구소가 추가한 행들 — 고정 45행에서는 얹힌 계정에 녹아 보이지 않아 따로 준다.
     extras: list[VarianceExtraRow] = []
+    cp_contract: bool = False  # CP 개발비(매출) · 인건비를 계약 금액(분기 말)으로 계산했나
+    cp_note: str = ""  # CP를 어떻게 봤는지 화면에 적을 문장. 계약이 없어 PL로 비교했으면 그 까닭
+    # 기간 → 개발비(매출) · 인건비 두 줄: CP 계약 금액 − PL. 하위 계정 합과 위 줄이 어긋나는 만큼이다.
+    cp_adjust: dict[str, list[VarianceRow]] = {}
+    # 표시 통화 krw(원) | usd($) | loc(연구소 현지통화). currency는 금액이 실제로 적힌 통화(loc에서 연구소가 여럿이면
+    # " · "로 이어진다), mixed_currency는 loc에서 통화가 둘 이상 섞여 더할 수 없는 범위다(금액 대신 안내를 그린다).
+    cm: str = "krw"
+    currency: str = ""
+    mixed_currency: bool = False
     fallback_note: str = ""
     note: str = ""
 
@@ -1070,6 +1114,8 @@ class VarianceSimResult(BaseModel):
     basis: list[VarianceSimBasisRow] = []
     checks: list[VarianceSimCheck] = []
     note: str = ""
+    cp_contract: bool = False  # CP 개발비(매출) · 인건비를 계약 금액(분기 말)으로 계산했나
+    cp_note: str = ""  # CP를 어떻게 봤는지 화면에 적을 문장. 계약이 없어 PL로 비교했으면 그 까닭
 
 
 class VarianceSimPatternIn(BaseModel):
@@ -1170,8 +1216,11 @@ class VarianceReasonDraftResult(BaseModel):
 
 
 class VarianceReasonGap(BaseModel):
-    """"증감률이 큰데 사유가 없는 칸" 하나. 확정 직전 경고에 쓴다."""
+    """"증감률이 큰데 사유가 없는 연구소" 하나. 확정 직전 경고에 쓴다.
 
+    사유는 증감분석 화면이 연구소마다 한 칸(category_key="tot")에 적는다 — label은 연구소명이다."""
+
+    lab_code: str = ""
     category_key: str
     label: str
     diff: float
@@ -1181,7 +1230,7 @@ class VarianceReasonGap(BaseModel):
 
 
 class VarianceReasonCheck(BaseModel):
-    """확정 경고 — 증감률이 기준치를 넘었는데 사유가 비어 있거나 재확인이 필요한 칸 목록.
+    """확정 경고 — 증감률이 기준치를 넘었는데 사유가 비어 있거나 재확인이 필요한 연구소 목록.
 
     확정을 서버가 막지는 않는다(공통 RULE: 미업로드가 있어도 이동·확정을 막지 않고 밝힌다). 대신
     무엇을 알고도 확정하는지 화면이 보여줄 수 있게 목록과 문장을 돌려준다."""
@@ -1189,8 +1238,8 @@ class VarianceReasonCheck(BaseModel):
     threshold_pct: float
     # 적용한 금액 기준(원). 0이면 금액으로 걸러내지 않았다 — 어떤 기준의 결과인지 밝히는 데 쓴다.
     threshold_amount: float = 0.0
-    missing: list[VarianceReasonGap] = []  # 사유가 비어 있는 칸
-    stale: list[VarianceReasonGap] = []  # 사유는 있지만 금액이 바뀌어 재확인이 필요한 칸
+    missing: list[VarianceReasonGap] = []  # 사유가 비어 있는 연구소
+    stale: list[VarianceReasonGap] = []  # 사유는 있지만 금액이 바뀌어 재확인이 필요한 연구소
     note: str = ""
 
 
@@ -1251,6 +1300,9 @@ class ActualFirstRow(BaseModel):
     usd_amount: float = 0 # $ 환산($ — 저장 단위와 같다)
     krw_amount: float = 0  # 원화 환산 (원)
     base_krw: float = 0  # 비교 기준 금액 (원)
+    base_usd: float = 0  # 비교 기준 금액 ($ — 저장 단위)
+    # 비교 기준 현지통화 = 비교 $ × 비교 현지/$ (비교 버전은 $로 저장돼 현지통화를 역산한다). USD 연구소는 $와 같다.
+    base_local: float = 0
     diff: float = 0
     diff_pct: float | None = None
     fx: float = 0
@@ -1304,6 +1356,9 @@ class ActualFirstResult(BaseModel):
     stage: ActualStageOut
     rows: list[ActualFirstRow]
     total: ActualFirstRow
+    usd_rate_cur: float = 0  # 그 달 실적 원/$
+    usd_rate_base: float = 0  # 비교 기준 원/$
+    unmapped_count: int = 0  # 실적결산 가공에서 연구소를 못 정한 해외연구소 전표 수
     fallback_note: str = ""
     note: str = ""
 
@@ -1318,6 +1373,8 @@ class ActualStageShift(BaseModel):
     lab_name: str = ""
     first_krw: float = 0  # 1차 원화 환산
     second_krw: float = 0  # 2차(PL) 원화 환산
+    first_usd: float = 0  # 1차 $ (ERP 현지통화 ÷ 그 달 실적 현지/$, ERP가 $를 줬으면 그 값)
+    second_usd: float = 0  # 2차(PL) $
     diff: float = 0
     diff_pct: float | None = None
     first_reason: str = ""
@@ -1430,12 +1487,24 @@ class LabTableRow(BaseModel):
     values: list[float | None]
 
 
+class LabTableDerivedRow(BaseModel):
+    """연구소별 표(집계 ①②③)의 계산 행 하나 — 그 표의 줄끼리 계산한 17칸. format: usd · krw(금액) | pct(비중) | raw."""
+
+    row_key: str
+    label: str
+    op: str
+    formula: dict = {}
+    format: str
+    values: list[float | None]
+
+
 class LabTable(BaseModel):
-    """집계 화면 연구소별 표 한 장(탭 ①②③)."""
+    """집계 화면 연구소별 표 한 장(탭 ①②③). 계산 열 values는 rows 다음에 derived_rows를 이어 붙인 순서다."""
 
     caption: str
     note: str
     rows: list[LabTableRow]
+    derived_rows: list[LabTableDerivedRow] = []
     derived_cols: list[LabTableDerivedCol] = []
 
 
@@ -1659,6 +1728,9 @@ class CpSheetIn(CpSheet):
     state_token: str = ""
     # 계약을 줄이는 교체를 허용할지. false인데 줄어들면 저장하지 않고 status="confirm"과 비교 문장을 돌려준다.
     confirm_shrink: bool = False
+    # 화면에서 보고 있는 달(YYYYMM). 개발 모드(APP_MODE=dev)에서만 이 달 시점 세트로 저장한다 — 지난 해 계약을
+    # 넣어 볼 수 있게. 운영 모드에서는 보지 않고 지금 편성 기준월로 저장한다.
+    as_of: int = 0
 
 
 class RefMonthOut(BaseModel):
@@ -1694,8 +1766,8 @@ class OverseasConfirmCheck(BaseModel):
     missing_labs: list[str] = []  # 아직 안 올라온 연구소 이름
     lab_count: int = 0
     uploaded: int = 0
-    reason_missing: int = 0  # 증감률이 기준치를 넘었는데 사유가 빈 항목 수
-    reason_stale: int = 0  # 사유 저장 뒤 금액이 바뀌어 재확인이 필요한 항목 수
+    reason_missing: int = 0  # 증감률이 기준치를 넘었는데 사유가 빈 연구소 수
+    reason_stale: int = 0  # 사유 저장 뒤 금액이 바뀌어 재확인이 필요한 연구소 수
     cp_contract_registered: bool = True
 
 
@@ -1747,8 +1819,9 @@ class AnomalyRuleOut(BaseModel):
     sheet: str = ""
     enabled: bool = True
     pct: float | None = None
-    amount: float | None = None # $(저장 단위)
+    amount: float | None = None # $(저장 단위). amount_unit이 "명"인 항목(인력 증감)은 인원
     ratio: float | None = None
+    amount_unit: str = "$"
     desc: str = ""
     # 기본 행만 채운다 — 이 항목에 조건 행을 붙일 때 고를 수 있는 대상.
     # row_kind: "leaf" 입력 계정 · "group" 소계·합계 행 · "any" 둘 다 · "" 행을 고를 수 없다.
@@ -2413,6 +2486,8 @@ class FormColOrderIn(BaseModel):
 class FormColOut(BaseModel):
     id: int
     sheet: str
+    # 처음부터 있던 열이면 그 종류(models.OverseasFormCol.fixed_key), [+ 열 추가]로 붙인 열이면 None
+    fixed_key: str | None = None
     label: str
     sort_order: int
     from_yyyymm: int
@@ -2453,3 +2528,174 @@ class ExtraSheetDataOut(BaseModel):
     grid: list[list[str | float | int | None]]
     source_file: str = ""
     uploaded_at: datetime | None = None
+
+
+# ---------- 비용 기간 조회(POST /overseas/cost-query) — 규칙은 QUERY.md ----------
+class CostQuerySpec(BaseModel):
+    """조회 조건 — 기준 버전을 뺀 나머지. 저장한 조회(saved_queries.spec)가 이 모양이다."""
+
+    # 조회할 연도 범위. 둘 다 비우면 기준 버전의 해 하나
+    from_year: int | None = None
+    to_year: int | None = None
+    grain: Literal["month", "quarter", "year"] = "month"
+    # 연구소 코드 · 파트 pk · "ALL". 비우면 split이 정한다
+    labs: list[str] | None = None
+    # sum = 전체 연구소 한 줄 묶음 | lab = 연구소마다 | part = 파트마다
+    split: Literal["sum", "lab", "part"] = "sum"
+    # 계정 키("sal" · "labor" · "tot" …) · 계정 이름 · 추가 행 이름. 비우면 표의 모든 줄
+    categories: list[str] | None = None
+    value: Literal["final", "orig", "adjust"] = "final"
+    # 버전마다 펼치기 — 주면 연도 범위 안 달마다 이 종류의 버전을 하나씩 읽어 그 해 1~12월 · 1~4Q · 연간을
+    # 버전 순서대로 옆으로 잇는다(grain은 쓰이지 않는다). 비우면 해마다 버전 하나
+    version_types: list[Literal["forecast", "actual"]] | None = None
+
+
+class CostQueryIn(CostQuerySpec):
+    """취합 비용표를 여러 해 · 여러 연구소 · 고른 계정으로 한 번에 읽는 조건 = 기준 버전 + 조회 조건."""
+
+    # 기준 버전 = 화면이 보는 버전. scenario_code를 비우면 그 달의 최종 시나리오
+    yyyymm: int
+    version_type: str = "forecast"
+    scenario_code: str | None = None
+
+
+class SavedQueryIn(BaseModel):
+    """조회 저장. 같은 이름이 있으면 409 — overwrite=true로 다시 보내면 그 이름의 조건을 바꾼다."""
+
+    name: str
+    spec: CostQuerySpec
+    overwrite: bool = False
+
+
+class SavedQueryOut(BaseModel):
+    id: int
+    name: str
+    spec: CostQuerySpec
+    # 조건을 한 줄로 푼 글 — 목록과 승인 카드가 같은 문장을 쓴다
+    summary: str
+    updated_at: datetime
+
+
+class CostQuerySource(BaseModel):
+    """그 해를 어느 버전에서 읽었나. has_data가 False면 그 해 칸은 전부 빈칸이고 note가 이유다."""
+
+    year: int
+    yyyymm: int
+    version_type: str
+    scenario_code: str
+    label: str  # "25.12 실적"
+    has_data: bool
+    note: str = ""
+
+
+class CostQueryPeriod(BaseModel):
+    key: str  # "2025-01" | "2025-Q1" | "2025" | 버전마다: "202503-forecast-01" · "202503-forecast-Q1" · "202503-forecast-Y"
+    label: str  # "25.01" | "25.1Q" | "2025년" | 버전마다: "1월" · "1Q" · "연간"
+    year: int
+    # 이 칸을 읽은 버전 — sources의 몇 번째인가
+    source: int = 0
+
+
+class CostQuerySeries(BaseModel):
+    scope: str  # "ALL" | 연구소 코드 | 파트 pk
+    scope_label: str
+    key: str  # 비용표의 줄 키 — "k:계정키" | "x:행키"
+    label: str
+    label_en: str = ""
+    level: int = 0
+    # usd = 달러 금액($ 단위) | hc = 명 | pct = %
+    format: str
+    # periods와 같은 순서 · 같은 길이. None = 올라온 값이 없음
+    values: list[float | None]
+
+
+class CostQueryOut(BaseModel):
+    yyyymm: int
+    version_type: str
+    scenario_code: str
+    grain: str
+    value: str
+    sources: list[CostQuerySource]
+    periods: list[CostQueryPeriod]
+    series: list[CostQuerySeries]
+    n_cells: int
+    # 조회 조건을 한 줄로 푼 글("2024 ~ 2026년 · 연도별 · 연구소마다 · 인건비") — 결과 창 제목 줄이 그대로 쓴다.
+    summary: str = ""
+
+
+class CostMetricPick(BaseModel):
+    """표준 계산식 하나를 고른 것(QUERY.md 11절). basis는 사용자가 고른 기준이다."""
+
+    # average(평균) | per_head(인당 값) | share(비중) | change(증감률)
+    metric: Literal["average", "per_head", "share", "change"]
+    basis: str
+    # 마지막 기간의 값으로 줄을 세운다. 비우면 표의 순서
+    sort: Literal["desc", "asc"] | None = None
+    # 평균만: True면 해마다 따로, False면 조회한 기간 전체를 하나로
+    by_year: bool = False
+
+
+class CostMetricIn(CostQueryIn, CostMetricPick):
+    """비용 기간 조회 조건 + 표준 계산식. grain은 계산식이 정하므로 쓰이지 않는다."""
+
+
+class CostMetricCell(BaseModel):
+    period: str  # "2026" | "2026-03" | "2023~2026"
+    # 계산한 값. None = 계산하지 않음(note가 이유)
+    value: float | None
+    # 계산에 넣은 값 — 이름 → 값("합계" · "달 수" · "금액" · "인원" …)
+    inputs: dict[str, float | int | str | None]
+    note: str = ""
+
+
+class CostMetricRow(BaseModel):
+    scope: str
+    lab: str
+    key: str
+    label: str
+    # 계산한 값의 단위: usd = $ | hc = 명 | pct = %
+    format: str
+    cells: list[CostMetricCell]
+
+
+class CostMetricOut(BaseModel):
+    metric: str
+    metric_label: str
+    basis: str
+    basis_label: str
+    # 식을 말로 푼 글 — 답과 근거에 그대로 싣는다
+    formula: str
+    unit: str
+    summary: str = ""
+    sources: list[CostQuerySource]
+    rows: list[CostMetricRow]
+
+
+class CostAnalysisIn(BaseModel):
+    """비용 기간 조회 + 그 결과를 가공할 코드. 코드는 조회 결과 파일만 읽는다(QUERY.md 9절)."""
+
+    query: CostQueryIn
+    code: str
+    # 표준 계산식 — 주면 서버가 계산한 값을 metric.csv · metric.json으로 같이 넘긴다(코드가 다시 계산하지 않게).
+    metric: CostMetricPick | None = None
+    # 스킬 폴더 이름 — 주면 그 스킬의 양식 · 코드 파일을 조회 결과와 같은 입력 폴더에 넣는다(skills.py).
+    skill: str | None = None
+
+
+class CostAnalysisFile(BaseModel):
+    name: str
+    size: int
+    # 받기 주소의 열쇠 — GET /overseas/cost-analysis/files/{token}/{name}
+    token: str
+
+
+class CostAnalysisOut(BaseModel):
+    ok: bool
+    timed_out: bool
+    stdout: str
+    stderr: str
+    files: list[CostAnalysisFile]
+    # 상한을 넘어 가져오지 않은 파일(이름: 이유)
+    dropped: list[str]
+    summary: str
+    sources: list[CostQuerySource]

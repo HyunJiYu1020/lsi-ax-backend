@@ -744,3 +744,59 @@ def lab_table_columns(cols: list[tuple[str, str, list[int]]], rows: list[dict]) 
                 values.append(derived_col_value(mon, fmt, op, ix))
         out.append({"label": label, "op": op, "months": list(months), "values": values})
     return out
+
+5
+# ---------- 집계 ①②③ 연구소별 표의 계산 행 ----------
+# 재료는 그 표의 줄(연구소 · 파트, "_total"은 합계 줄)이고 같은 달끼리 계산한다. $ 표와 원화 표는 각자 자기 줄로
+# 계산하므로 금액 행은 표 단위를 그대로 따른다. 재료가 모두 빈칸인 달은 결과도 빈칸이다(0이 아니다).
+def _lab_series(key: str, rows: list[dict]) -> list[float | None] | None:
+    if key == "_total":
+        r = next((x for x in rows if x.get("total")), None)
+    else:
+        r = next((x for x in rows if x.get("key") == key), None)
+    return list(r["values"][:12]) if r else None
+
+
+def lab_table_derived_rows(defs: list[tuple[str, str, dict]], rows: list[dict]) -> list[dict]:
+    """[(row_key, label, formula)] → [{row_key, label, op, formula, format, values(17)}].
+
+    1Q~4Q · 연간: 비중은 기간 합끼리 나눈다. 나누기는 period를 고르지 않았으면 분자 합 ÷ 분모 합이다.
+    나머지는 period(합 · 평균, 기본 합)로 월 결과를 접는다 — 집계 ④의 계산 행과 같은 규칙이다."""
+    money = next((r["format"] for r in rows if r.get("format") in ("usd", "krw")), "usd")
+    out = []
+    for row_key, label, f in defs:
+        op, keys = f.get("op"), list(f.get("operands") or [])
+        series = [_lab_series(k, rows) or [None] * 12 for k in keys]
+        if op == "share_elementwise":
+            base = _lab_series(f.get("base") or "_total", rows) or [None] * 12
+            num = [
+                None if all(s[i] is None for s in series) else sum(n(s[i]) for s in series)
+                for i in range(12)
+            ]
+            values, fmt = pct_17(to_17(num), to_17(base)), "pct"
+        else:
+            mon: list[float | None] = []
+            for i in range(12):
+                xs = [s[i] for s in series]
+                if all(x is None for x in xs):
+                    mon.append(None)
+                    continue
+                a = [n(x) for x in xs]
+                if op == "sum_elementwise":
+                    mon.append(sum(a))
+                elif op == "sub_elementwise":
+                    mon.append(a[0] - a[1])
+                elif op == "mul_elementwise":
+                    mon.append(a[0] * a[1])
+                else:
+                    mon.append(a[0] / a[1] if a[1] else None)
+            period = f.get("period")
+            if op == "div_elementwise" and not period:
+                nu, de = to_17(series[0]), to_17(series[1])
+                values = [mon[i] if i < 12 else (nu[i] / de[i] if nu[i] is not None and de[i] else None) for i in range(17)]
+            else:
+                values = to_17(mon, period or "sum")
+            fmt = money if op in ("sum_elementwise", "sub_elementwise") else "raw"
+        out.append({"row_key": row_key, "label": label, "op": op, "formula": f, "format": fmt, "values": values})
+    return out
+

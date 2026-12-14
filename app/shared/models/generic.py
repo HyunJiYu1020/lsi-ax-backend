@@ -283,6 +283,28 @@ class VarianceSimPattern(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="추가한 시각")
 
 
+class SavedQuery(Base):
+    """저장한 조회 하나 — 비용 기간 조회(POST /overseas/cost-query)의 조건에 이름을 붙여 둔 것(QUERY.md).
+
+    기준 버전(기준연월 · 속보/실적 · 시나리오)과 금액은 담지 않는다 — 다음 달에 화면 버전만 바꿔 열면 같은 조건으로
+    그 달 표를 다시 읽는다. 담는 것은 연도 범위 · 단위 · 연구소 · 계정 · 값 종류뿐이다."""
+
+    __tablename__ = "saved_queries"
+    __table_args__ = (
+        UniqueConstraint("account_key", "name", name="uq_saved_queries_name"),
+        {"comment": "저장한 조회. 비용 기간 조회의 조건(연도 범위 · 단위 · 연구소 · 계정 · 값 종류)에 이름을 붙여 둔다. 기준 버전과 금액은 담지 않는다."},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_key: Mapped[str] = mapped_column(
+        String(30), ForeignKey("accounts.key"), index=True, comment="비용계정 키(accounts.key). 지금은 overseas만 쓴다",
+    )
+    name: Mapped[str] = mapped_column(String(60), comment="조회 이름(계정 안에서 겹치지 않는다)")
+    spec: Mapped[dict] = mapped_column(
+        JSONB, comment="조회 조건 {from_year, to_year, grain, labs, split, categories, value} — 기준 버전은 없다",
+    )
+
+
 class AnomalyRule(Base):
     """이상 감지 기준. 급변 몇 % · 합계 오차 얼마 같은 값을 담는다.
 

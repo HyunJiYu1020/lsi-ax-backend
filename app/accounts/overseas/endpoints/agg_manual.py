@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas.models import OverseasAggManual
-from app.accounts.overseas.services.aggregate import ANCHORABLE, TOP_ANCHORS
+from app.accounts.overseas.services.aggregate import ANCHORABLE, TOP_ANCHORS, to_17
 from app.db.session import get_db
 
 router = APIRouter()
@@ -34,6 +34,8 @@ class AggManualRow(BaseModel):
     label: str = ""
     v: list[float | None] = Field(default_factory=lambda: [None] * 12)
     anchor_key: str | None = None  # ④ 전체 계정 표에서 이 계정 밑에 놓고 그 소계에 더한다. None이면 맨 아래 · 합산 안 함
+    # 응답 전용 17칸(월 12 + 1Q~4Q + 연간). 분기 · 연간은 적힌 달만 더하고 하나도 없으면 빈칸 — 저장하지 않는다.
+    values: list[float | None] | None = None
 
 
 class AggManualCol(BaseModel):
@@ -110,12 +112,21 @@ def anchored_months(
     return out
 
 
+def _with17(doc: AggManual) -> AggManual:
+    for row in doc.rows:
+        row.values = to_17(list(row.v[:12]), "sum")
+    return doc
+
+
+_NO17 = {"rows": {"__all__": {"values"}}}
+
+
 @router.get("/overseas/agg-manual", response_model=AggManual)
 def get_agg_manual(yyyymm: int, version_type: str, table: str, plan_version_code: str | None = None,
                    db: Session = Depends(get_db)) -> AggManual:
     """그 버전 · 그 집계표의 직접 입력 행 · 열. 없으면 빈 문서."""
     r = _find(db, _key(yyyymm, version_type, plan_version_code, table))
-    return AggManual.model_validate(r.payload) if r else AggManual()
+    return _with17(AggManual.model_validate(r.payload)) if r else AggManual()
 
 
 @router.put("/overseas/agg-manual", response_model=AggManual)
@@ -133,6 +144,6 @@ def put_agg_manual(body: AggManual, yyyymm: int, version_type: str, table: str,
     if r is None:
         r = OverseasAggManual(yyyymm=k[0], version_type=k[1], version_code=k[2], table_key=k[3])
         db.add(r)
-    r.payload = doc.model_dump()
+    r.payload = doc.model_dump(exclude=_NO17)
     db.commit()
-    return doc
+    return _with17(doc)

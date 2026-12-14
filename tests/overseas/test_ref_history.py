@@ -110,7 +110,11 @@ def test_hr_versions_ignore_month(db, basis):
 
 
 # ---------- CP 계약 ----------
-def test_cp_sheet_is_read_only_in_past_months(db, basis):
+def test_cp_sheet_is_read_only_in_past_months(db, basis, monkeypatch):
+    # 운영 모드 규칙이다 — 개발 모드(APP_MODE=dev)는 지난 달도 고칠 수 있다(test_cp_sheet의 dev 테스트).
+    from app.shared.core.config import settings
+
+    monkeypatch.setattr(settings, "app_mode", "prod")
     basis(202609)
     save_cp_sheet(body=_sheet(100), db=db)
     save_cp_sheet(body=_sheet(200), db=db)  # 같은 달은 덮는다

@@ -113,3 +113,28 @@ def test_분기_연간_열이_없는_빈_시트는_월_칸만_빈칸이다():
 def test_열_목록을_모르면_분기_연간_칸을_빈칸으로_세지_않는다():
     """저장된 값으로 하는 재검사는 분기·연간 열이 파일에 있었는지 모른다."""
     assert of(detect({"sal": [None] * 12}, cols=None, periods={}), "missing_cell")[0]["months"] == list(range(1, 13))
+
+
+def test_양식에서_뺀_분기_연간_열은_없어도_열_누락이_아니다():
+    """[업로드 양식 관리]에서 1Q~4Q · 연간을 뺀 달 — 파일에 그 열이 없는 게 양식대로다. 빈칸으로도 세지 않는다."""
+    months = {f"m{m}" for m in range(1, 13)}
+    f = anomaly.detect(
+        vals=FULL, base_vals=None, sums=None, reasons=None, rules=anomaly.merged_rules([], None),
+        group_calc=GROUP_CALC, label_of=category_label, leaves_of=resolve_leaves,
+        cols=sorted(months), want_cols=months,
+    )
+    assert of(f, "missing_column") == [] and of(f, "missing_cell") == []
+
+
+def test_form_period_cols_follows_template(db):
+    """양식에서 연간을 빼면 그 달부터 기대하는 기간 열에서 y가 빠진다."""
+    from app.accounts.overseas.endpoints.form_cols import delete_form_col, list_form_cols
+    from app.accounts.overseas.services.anomaly_rules import form_period_cols
+    from app.accounts.overseas.services.labs import edit_month
+
+    ym = edit_month(db)
+    assert {"q1", "y"} <= form_period_cols(db, ym)
+    y = next(c for c in list_form_cols(db=db) if c.fixed_key == "y")
+    delete_form_col(y.id, db=db)
+    got = form_period_cols(db, ym)
+    assert "y" not in got and "q1" in got and "m12" in got

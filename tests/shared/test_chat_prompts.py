@@ -82,6 +82,8 @@ NOT_ON_ANY_SCREEN = {
     "upsert_cost_entry",  # 원본을 바로 고친다 — 금액은 시나리오 [수정] 칸으로만 바꾼다(_screen_write_hint)
     "update_version_status",  # 버전 완료는 계정 확정을 따라 저절로 된다 — 화면에 버튼이 없다
     "update_account",  # 홈 대시보드의 계정 상태 — 챗봇이 가리는 화면이 아니다
+    # 원시 추가 열 칸 값 — 비용 표는 올라온 대로만 그린다(열을 새로 만들 수 있는 도구라 어느 화면에도 주지 않는다)
+    "upsert_cost_extra",
 }
 
 
@@ -112,7 +114,7 @@ def test_every_tool_is_on_a_screen_or_excluded_on_purpose():
     """새 도구를 만들고 화면에 붙이는 걸 잊으면, 화면을 아는 요청에서는 그 도구를 못 쓴다."""
     from app.shared.core.chat_prompts import COMMON_TOOLS
 
-    listed = set(COMMON_TOOLS) | set(overseas.EVERY_SCREEN_TOOLS)
+    listed = set(COMMON_TOOLS) | set(overseas.EVERY_SCREEN_TOOLS) | set(overseas.FORM_ADMIN_TOOLS)
     for screen in _all_screens():
         listed |= set(screen.tools)
     assert _mcp_names() - listed == NOT_ON_ANY_SCREEN
@@ -149,3 +151,56 @@ def test_off_screen_call_is_refused():
     assert _off_screen_hint("update_cp_contract_amount", {**OV, "step": "취합"}) is not None
     assert _off_screen_hint("stage_scenario_edit", {**OV, "step": "취합"}) is None
     assert _off_screen_hint("update_cp_contract_amount", {"key": "overseas"}) is None
+
+
+def test_form_admin_hides_per_lab_extra_tools():
+    """[업로드 양식 관리] 창이 열려 있으면 한 연구소 추가 행 · 열 도구를 빼고 양식 도구만 남긴다."""
+    from app.shared.core.chat_prompts import screen_tools
+
+    base = {"key": "overseas", "step": "취합", "lab_pk": "SARC:CPU"}
+    tools = screen_tools({**base, "form_admin": "[업로드 양식 관리] 창 열림"})
+    assert "upsert_cost_extra" not in tools and "upsert_extra_row" not in tools
+    assert overseas.FORM_ADMIN_TOOLS <= tools
+
+
+def test_form_tools_only_in_form_admin_and_no_cost_table_adds():
+    """양식은 양식 창에서만 고친다 — 창이 닫혀 있으면 양식을 고치는 도구를 주지 않는다. 비용 표는 올라온 대로만
+    그려서 취합 화면에서는 추가 행 · 열을 새로 만드는 도구도 없다(올라온 것을 지우는 도구 · 조회 도구는 남는다)."""
+    from app.shared.core.chat_prompts import screen_tools
+    from app.shared.endpoints.chat import _off_screen_hint
+
+    base = {"key": "overseas", "step": "취합", "lab_pk": "SARC:CPU"}
+    collect = screen_tools(base)
+    assert not (collect & overseas.FORM_ADMIN_TOOLS)
+    assert not ({"upsert_extra_row", "upsert_extra_col", "upsert_cost_extra"} & collect)
+    assert {"list_form_cols", "delete_extra_row", "delete_extra_col"} <= collect
+    hint = _off_screen_hint("upsert_form_col", base)
+    assert hint and "[업로드 양식 관리] 창" in hint
+
+
+def test_form_admin_title_and_hint():
+    """[업로드 양식 관리] 창이 열리면 화면 이름에 창까지 적고, 뺀 추가 행 도구를 부르면 다른 화면이 아니라 양식 도구로 돌린다."""
+    from app.shared.endpoints.chat import _off_screen_hint
+
+    base = {"key": "overseas", "step": "취합", "lab_pk": "SARC:CPU"}
+    form = {**base, "form_admin": "[업로드 양식 관리] 창 열림"}
+    assert "이 화면(편성 › 해외연구소 › 취합 › 업로드 양식 관리)" in build_system_prompt(form)
+    assert "업로드 양식 관리)" not in build_system_prompt(base)
+    hint = _off_screen_hint("upsert_extra_row", form)
+    assert "save_overseas_category" in hint and "화면으로 가라고 안내하지 말고" in hint
+    assert "그 화면으로 가서" in _off_screen_hint("get_labor_ratio", form)
+
+
+def test_raw_extra_add_is_blocked_but_derived_passes(db):
+    """집계 화면에도 upsert_extra_row · upsert_extra_col이 있다(계산 행 · 열). 원시로 부르면 비용 표에 행 · 열이
+    새로 생기므로 막고, 계산 행 · 열은 그대로 통과시킨다."""
+    from app.shared.endpoints.chat import _raw_extra_add_hint
+
+    ctx = {"key": "overseas", "step": "집계"}
+    raw = {"lab_pk": "SARC:CPU", "version_type": "forecast", "yyyymm": 202611, "row_key": "__no_such_row__", "label": "새 행"}
+    assert "새로 만들 수 없다" in _raw_extra_add_hint("upsert_extra_row", raw, ctx, db)
+    assert "새로 만들 수 없다" in _raw_extra_add_hint("upsert_extra_col", {**raw, "label": "새 열"}, ctx, db)
+    assert "새로 만들 수 없다" in _raw_extra_add_hint("upsert_cost_extra", {**raw, "label": "__no_such_col__"}, ctx, db)
+    assert _raw_extra_add_hint("upsert_extra_row", {**raw, "is_derived": True}, ctx, db) is None
+    assert _raw_extra_add_hint("upsert_extra_col", {**raw, "is_derived": True}, ctx, db) is None
+    assert _raw_extra_add_hint("delete_extra_row", raw, ctx, db) is None

@@ -25,7 +25,7 @@ const CORE_JS = path.join(REPO, "frontend-html/shared/core.js");
 // 조용히 넘어가면 안 된다).
 const CORE_EXPORTS = [
   "num", "ovL", "ovLcOf", "ovPks", "OV_LABS", "OV_EL", "OV_ELK", "OVQ",
-  "ovPartEl", "ov17", "ovPct17",
+  "ov17",
 ];
 
 // core.js를 실행시키기 위한 가짜 브라우저. 무슨 속성을 읽어도 "호출해도 되고 또 아무 속성이나
@@ -67,25 +67,9 @@ function loadCore(labs) {
   return vm.runInContext(src + epilogue, vm.createContext(browserStub()), { filename: CORE_JS });
 }
 
-const mon12 = (a) => Array.from({ length: 12 }, (_x, j) => (a && a[j] !== undefined ? a[j] : null));
-
-// ovPartEl 결과를 묶어 "캐시"(el + rate) 모양으로 만든다. core.js의 ovPartEl은
-// (pd, extra) 2인자지만 extra가 없으면 무시하므로 1인자로 부를 수 있다.
-const buildCache = (impl, d, rate) => ({
-  el: Object.fromEntries(Object.entries(d).map(([pk, pd]) => [pk, impl.ovPartEl(pd)])),
-  rate,
-});
-
 // ---------- 대조 케이스 ----------
 // 각 케이스는 고정 입력을 받아 {core}를 돌려준다. 파이썬 쪽에서 백엔드 결과와 비교한다.
 const CASES = {
-  // ovPartEl: 연구소가 올린 리프 값 → 손익계산서 계층 소계(labor = sal+bonus+welf 등)를 채운 맵.
-  // 백엔드는 같은 일을 cost_groups.GROUP_CALC / resolve_leaves로 한다.
-  part_el({ pd, keys }, core) {
-    const pick = (el) => Object.fromEntries(keys.map((k) => [k, mon12(el[k])]));
-    return { core: pick(core.ovPartEl(pd)) };
-  },
-
   // ov17: 12개월 → 17칸(월 12 + 분기 4 + 연간). 백엔드 to_17과 짝이다.
   // 미등록(null)과 0을 가르는 규칙이 셋(sum·avg·avgnz) 다 달라서 모드별로 비교한다.
   to17({ months, how }, core) {

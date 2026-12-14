@@ -4,7 +4,7 @@
 """
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.accounts.overseas import cost_groups
@@ -14,6 +14,7 @@ from app.accounts.overseas.cost_groups import (
     category_label,
     resolve_leaves,
 )
+from app.accounts.overseas.models import OverseasFormCol
 from app.shared.core import anomaly
 from app.shared.core.periods import ym_month, ym_year
 from app.shared.models.generic import AnomalyRule, AnomalyRuleLog
@@ -56,7 +57,9 @@ def rule_out(key: str, r: dict, category_key: str = "", col_key: str = "") -> An
     fmt = {
         "pct": f"{r['pct']:g}" if r.get("pct") is not None else "",
         # 기준값은 $로 저장하고 사람에게는 K$로 보여준다.
-        "amount": f"${r['amount'] / 1000:,.1f}K".replace(".0K", "K") if r.get("amount") is not None else "",
+        "amount": "" if r.get("amount") is None
+        else f"{r['amount']:g}명" if key in anomaly.COUNT_RULES
+        else f"${r['amount'] / 1000:,.1f}K".replace(".0K", "K"),
         "ratio": f"{r['ratio']:g}" if r.get("ratio") is not None else "",
     }
     base = not (category_key or col_key)
@@ -65,7 +68,7 @@ def rule_out(key: str, r: dict, category_key: str = "", col_key: str = "") -> An
         id=r.get("id"), rule_key=key, label=r["label"], category_key=category_key, col_key=col_key,
         target=target_label(category_key, col_key), sheet=r.get("sheet", ""),
         enabled=r["enabled"], pct=r.get("pct"), amount=r.get("amount"),
-        ratio=r.get("ratio"), desc=r["desc"].format(**fmt),
+        ratio=r.get("ratio"), amount_unit="명" if key in anomaly.COUNT_RULES else "$", desc=r["desc"].format(**fmt),
         row_kind=row_kind if base else "",
         col_opts=[[c, anomaly.COL_LABELS[c]] for c in cols] if base else [],
     )
@@ -408,6 +411,22 @@ def base_outs_rows(
     ], ""
 
 
+def form_period_cols(db: Session, yyyymm: int | None) -> set[str] | None:
+    """그 달 비용 시트 양식의 기간 열 키 — 월 12개는 늘 있고, 1Q · 2Q · 3Q · 4Q · 연간은 [업로드 양식 관리]에서 뺐으면 없다.
+    달을 모르면 None(양식 전부로 본다)."""
+    if not yyyymm:
+        return None
+    ym = int(str(yyyymm)[:6])
+    keys = set(db.scalars(
+        select(OverseasFormCol.fixed_key).where(
+            OverseasFormCol.sheet == "cost", OverseasFormCol.fixed_key.in_(("q1", "q2", "q3", "q4", "y")),
+            OverseasFormCol.from_yyyymm <= ym,
+            or_(OverseasFormCol.to_yyyymm.is_(None), OverseasFormCol.to_yyyymm > ym),
+        )
+    ))
+    return {f"m{m}" for m in range(1, 13)} | keys
+
+
 def scan(db: Session, body: AnomalyScanIn) -> AnomalyScanResult:
     """업로드 값(또는 이미 저장된 값)을 기준에 걸어 본다. 반영을 막지 않고 목록만 돌려준다.
 
@@ -480,6 +499,7 @@ def scan(db: Session, body: AnomalyScanIn) -> AnomalyScanResult:
         analysis_bases=abases,
         basis_month=None if off else body.basis_month,
         cols=body.cols,
+        want_cols=form_period_cols(db, body.yyyymm),
         count_keys=COUNT_KEYS,
         cost_vals=body.cost_vals,
         outs_file_total=body.outs_total.model_dump() if body.outs_total else None,

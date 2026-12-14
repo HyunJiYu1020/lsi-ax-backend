@@ -429,3 +429,41 @@ def test_sim_reads_each_side_scenario(db, lab_pk):
     assert sv[lab_pk]["sal"][1] == 930.0
     assert fin[lab_pk]["sal"][1] == 900.0  # 최종은 원본
     assert SCENARIO_PICK not in db.info
+
+
+def test_vendor_variance_follows_the_prev_scenario_pick(db, lab_pk):
+    """증감분석 외주용역비 탭도 '전실행 시나리오'를 따른다 — 개발비 표와 같은 전실행과 비교해야 두 탭 숫자가 맞는다."""
+    from sqlalchemy import update
+
+    from app.accounts.overseas.endpoints.scenario_pick import prev_scenario_pick
+    from app.accounts.overseas.models import OverseasLab, OverseasVendorRow, OverseasVendorRowDetail
+    from app.accounts.overseas.schemas import VendorRow
+    from app.accounts.overseas.services.vendor import replace_vendor_rows, vendor_month_rows
+    from app.db.session import SCENARIO_PICK
+
+    from app.accounts.overseas.endpoints.collect import router
+
+    route = next(r for r in router.routes if getattr(r, "path", "").endswith("/overseas/vendor-variance"))
+    assert any(d.call is prev_scenario_pick for d in route.dependant.dependencies)
+
+    code = db.scalar(select(OverseasLab.lab_code).where(OverseasLab.pk == lab_pk))
+    bulk_upsert_cost_entries(db, [(lab_pk, "actual", "sal", YM, [800.0] * 12)])
+    replace_vendor_rows(db, 2031, [VendorRow(lab_code=code, version_type="actual", yyyymm=YM, row_no=1,
+                                             project="P", m=[100.0] * 12)], {code})
+    db.flush()
+    a1 = scenarios.create_scenario(db, YM, "actual", "실적 v1").scenario_code
+    # 테이블 열로 고른다 — ORM 엔티티로 고르면 세션 규칙(원본만)이 붙어 시나리오 줄이 안 잡힌다.
+    vt = OverseasVendorRow.__table__.c
+    sv_ids = select(vt.id).where(vt.scenario_code == a1, vt.yyyymm == YM)
+    db.execute(update(OverseasVendorRowDetail).where(OverseasVendorRowDetail.vendor_row_id.in_(sv_ids)).values(amount=40))
+    db.flush()
+
+    def jan():
+        return vendor_month_rows(db, "actual", YM, 2031, code)[code][0][1][0]
+
+    assert jan() == 100.0  # 최종(원본)
+    try:
+        prev_scenario_pick(yyyymm=YM + 1, version_type="forecast", base_version="prev", prev_sc=a1, db=db)
+        assert jan() == 40.0  # 고른 전실행 시나리오
+    finally:
+        db.info.pop(SCENARIO_PICK, None)

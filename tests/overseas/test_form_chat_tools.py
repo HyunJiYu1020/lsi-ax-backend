@@ -85,3 +85,15 @@ def test_approval_text_says_uploaded_values_stay():
     assert "올린 값은 남" in _default_write_note("set_overseas_sheet", {"sheet": "variance", "is_active": False})
     assert "이미 올린 값" in _default_write_note("delete_form_col", {"label": "사용률"})
     assert "SARC:TEST" in _default_write_note("delete_lab_part", {"pk": "SARC:TEST"})
+
+
+def test_form_col_position_by_any_column(call):
+    """'1분기 다음에' · '연간 앞에' · '12월 뒤에'처럼 자리를 줘도 그 자리에 들어간다. A열 ~ 12월 사이에는 못 넣는다."""
+    got = [c["fixed_key"] or c["label"] for c in call("upsert_form_col", label="챗자리가", after_label="1분기")]
+    assert got[got.index("q1") + 1] == "챗자리가"
+    got = [c["fixed_key"] or c["label"] for c in call("upsert_form_col", label="챗자리나", before_label="연간")]
+    assert got[got.index("y") - 1] == "챗자리나"
+    got = [c["fixed_key"] or c["label"] for c in call("upsert_form_col", label="챗자리다", after_label="12월")]
+    assert got[0] == "챗자리다"
+    with pytest.raises(ValueError):
+        call("upsert_form_col", label="챗자리라", before_label="월")

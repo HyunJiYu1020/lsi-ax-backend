@@ -125,22 +125,6 @@ def test_leaf_set_is_frozen():
     assert not (set(LEAVES) & set(GROUP_CALC))
 
 
-def test_group_rollup_matches_backend():
-    """ovPartEl(core.js) = resolve_leaves 합(백엔드).
-
-    집계 행(개발비(A) 등)은 저장된 값이 아니라 리프 여러 개를 더한 값이고, 그 "어느 리프를 더하는가"가
-    프런트는 OV_EL의 calc 필드, 백엔드는 cost_groups.GROUP_CALC에 따로 적혀 있다. 한쪽에만 리프를
-    추가하면 같은 행의 숫자가 갈린다."""
-    keys = sorted(GROUP_CALC) + ["hc", "B", "misc"]
-    js = run_js("part_el", {"pd": flat(PD_USD), "keys": keys})
-
-    for k in keys:
-        leaves = resolve_leaves(k)
-        for j in MONTHS:
-            backend = sum(PD_USD.get(leaf, [0] * 12)[j] for leaf in leaves)
-            assert z(js["core"][k][j]) == pytest.approx(backend), f"core.js ≠ 백엔드: {k}[{j}]"
-
-
 def test_group_definitions_cover_the_same_keys():
     """GROUP_CALC(백엔드)와 OV_EL의 calc(프런트)가 같은 집계 행을 같은 하위로 정의하는지.
 
@@ -287,23 +271,6 @@ def test_the_frontend_ships_no_reference_data():
             f"core.js의 OV_EL에 비용계정 '{code}'이 다시 적혔다 — 계정 정의의 원본은 "
             f"공통코드(OVERSEAS_CATEGORY)이고 ovCatsApply가 채운다"
         )
-
-
-def test_blank_cell_handling_now_matches_the_backend():
-    """미등록 칸(빈칸) 처리가 두 구현에서 같다 — "하위가 전부 미등록인 소계"는 양쪽 모두 빈칸이다.
-
-    업로드 양식은 연구소가 **0으로 보고한 달**과 **아직 안 낸 달**을 구분한다(ovParse가 빈칸을
-    null로 읽고 서버도 그 달을 저장하지 않는다). 화면 표도 0은 "0", 미등록은 "–"로 그려야 하므로
-    프런트 계산이 null을 0으로 바꾸지 않고 들고 간다.
-
-    금액은 양쪽 모두 "있는 값만 더한다"라 달라지지 않는다 — 달라지는 건 전부 미등록인 칸의 표기뿐이다.
-    (위 금액 대조가 z()로 null을 0으로 맞추는 건 그대로 둔다 — 비교에서는 둘이 같은 뜻이다.)"""
-    # 인건비 리프(sal·bonus·welf)를 하나도 안 보낸 입력 → labor는 "전부 미등록"인 소계가 된다.
-    js = run_js("part_el", {"pd": {"misc": [5] * 12}, "keys": ["labor", "misc"]})
-
-    assert js["core"]["labor"] == [None] * 12, "프런트가 전부 미등록인 소계를 0으로 채웠다"
-    assert js["core"]["misc"] == [5] * 12, "값이 있는 칸은 그대로다"
-    assert to_17([None] * 12, "sum") == [None] * 17, "백엔드도 전부 미등록이면 빈칸을 유지한다"
 
 
 # ---------- ⑤ 17열 집계 (월 12 + 분기 4 + 연간) ----------

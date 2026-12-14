@@ -44,6 +44,7 @@ from app.accounts.overseas.schemas import (
 )
 from app.accounts.overseas.services.cp import contract_years_at, effective_set_at, replace_cp_rows
 from app.accounts.overseas.services.labs import current_basis_yyyymm, to_yyyymm, ym_label
+from app.shared.core.config import settings
 
 CalcMode = Literal["check", "upload", "edit"]
 
@@ -343,7 +344,8 @@ def _file_order(rows: list[OverseasCpRow]) -> list[OverseasCpRow]:
 def read_sheet(db: Session, year: int, as_of: int | None = None) -> CpSheetOut:
     """그 달(as_of, YYYYMM)에 저장돼 있던 표 3개 — 그 달 이하 가장 최근 세트. 안 주면 지금 편성 기준월.
 
-    지금 편성 기준월이 아니면 read_only다 — 지난 달을 고치면 보고한 분기 정산액이 소급해서 바뀐다."""
+    지금 편성 기준월이 아니면 read_only다 — 지난 달을 고치면 보고한 분기 정산액이 소급해서 바뀐다.
+    개발 모드(APP_MODE=dev)에서는 어느 달이든 고칠 수 있다(그 달 시점 세트로 저장된다)."""
     year_key = f"{int(year):04d}"
     cur = current_basis_yyyymm(db)
     ym = to_yyyymm(as_of) or cur
@@ -374,9 +376,11 @@ def read_sheet(db: Session, year: int, as_of: int | None = None) -> CpSheetOut:
     this_year = f"{ym // 100:04d}"
     out.years = sorted({this_year, *(y for y in contract_years_at(db, ym) if y >= this_year)})
     out.current_yyyymm = cur
-    out.read_only = ym != cur
+    out.read_only = ym != cur and settings.app_mode != "dev"
     if out.read_only:
         out.note += f" 조회 전용 — 업로드 · 수정은 지금 편성 기준월({ym_label(cur)})에서만 된다."
+    elif ym != cur:
+        out.note += f" 개발 모드 — 저장하면 {ym_label(ym)} 시점 계약으로 들어간다."
     return out
 
 

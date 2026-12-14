@@ -79,7 +79,7 @@ class DraftInputs:
     non_labor_outside: float
     hc_base: float
     hc_cur: float
-    #: 인건비 환차外를 인원 효과·단가 효과로 가를 수 있는지. 경영계획 대비처럼 환율 기준이 없으면
+    #: 인건비 환차外를 인원 효과·단가 효과로 가를 수 있는지. 분해할 수 없으면
     #: False이고, 그때는 표의 분해 줄도 비어 있다(services/labor_split.py).
     splittable: bool
     hc_effect: float
@@ -144,7 +144,7 @@ def _labor_line(inp: DraftInputs) -> str:
         f"인원 {inp.hc_base:.1f}→{inp.hc_cur:.1f}명({hc_text})"
     )
     if not inp.splittable:
-        # 표의 인건비 분해 줄이 비어 있는 경우다(경영계획 대비 등). 문장도 분해를 말하지 않는다 —
+        # 표의 인건비 분해 줄이 비어 있는 경우다. 문장도 분해를 말하지 않는다 —
         # 분해한 척하는 숫자를 적는 것보다 인원 변동까지만 적는 쪽이 맞다.
         return head + " · 환율 기준이 없어 인원 · 단가 분해 불가"
     if inp.per_head_base <= 0:

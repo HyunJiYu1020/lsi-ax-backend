@@ -136,7 +136,18 @@ COMMON_TOOLS: tuple[str, ...] = (
     "list_guidelines",
     "upsert_guideline",
     "delete_guideline",
+    "load_skill",
 )
+
+
+def screen_id(context: dict[str, Any]) -> str | None:
+    """지금 화면의 이름 — 해외연구소는 화면 이름('취합' · '집계' …), 그 밖은 화면 키('ref:fx' …). 가릴 수 없으면 None.
+
+    스킬이 어느 화면에 보일지 적을 때 쓰는 값이다(skills.py의 screens)."""
+    key = context.get("key")
+    if key == "overseas":
+        return overseas.screen_of(context)
+    return key if key in SCREENS else None
 
 
 def screen_tools(context: dict[str, Any]) -> frozenset[str] | None:
@@ -146,7 +157,10 @@ def screen_tools(context: dict[str, Any]) -> frozenset[str] | None:
         name = overseas.screen_of(context)
         if name is None:
             return None
-        return frozenset(COMMON_TOOLS + overseas.EVERY_SCREEN_TOOLS + overseas.SCREENS[name].tools)
+        tools = frozenset(COMMON_TOOLS + overseas.EVERY_SCREEN_TOOLS + overseas.SCREENS[name].tools)
+        if context.get("form_admin"):
+            tools = (tools - overseas.FORM_ADMIN_HIDDEN_TOOLS) | overseas.FORM_ADMIN_TOOLS
+        return tools
     screen = SCREENS.get(key)
     if screen is None:
         return None
@@ -190,29 +204,35 @@ def _screen_parts(context: dict[str, Any]) -> tuple[Screen | None, str, str, str
 _TOOL_ONLY_KEYS = frozenset({"upload_preview", "upload_action"})
 
 
-def build_system_prompt(context: dict[str, Any], guidelines: str = "") -> str:
+def build_system_prompt(context: dict[str, Any], guidelines: str = "", skills: str = "") -> str:
     """지금 보고 있는 화면 정보 + 그 화면이 하는 일 + 공통 규칙 + 그 화면의 규칙 + 담당자가 등록한
     업무 지침을 합쳐 시스템 프롬프트를 만든다.
 
-    guidelines는 guidelines_text()가 만든 블록이다. 이 함수는 DB를 모르는 순수 조립 함수다."""
+    guidelines는 guidelines_text()가 만든 블록, skills는 skills.prompt_block()이 만든 스킬 목록이다.
+    이 함수는 DB도 스킬 폴더도 모르는 순수 조립 함수다."""
     # version_type·yyyymm_api는 프론트(agChatCtx)가 계산해 보낸다 — 전실행은 "기준월-1"이라
     # 연도가 넘어갈 수 있어 서버가 context만 보고는 못 구한다.
     ctx_lines = "\n".join(
         f"- {k}: {v}" for k, v in context.items() if v not in (None, "") and k not in _TOOL_ONLY_KEYS
     )
     screen, rules_title, rules, write_rules = _screen_parts(context)
+    title = screen.title if screen else ""
+    # [업로드 양식 관리]는 취합 화면에서 여는 창이다 — 창이 열려 있으면 화면 이름도 창까지 적는다.
+    if screen is not None and context.get("form_admin") and screen is overseas.SCREENS["취합"]:
+        title += " › 업로드 양식 관리"
     return (
         "너는 S.LSI 예산관리 플랫폼의 데이터 비서다. 숫자나 사실을 지어내지 말고, "
         "반드시 제공된 도구로 조회한 값만 근거로 답해라. 모르면 모른다고 답해라.\n\n"
         f"사용자가 지금 보고 있는 화면:\n{ctx_lines or '(알 수 없음)'}\n\n"
         # 화면 설명을 규칙보다 앞에 두는 이유: 규칙 문장들이 "이 화면에서는"을 전제로 읽혀야 한다.
-        + (f"이 화면({screen.title})이 하는 일:\n{screen.about}\n" + _screen_guide(screen) if screen else "")
+        + (f"이 화면({title})이 하는 일:\n{screen.about}\n" + _screen_guide(screen) if screen else "")
         + "모든 계정에 적용되는 규칙(중요, 반드시 지켜라):\n"
         + COMMON_RULES
         + ("\n" + rules_title + rules if rules else "")
         + "\n"
         + COMMON_WRITE_RULES
         + ("\n" + write_rules if write_rules else "")
+        + ("\n\n" + skills if skills else "")
         # 지침을 맨 뒤에 둬야 불변 규칙을 덮어쓰지 않고 표현을 다듬는 것으로 읽힌다.
         + ("\n" + GUIDELINE_RULES.format(lines=guidelines) if guidelines else "")
     )

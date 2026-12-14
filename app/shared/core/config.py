@@ -13,11 +13,20 @@ class Settings(BaseSettings):
     app_mode: Literal["dev", "prod"] = "prod"
     database_url: str = "postgresql+psycopg://slsi:slsi@localhost:5432/slsi"
     cors_origins: list[str] = ["http://localhost:5173"]
-    # 모델 키 · 모델 이름은 app/shared/core/llm_client.py가 .env에서 직접 읽는다.
+    # 사내 모델 서버. 주소가 있으면 app/shared/core/llm_client.py가 챗봇 · 번역 모두 이 서버로 보낸다.
     ds_api_base_url: str = ""
     ds_credential_key: str = ""
     ds_user_id: str = ""
     ds_system_name: str = ""
-    ds_model: str = "Gemma4-ß261026"
+    ds_model: str = "Gemma4-261026"
+    # 가공용 코드 실행(app/shared/core/sandbox.py). off면 실행하지 않는다 — 격리 수단을 고른 서버에서만 켠다.
+    # seatbelt: macOS 개발용 · container: docker/podman(운영용, sandbox_image 필요).
+    sandbox_backend: Literal["off", "seatbelt", "container"] = "off"
+    # seatbelt에서 쓸 인터프리터(가공용 라이브러리를 깐 가상환경의 bin/python). 비우면 표준 라이브러리만 쓴다.
+    sandbox_python: str = ""
+    sandbox_runtime: str = "docker"
+    sandbox_image: str = ""
+    # 스킬 폴더(app/shared/core/skills.py). 상대 경로는 backend/ 기준이다.
+    skills_dir: str = "skills"
 
 settings = Settings()
