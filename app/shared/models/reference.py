@@ -67,30 +67,26 @@ class RefCostElement(Base):
         CheckConstraint("code <> ''", name="ck_mst_cost_elements_code_not_empty"),
         Index("ix_mst_cost_elements_year_code", "year", "code"),
         {
-            "comment": "기준정보 › 비용계정(Cost Elem.) 연 단위 마스터. 표 순서가 키라 연도 전체를 "
-            "교체해서 쓴다 — 같은 Cost Elem.이 구분만 달리 두 줄 있을 수 있다."
+            "comment": "ERP 비용계정: 연도별 ERP 비용계정(Cost Elem.) 목록"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    year: Mapped[int] = mapped_column(SmallInteger, comment="이 계정 체계를 쓰는 회계연도")
-    sort_order: Mapped[int] = mapped_column(SmallInteger, comment="그 연도 표 안의 행 순서(0부터). code가 아니라 이 값이 키다")
-    gb: Mapped[str] = mapped_column(String(20), default="", comment='구분("감가상각비" · "위탁용역비" · "생소비" …). 어느 계정 화면이 쓰는 계정인지 알려주는 꼬리표')
-    code: Mapped[str] = mapped_column(String(20), comment='Cost Elem.(ERP 비용계정 코드, "53450300"). 모든 계정 화면이 이 값으로 계정명을 찾는다')
-    a1: Mapped[str] = mapped_column(String(40), default="", comment='계정(1) — 최상위 분류("03 경비")')
-    a2: Mapped[str] = mapped_column(String(40), default="", comment='계정(2)("05 자산성경비")')
-    a3: Mapped[str] = mapped_column(String(40), default="", comment='계정(3)("21 감가상각비")')
-    a4: Mapped[str] = mapped_column(String(40), default="", comment='계정(4)("36 감가상각비")')
-    name: Mapped[str] = mapped_column(String(100), comment='계정(5) = 계정명("감가상각비-기계장치"). 표·엑셀에 찍히는 이름')
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    year: Mapped[int] = mapped_column(SmallInteger, comment="회계연도")
+    sort_order: Mapped[int] = mapped_column(SmallInteger, comment="표시 순서: 연도 내 줄 구분값. 같은 코드 중복 가능")
+    gb: Mapped[str] = mapped_column(String(20), default="", comment="구분 (예: 감가상각비)")
+    code: Mapped[str] = mapped_column(String(20), comment="ERP 계정코드: Cost Elem. (예: 53450300)")
+    a1: Mapped[str] = mapped_column(String(40), default="", comment="계정 1단계: 가장 큰 분류 (예: 03 경비)")
+    a2: Mapped[str] = mapped_column(String(40), default="", comment="계정 2단계 (예: 05 자산성경비)")
+    a3: Mapped[str] = mapped_column(String(40), default="", comment="계정 3단계 (예: 21 감가상각비)")
+    a4: Mapped[str] = mapped_column(String(40), default="", comment="계정 4단계 (예: 36 감가상각비)")
+    name: Mapped[str] = mapped_column(String(100), comment="ERP 계정명: 계정 5단계 (예: 감가상각비-기계장치)")
     account_key: Mapped[str] = mapped_column(
         String(32), default="", index=True,
-        comment="**대상계정** — 이 ERP 코드가 들어가는 편성 계정(accounts.key). 양식의 그 열이다. "
-        "빈 문자열이면 미지정이고 오류가 아니다(담당자가 기준정보 화면에서 채운다) — FK를 걸지 "
-        "않는 이유가 그 빈 문자열이다(close_vouchers.account_key와 같은 모양). 같은 code가 두 줄 "
-        "있을 수 있으므로 (year, code)로 조회할 때 두 줄의 account_key가 다르면 모순이다 — 쓰기 쪽에서 막는다",
+        comment="비용계정: ERP 계정코드가 속한 비용계정. 빈칸은 미지정",
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -114,30 +110,28 @@ class RefCostElementSnapshot(Base):
         CheckConstraint(_CK_VERSION_TYPE, name="ck_mst_cost_element_snapshots_version_type"),
         CheckConstraint(_CK_SEQ, name="ck_mst_cost_element_snapshots_seq"),
         {
-            "comment": "버전(연·종류·월/P번호)을 처음 열 때 복사한 비용계정 사본. 연도표를 나중에 "
-            "고쳐도 지난 버전 계정명이 소급해 바뀌지 않게 한다."
+            "comment": "버전별 비용계정 사본: 버전 생성 시점의 ERP 비용계정 사본. 원본 변경의 영향 없음"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
-    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호(P01 → 1)")
-    source_year: Mapped[int] = mapped_column(SmallInteger, comment="이 사본을 떠 온 연도표의 연도(그 연도 표가 없으면 그 이하 가장 최근 연도)")
-    sort_order: Mapped[int] = mapped_column(SmallInteger, comment="사본 안의 행 순서(원본 연도표 순서 그대로)")
-    gb: Mapped[str] = mapped_column(String(20), default="", comment="복사 시점의 구분")
-    code: Mapped[str] = mapped_column(String(20), comment="복사 시점의 Cost Elem.")
-    a1: Mapped[str] = mapped_column(String(40), default="", comment="복사 시점의 계정(1)")
-    a2: Mapped[str] = mapped_column(String(40), default="", comment="복사 시점의 계정(2)")
-    a3: Mapped[str] = mapped_column(String(40), default="", comment="복사 시점의 계정(3)")
-    a4: Mapped[str] = mapped_column(String(40), default="", comment="복사 시점의 계정(4)")
-    name: Mapped[str] = mapped_column(String(100), comment="복사 시점의 계정(5) = 계정명")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전 연도")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적, plan = 경영계획")
+    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="버전 번호: 속보·실적은 월(1~12), 경영계획은 차수 번호(P01 = 1)")
+    source_year: Mapped[int] = mapped_column(SmallInteger, comment="복사한 연도: 사본의 원본 연도")
+    sort_order: Mapped[int] = mapped_column(SmallInteger, comment="표시 순서")
+    gb: Mapped[str] = mapped_column(String(20), default="", comment="구분 (예: 감가상각비)")
+    code: Mapped[str] = mapped_column(String(20), comment="ERP 계정코드: Cost Elem.")
+    a1: Mapped[str] = mapped_column(String(40), default="", comment="계정 1단계: 가장 큰 분류")
+    a2: Mapped[str] = mapped_column(String(40), default="", comment="계정 2단계")
+    a3: Mapped[str] = mapped_column(String(40), default="", comment="계정 3단계")
+    a4: Mapped[str] = mapped_column(String(40), default="", comment="계정 4단계")
+    name: Mapped[str] = mapped_column(String(100), comment="ERP 계정명: 계정 5단계")
     account_key: Mapped[str] = mapped_column(
-        String(32), default="", comment="복사 시점의 대상계정. 계정 체계가 연중에 바뀌면 코드→계정 대응도 "
-        "같이 바뀌므로, 확정된 버전이 그때의 대응을 유지해야 지난달 보고 숫자가 소급해서 흔들리지 않는다",
+        String(32), default="", comment="비용계정: ERP 계정코드가 속한 비용계정. 빈칸은 미지정",
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="사본을 만든 시각(=그 버전을 처음 연 시각)"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
     )
 
 
@@ -157,20 +151,19 @@ class RefAssetClass(Base):
         UniqueConstraint("asset_class", name="uq_mst_asset_classes_key"),
         CheckConstraint("asset_class <> ''", name="ck_mst_asset_classes_class_not_empty"),
         {
-            "comment": "자산 Class → 비용계정(Cost Elem.) 매핑. 감가상각비만 쓴다. 신규 투자는 Asset "
-            "Class가 없어 '신규투자' 한 줄을 약속된 키로 둔다."
+            "comment": "자산 Class: 자산 Class별 ERP 비용계정. 감가상각비 전용"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     asset_class: Mapped[str] = mapped_column(
-        String(20), comment='자산 Class("16110100") 또는 Class가 없는 경우의 약속된 키("신규투자" · "전산기기(HPC)")'
+        String(20), comment="자산 Class (예: 16110100). 코드 없는 자산은 이름 사용 (예: 신규투자)"
     )
-    class_text: Mapped[str] = mapped_column(String(50), default="", comment='자산 Class명("기계장치")')
-    code: Mapped[str] = mapped_column(String(20), comment="이 Class가 쓰는 Cost Elem.(비용계정 코드)")
-    name: Mapped[str] = mapped_column(String(100), default="", comment="그 비용계정의 계정(5) = 계정명(확인용 사본)")
+    class_text: Mapped[str] = mapped_column(String(50), default="", comment="자산 Class명 (예: 기계장치)")
+    code: Mapped[str] = mapped_column(String(20), comment="ERP 계정코드: Cost Elem.")
+    name: Mapped[str] = mapped_column(String(100), default="", comment="ERP 계정명")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -195,36 +188,34 @@ class RefDeptCode(Base):
         CheckConstraint(_CK_SEQ, name="ck_mst_dept_codes_seq"),
         CheckConstraint("state IN ('사용', '폐기')", name="ck_mst_dept_codes_state"),
         {
-            "comment": "기준정보 › 부서코드(Cost Center) — 버전별. 조직 개편이 지난 버전 검증 결과를 "
-            "바꾸지 않도록 버전마다 따로 둔다. 새 버전은 직전 버전을 복사해 시작한다."
+            "comment": "부서코드: 버전별 부서(Cost Center) 목록"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
-    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호")
-    code: Mapped[str] = mapped_column(String(20), comment='Cost Center("C10I3000"). 업로드 편성값의 귀속부서와 맞대는 키')
-    job_category: Mapped[str] = mapped_column(String(20), default="", comment='Job Category("AAA")')
-    name: Mapped[str] = mapped_column(String(60), default="", comment='Name = 부서명("SoC설계그룹")')
-    budget_unit: Mapped[str] = mapped_column(String(20), default="", comment='Budget Unit("C100GEAA")')
-    team_s: Mapped[str] = mapped_column(String(60), default="", comment='팀실 小("SOC개발실"). 신규 투자의 조직 이름과 맞대는 키')
-    team_m: Mapped[str] = mapped_column(String(60), default="", comment="팀실 中")
-    team_l: Mapped[str] = mapped_column(String(60), default="", comment='팀실 大("System LSI사업부")')
-    functional_area: Mapped[str] = mapped_column(String(10), default="", comment='Functional Area("6000"). 집계·분석의 FA 묶음 키')
-    fam3: Mapped[str] = mapped_column(String(30), default="", comment="제품군 FAM3 코드(화면 표에는 없지만 생소비·정률기술료가 쓴다)")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전 연도")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적, plan = 경영계획")
+    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="버전 번호: 속보·실적은 월(1~12), 경영계획은 차수 번호(P01 = 1)")
+    code: Mapped[str] = mapped_column(String(20), comment="부서코드: Cost Center (예: C10I3000)")
+    job_category: Mapped[str] = mapped_column(String(20), default="", comment="직무 구분: Job Category (예: AAA)")
+    name: Mapped[str] = mapped_column(String(60), default="", comment="부서명 (예: SoC설계그룹)")
+    budget_unit: Mapped[str] = mapped_column(String(20), default="", comment="예산 단위: Budget Unit (예: C100GEAA)")
+    team_s: Mapped[str] = mapped_column(String(60), default="", comment="팀실 소 (예: SOC개발실)")
+    team_m: Mapped[str] = mapped_column(String(60), default="", comment="팀실 중")
+    team_l: Mapped[str] = mapped_column(String(60), default="", comment="팀실 대 (예: System LSI사업부)")
+    functional_area: Mapped[str] = mapped_column(String(10), default="", comment="기능 영역: Functional Area (예: 6000)")
+    fam3: Mapped[str] = mapped_column(String(30), default="", comment="제품군 코드: FAM3")
     is_shared: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(),
-        comment="공용 부서코드 여부(NRE 공용 등). True면 전표만 보고 연구소를 가를 수 없어 실적결산 "
-        "2단계가 적요의 CP 표시까지 본다 — 있으면 CP(미청구 NRE), 없으면 해외연구소 실적 제외",
+        comment="공용 부서 여부: true = 공용 부서. 실적결산 시 적요로 구분",
     )
     is_rep: Mapped[bool] = mapped_column(
-        default=False, comment="대표코드 여부. 팀실 小 하나당 하나여야 한다(둘 이상이면 화면이 경고 — DB는 막지 않는다)"
+        default=False, comment="대표 부서 여부: 팀실 소별 1개"
     )
-    state: Mapped[str] = mapped_column(String(4), default="사용", comment="사용 | 폐기. 폐기 코드로 올라온 편성값은 [검증]에서 대체 부서를 지정한다")
-    updated_on: Mapped[str] = mapped_column(String(10), default="", comment='업데이트 일자("2026.01.26") — 인사·조직에서 받은 표의 기준일 그대로')
+    state: Mapped[str] = mapped_column(String(4), default="사용", comment="사용 상태: 사용 또는 폐기")
+    updated_on: Mapped[str] = mapped_column(String(10), default="", comment="기준일: 부서 자료 기준 날짜 (예: 2026.01.26)")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -247,35 +238,34 @@ class RefPlmTask(Base):
         CheckConstraint("task_code <> ''", name="ck_mst_plm_tasks_code_not_empty"),
         Index("ix_mst_plm_tasks_status", "basis_year", "version_type", "version_seq", "status"),
         {
-            "comment": "기준정보 › PLM 과제 — 버전별. status='Drop'인 과제가 위탁용역비 [검증]의 "
-            "Drop 과제 판정에 쓰인다(과제 코드 기준)."
+            "comment": "PLM 과제: 버전별 PLM 과제 목록"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
-    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호")
-    task_code: Mapped[str] = mapped_column(String(40), comment='과제 코드("S5E9965-A01"). 계약의 PLM Code와 맞대는 키')
-    product: Mapped[str] = mapped_column(String(60), default="", comment='제품("APPLICATION PROCESSOR")')
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전 연도")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적, plan = 경영계획")
+    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="버전 번호: 속보·실적은 월(1~12), 경영계획은 차수 번호(P01 = 1)")
+    task_code: Mapped[str] = mapped_column(String(40), comment="과제코드 (예: S5E9965-A01)")
+    product: Mapped[str] = mapped_column(String(60), default="", comment="제품 (예: APPLICATION PROCESSOR)")
     name: Mapped[str] = mapped_column(String(80), default="", comment="과제명")
-    nickname: Mapped[str] = mapped_column(String(40), default="", comment='Nickname("Vanguard")')
+    nickname: Mapped[str] = mapped_column(String(40), default="", comment="별칭 (예: Vanguard)")
     status: Mapped[str] = mapped_column(
-        String(10), default="", comment="상태(Drop | Hold | 정상완료 | 정상진행 | 지연완료 | 지연진행). 'Drop'만 검증에 쓰인다"
+        String(10), default="", comment="과제 상태: Drop, Hold, 정상완료, 정상진행, 지연완료, 지연진행 중 하나"
     )
     plan_start: Mapped[str] = mapped_column(String(10), default="", comment="과제 시작 계획일")
     plan_end: Mapped[str] = mapped_column(String(10), default="", comment="과제 완료 계획일")
-    stage: Mapped[str] = mapped_column(String(10), default="", comment='현재 Stage("PI" · "ES" · "CS")')
-    target_type: Mapped[str] = mapped_column(String(20), default="", comment='대상 유형("SOC" · "SENSOR" · "LSI")')
-    target_subtype: Mapped[str] = mapped_column(String(30), default="", comment='대상 상세 유형("Mobile AP")')
-    stage_start: Mapped[str] = mapped_column(String(10), default="", comment="현재 Stage 시작 계획일")
-    stage_end: Mapped[str] = mapped_column(String(10), default="", comment="현재 Stage 완료 계획일")
-    project_manager: Mapped[str] = mapped_column(String(60), default="", comment="Project Manager")
-    project_leader: Mapped[str] = mapped_column(String(60), default="", comment="Project Leader")
+    stage: Mapped[str] = mapped_column(String(10), default="", comment="현재 단계 (예: PI, ES, CS)")
+    target_type: Mapped[str] = mapped_column(String(20), default="", comment="대상 유형 (예: SOC)")
+    target_subtype: Mapped[str] = mapped_column(String(30), default="", comment="대상 상세 유형 (예: Mobile AP)")
+    stage_start: Mapped[str] = mapped_column(String(10), default="", comment="현재 단계 시작 계획일")
+    stage_end: Mapped[str] = mapped_column(String(10), default="", comment="현재 단계 완료 계획일")
+    project_manager: Mapped[str] = mapped_column(String(60), default="", comment="프로젝트 매니저")
+    project_leader: Mapped[str] = mapped_column(String(60), default="", comment="프로젝트 리더")
     owner: Mapped[str] = mapped_column(String(60), default="", comment="소유자")
-    created_on: Mapped[str] = mapped_column(String(10), default="", comment="PLM에서의 과제 생성일")
+    created_on: Mapped[str] = mapped_column(String(10), default="", comment="과제 생성일: PLM 등록 날짜")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -299,27 +289,26 @@ class RefProduct(Base):
         CheckConstraint(_CK_SEQ, name="ck_mst_products_seq"),
         CheckConstraint("device <> ''", name="ck_mst_products_device_not_empty"),
         {
-            "comment": "기준정보 › 제품정보(SC_FMMS). 제품 → 제품군(fam1~fam4) 매핑을 여러 계정이 "
-            "같이 쓴다. 버전별이고 새 버전은 직전 버전을 복사해 시작한다."
+            "comment": "제품정보: 버전별 제품과 제품군 목록 (SC_FMMS 자료)"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전의 대상 연도")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적) | plan(경영계획)")
-    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="속보·실적이면 월(1~12), 경영계획이면 P 번호")
-    device: Mapped[str] = mapped_column(String(60), comment='제품 코드(SC_FMMS의 device, "SA59955"). 이 표의 키')
-    yyyy: Mapped[str] = mapped_column(String(4), default="", comment="SC_FMMS 파일의 연도 칼럼")
-    sel_code: Mapped[str] = mapped_column(String(20), default="", comment='SC_FMMS 추출 코드("M2609A")')
-    section: Mapped[str] = mapped_column(String(20), default="", comment='구분("FABLSS")')
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    basis_year: Mapped[int] = mapped_column(SmallInteger, comment="버전 연도")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적, plan = 경영계획")
+    version_seq: Mapped[int] = mapped_column(SmallInteger, comment="버전 번호: 속보·실적은 월(1~12), 경영계획은 차수 번호(P01 = 1)")
+    device: Mapped[str] = mapped_column(String(60), comment="제품 코드 (예: SA59955)")
+    yyyy: Mapped[str] = mapped_column(String(4), default="", comment="자료 연도: SC_FMMS 파일의 연도")
+    sel_code: Mapped[str] = mapped_column(String(20), default="", comment="SC_FMMS 추출 코드 (예: M2609A)")
+    section: Mapped[str] = mapped_column(String(20), default="", comment="구분 (예: FABLSS)")
     sale_device: Mapped[str] = mapped_column(String(60), default="", comment="판매 제품 코드")
     gr_device: Mapped[str] = mapped_column(String(60), default="", comment="그룹 제품 코드")
-    fam1_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 FAM1")
-    fam2_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 FAM2")
-    fam3_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 FAM3 — 정률기술료의 NRE 판정·배부 검증이 쓰는 값")
-    fam4_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 FAM4")
+    fam1_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 1: FAM1")
+    fam2_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 2: FAM2")
+    fam3_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 3: FAM3")
+    fam4_code: Mapped[str] = mapped_column(String(30), default="", comment="제품군 4: FAM4")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -356,47 +345,44 @@ class RefChangeLog(Base):
         CheckConstraint("how IN ('screen', 'upload', 'copy', 'seed', 'chat')", name="ck_mst_change_logs_how"),
         Index("ix_mst_change_logs_table_scope", "table_key", "scope", "changed_at"),
         {
-            "comment": "기준정보 변경 이력 헤더(저장 한 번 = 한 행). 바뀐 행 상세는 mst_change_rows. "
-            "변경이 없는 저장은 기록하지 않는다."
+            "comment": "기준정보 변경 이력: 기준정보 저장 건별 변경 기록"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     table_key: Mapped[str] = mapped_column(
-        String(20), comment="바뀐 표: cost_element | asset_class | dept | plm | product | close_dept_rule"
+        String(20), comment="바뀐 기준정보: cost_element = 비용계정, asset_class = 자산 Class, dept = 부서코드, plm = PLM 과제, product = 제품정보"
     )
     scope: Mapped[str] = mapped_column(
         String(24),
         default="",
-        comment='적용 범위. 비용계정은 연도("2026"), 버전별 표는 버전 키("2026-09-forecast"), '
-        "자산 Class·전표 분류 기준은 범위가 없어 빈 문자열",
+        comment="바뀐 범위: 연도 또는 버전 (예: 2026, 2026-09-forecast). 구분 없으면 빈칸",
     )
     how: Mapped[str] = mapped_column(
         String(8),
         default="screen",
-        comment="screen(화면에서 표 저장) | upload(엑셀·텍스트 업로드) | copy(전월·전년 복사) | seed | chat",
+        comment="바꾼 방법: screen = 화면, upload = 업로드, copy = 복사, seed = 초기 데이터, chat = 챗봇",
     )
     actor: Mapped[str] = mapped_column(
-        String(60), default="", comment="고친 사람(화면이 보낸 이름). 로그인이 없어 빈 문자열일 수 있다"
+        String(60), default="", comment="바꾼 사람: 로그인 기능 도입 전에는 빈칸 가능"
     )
     note: Mapped[str] = mapped_column(
-        String(200), default="", comment="업로드면 파일명, 복사면 복사 출처 버전·연도 등 그 저장의 단서"
+        String(200), default="", comment="참고 내용: 업로드는 파일명, 복사는 원본 버전"
     )
-    rows_before: Mapped[int] = mapped_column(Integer, default=0, comment="저장 전 표의 행 수")
-    rows_after: Mapped[int] = mapped_column(Integer, default=0, comment="저장 후 표의 행 수")
+    rows_before: Mapped[int] = mapped_column(Integer, default=0, comment="저장 전 행 수")
+    rows_after: Mapped[int] = mapped_column(Integer, default=0, comment="저장 후 행 수")
     added: Mapped[int] = mapped_column(Integer, default=0, comment="추가된 행 수")
-    removed: Mapped[int] = mapped_column(Integer, default=0, comment="없어진 행 수")
+    removed: Mapped[int] = mapped_column(Integer, default=0, comment="삭제된 행 수")
     changed: Mapped[int] = mapped_column(Integer, default=0, comment="값이 바뀐 행 수")
     detail_omitted: Mapped[bool] = mapped_column(
         default=False,
-        comment=f"True면 바뀐 행이 상한({CHANGE_DETAIL_LIMIT}행)을 넘어 상세를 남기지 않았다는 뜻. "
-        "상세가 없는 것과 안 바뀐 것을 화면이 구분해야 해서 플래그로 남긴다",
+        comment=f"상세 생략 여부: true = 변경 {CHANGE_DETAIL_LIMIT}행 초과로 상세 미저장",
     )
     summary: Mapped[str] = mapped_column(
-        Text, default="", comment='한 줄 요약("부서코드 18행 → 3행 · 삭제 15"). 목록 화면이 그대로 쓴다'
+        Text, default="", comment="한 줄 요약 (예: 부서코드 18행 → 3행 · 삭제 15)"
     )
     changed_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="저장한 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="바꾼 시각"
     )
 
 
@@ -412,14 +398,14 @@ class RefChangeRow(Base):
     __table_args__ = (
         CheckConstraint("change IN ('add', 'del', 'chg')", name="ck_mst_change_rows_change"),
         Index("ix_mst_change_rows_log", "log_id"),
-        {"comment": "기준정보 변경에서 바뀐 행의 before/after(바뀐 칸만). 상한을 넘으면 행이 없다."},
+        {"comment": "기준정보 변경 상세: 변경 이력별 행의 전후 값"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    log_id: Mapped[int] = mapped_column(ForeignKey("mst_change_logs.id", ondelete="CASCADE"), comment="mst_change_logs.id")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    log_id: Mapped[int] = mapped_column(ForeignKey("mst_change_logs.id", ondelete="CASCADE"), comment="변경 이력 번호: mst_change_logs.id. 이력 삭제 시 함께 삭제")
     row_key: Mapped[str] = mapped_column(
-        String(80), comment='그 표에서 행을 가리키는 키(부서코드 · 과제코드 · device · "Cost Elem.|구분#n")'
+        String(80), comment="바뀐 행: 변경된 행의 구분값 (예: 부서코드, 과제코드)"
     )
-    change: Mapped[str] = mapped_column(String(3), comment="add(추가) | del(삭제) | chg(값 변경)")
-    before: Mapped[dict] = mapped_column(JSONB, default=dict, comment="바뀐 칸의 이전 값(추가된 행은 빈 객체)")
-    after: Mapped[dict] = mapped_column(JSONB, default=dict, comment="바뀐 칸의 새 값(없어진 행은 빈 객체)")
+    change: Mapped[str] = mapped_column(String(3), comment="바뀐 종류: add = 추가, del = 삭제, chg = 수정")
+    before: Mapped[dict] = mapped_column(JSONB, default=dict, comment="바꾸기 전 값: 변경된 칸만 저장")
+    after: Mapped[dict] = mapped_column(JSONB, default=dict, comment="바꾼 뒤 값: 변경된 칸만 저장")

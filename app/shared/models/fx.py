@@ -18,15 +18,15 @@ class FxRate(Base):
         CheckConstraint(
             "kind IN ('actual_avg', 'actual_eom', 'forecast', 'plan')", name="ck_mst_fx_rates_kind"
         ),
-        {"comment": "실적(월평균·말일)·속보·경영 환율 원본 입력(연월×통화×종류, 값 1개+업로드 정보)."},
+        {"comment": "환율 원본: 월별 환율 입력값"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="연월 YYYYMM 6자리 정수 (예: 202609)")
-    currency_code: Mapped[str] = mapped_column(String(3))
-    kind: Mapped[str] = mapped_column(String(10), comment="actual_avg | actual_eom | forecast | plan")
-    rate: Mapped[float] = mapped_column(Numeric(14, 6), default=0, comment="환율 값")
-    source_file: Mapped[str | None] = mapped_column(String(255), comment="업로드한 원본 파일명")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="환율 연월 (예: 202609)")
+    currency_code: Mapped[str] = mapped_column(String(3), comment="통화 (예: USD)")
+    kind: Mapped[str] = mapped_column(String(10), comment="환율 종류: actual_avg = 실적 월평균, actual_eom = 실적 말일, forecast = 속보, plan = 경영계획")
+    rate: Mapped[float] = mapped_column(Numeric(14, 6), default=0, comment="환율(원): 통화 1단위당 원화")
+    source_file: Mapped[str | None] = mapped_column(String(255), comment="파일명: 업로드한 원본 파일")
     uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment="업로드 시각")
 
 
@@ -49,21 +49,21 @@ class FxAppliedRate(Base):
         ),
         CheckConstraint(YYYYMM_CHECK, name="ck_fx_applied_rates_yyyymm_format"),
         CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_fx_applied_rates_version_type"),
-        {"comment": "적용 환율(버전×대상월×통화) — 실적·속보 조합 계산 결과 스냅샷(파생 테이블)"},
+        {"comment": "적용 환율: 버전별 월 적용 환율. 서버 계산값"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="버전의 기준 연월 YYYYMM 6자리 정수 (예: 202611)")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
-    rule: Mapped[str] = mapped_column(String(10), default="avg", comment="과거 대상월의 실적 기준: avg(평균) | last(말일)")
-    target_month: Mapped[int] = mapped_column(SmallInteger, comment="적용 환율이 매겨지는 대상 월(1~12)")
-    currency_code: Mapped[str] = mapped_column(String(3))
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="기준연월: 자료의 기준 연월 (예: 202609)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적")
+    rule: Mapped[str] = mapped_column(String(10), default="avg", comment="환율 기준: avg = 월평균, last = 말일")
+    target_month: Mapped[int] = mapped_column(SmallInteger, comment="대상 월: 1~12")
+    currency_code: Mapped[str] = mapped_column(String(3), comment="통화 (예: USD)")
     rate: Mapped[float | None] = mapped_column(
         Numeric(14, 4),
         nullable=True,
-        comment="원/통화 적용 환율. NULL은 '그 달 원본 환율이 없어 적용할 환율이 없다'는 뜻이다 — 0(환율이 0원)과 구분한다",
+        comment="환율(원): 통화 1단위당 원화. NULL = 환율 없음(0과 구분)",
     )
-    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="계산 시각")
 
 
 class OverseasFxRuleOverride(Base):
@@ -76,13 +76,13 @@ class OverseasFxRuleOverride(Base):
         UniqueConstraint("yyyymm", name="uq_overseas_fx_rule_overrides_yyyymm"),
         CheckConstraint(YYYYMM_CHECK, name="ck_overseas_fx_rule_overrides_yyyymm_format"),
         CheckConstraint("rule IN ('avg', 'last')", name="ck_overseas_fx_rule_overrides_rule"),
-        {"comment": "해외연구소 환산 환율 기준의 월 단위 예외. 예외가 없는 달은 common_codes(OVERSEAS_FX_RULE/default)의 기본값을 쓴다."},
+        {"comment": "환율 기준 예외: 월별 환율 기준 예외"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="이 달만 기본값 대신 rule을 쓴다 — YYYYMM 6자리 정수")
-    rule: Mapped[str] = mapped_column(String(10), comment="avg(월평균) | last(말일)")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="결정된 시각")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="예외 연월: 예외 기준을 적용할 월")
+    rule: Mapped[str] = mapped_column(String(10), comment="환율 기준: avg = 월평균, last = 말일")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )

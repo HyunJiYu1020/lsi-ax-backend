@@ -59,59 +59,57 @@ class CloseVoucher(Base):
         Index("ix_close_vouchers_period_account", "yyyymm", "account_key"),
         CheckConstraint(YYYYMM_CHECK, name="ck_close_vouchers_yyyymm_format"),
         {
-            "comment": "실적결산 ERP 전표 라인(연월×전표번호×라인). 받은 값은 고치지 않고, 분류 결과"
-            "(account_key)만 채운다. 매핑 판단은 close_voucher_maps에 따로 둔다."
+            "comment": "ERP 전표: ERP 전표 원본. 수신 값 수정 불가"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     yyyymm: Mapped[int] = mapped_column(
-        Integer, comment="결산 대상 연월 YYYYMM 6자리 정수 (예: 202609). 전기일이 아니라 결산 귀속 연월"
+        Integer, comment="결산 연월: 결산 귀속 월. 전기일과 별개 (예: 202609)"
     )
-    voucher_no: Mapped[str] = mapped_column(String(20), comment="ERP 전표번호")
-    line_no: Mapped[int] = mapped_column(SmallInteger, default=1, comment="전표 안의 라인 번호(한 전표가 여러 줄로 온다)")
-    posted_on: Mapped[date | None] = mapped_column(Date, comment="전기일. 결산 귀속월과 다를 수 있어 따로 담는다")
-    account_code: Mapped[str] = mapped_column(String(20), default="", comment="ERP 비용계정 코드(53840100 등)")
-    account_name: Mapped[str] = mapped_column(String(100), default="", comment="ERP 비용계정명")
-    cost_center: Mapped[str] = mapped_column(String(20), default="", comment="코스트센터(부서코드)")
+    voucher_no: Mapped[str] = mapped_column(String(20), comment="전표번호")
+    line_no: Mapped[int] = mapped_column(SmallInteger, default=1, comment="전표 줄 번호: 전표 1건에 여러 줄 가능")
+    posted_on: Mapped[date | None] = mapped_column(Date, comment="전기일: 결산 연월과 다를 수 있음")
+    account_code: Mapped[str] = mapped_column(String(20), default="", comment="ERP 계정코드 (예: 53840100)")
+    account_name: Mapped[str] = mapped_column(String(100), default="", comment="ERP 계정명")
+    cost_center: Mapped[str] = mapped_column(String(20), default="", comment="부서코드: Cost Center")
     cost_center_name: Mapped[str] = mapped_column(String(100), default="", comment="부서명")
     project_code: Mapped[str] = mapped_column(
-        String(40), default="", comment="과제코드(WBS). 해외연구소 전표는 이 단위로 떨어져서 연구소 매핑의 주 단서다"
+        String(40), default="", comment="과제코드: WBS"
     )
-    vendor: Mapped[str] = mapped_column(String(100), default="", comment="거래처명. AI 매칭의 가장 강한 단서")
-    text: Mapped[str] = mapped_column(Text, default="", comment="적요. 연구소 이름·CP 표시가 여기만 있는 전표가 있다")
+    vendor: Mapped[str] = mapped_column(String(100), default="", comment="거래처명")
+    text: Mapped[str] = mapped_column(Text, default="", comment="적요")
     currency: Mapped[str] = mapped_column(String(3), default="KRW", comment="거래 통화")
-    fc_amount: Mapped[float] = mapped_column(Numeric(18, 2), default=0, comment="거래통화 금액(원본)")
-    krw_amount: Mapped[float] = mapped_column(Numeric(18, 0), default=0, comment="원화 금액(원본). 집계·다운로드가 쓰는 값")
+    fc_amount: Mapped[float] = mapped_column(Numeric(18, 2), default=0, comment="거래통화 금액")
+    krw_amount: Mapped[float] = mapped_column(Numeric(18, 0), default=0, comment="원화 금액: 집계 기준 금액")
     ref_no: Mapped[str] = mapped_column(String(40), default="", comment="품의번호")
     # ERP 전표 양식(v2)의 나머지 열. 서버에도 담아야 "User Name이 ~인 전표" 같은 분류 조건을
     # 서버가 볼 수 있다(브라우저에서만 걸리면 안 된다).
     # 전부 ERP가 주는 값 그대로이고 비어 올 수 있어 빈 문자열이 기본이다.
-    samsung_doc_no: Mapped[str] = mapped_column(String(40), default="", comment="Samsung Document Number")
-    business: Mapped[str] = mapped_column(String(20), default="", comment="Business(GE01 등)")
-    doc_type: Mapped[str] = mapped_column(String(10), default="", comment="Document type(BN 등)")
-    job_category: Mapped[str] = mapped_column(String(20), default="", comment="Job Category(AAA 등)")
-    local_currency: Mapped[str] = mapped_column(String(3), default="", comment="Local Currency(보통 KRW)")
-    user_name: Mapped[str] = mapped_column(String(60), default="", comment="User Name(전표 입력자)")
-    doc_date: Mapped[date | None] = mapped_column(Date, comment="Document Date. 전기일(posted_on)과 다를 수 있다")
-    functional_area: Mapped[str] = mapped_column(String(10), default="", comment="Functional Area(6000 등)")
-    customer: Mapped[str] = mapped_column(String(100), default="", comment="Customer(거래처와 별개 칸)")
-    ver: Mapped[str] = mapped_column(String(10), default="", comment="Ver")
+    samsung_doc_no: Mapped[str] = mapped_column(String(40), default="", comment="삼성 문서번호: Samsung Document Number")
+    business: Mapped[str] = mapped_column(String(20), default="", comment="사업 구분: ERP의 Business 칸 (예: GE01)")
+    doc_type: Mapped[str] = mapped_column(String(10), default="", comment="전표 유형: ERP의 Document type 칸 (예: BN)")
+    job_category: Mapped[str] = mapped_column(String(20), default="", comment="직무 구분: ERP의 Job Category 칸 (예: AAA)")
+    local_currency: Mapped[str] = mapped_column(String(3), default="", comment="현지 통화: 보통 KRW")
+    user_name: Mapped[str] = mapped_column(String(60), default="", comment="전표 입력자")
+    doc_date: Mapped[date | None] = mapped_column(Date, comment="전표일: 전기일과 다를 수 있음")
+    functional_area: Mapped[str] = mapped_column(String(10), default="", comment="기능 영역: ERP의 Functional Area 칸 (예: 6000)")
+    customer: Mapped[str] = mapped_column(String(100), default="", comment="고객: ERP의 Customer 칸. 거래처와 별개")
+    ver: Mapped[str] = mapped_column(String(10), default="", comment="Ver: ERP의 Ver 칸")
     assignment: Mapped[str] = mapped_column(
         String(60), default="",
-        comment='ERP 지정(Assignment) 필드. 연구소·CP 구분을 여기에만 적어 보내는 전표가 있어 '
-        '매칭 규칙의 단서로 쓴다(close_match_rules.match_field="assignment"). ERP가 안 주면 빈 문자열',
+        comment="지정: ERP의 Assignment 칸",
         )
     account_key: Mapped[str] = mapped_column(
-        String(32), default="", index=True, comment="자동 분류된 19개 계정 key(overseas 등). 빈 문자열이면 미분류"
+        String(32), default="", index=True, comment="분류된 비용계정: 빈칸은 미분류"
     )
     classify_by: Mapped[str] = mapped_column(
-        String(10), default="", comment="분류 근거: rule(부서코드+비용계정 기준정보) | account(비용계정만) | user(직접 지정)"
+        String(10), default="", comment="분류 방법: rule = 부서+비용계정, account = 비용계정만, user = 직접 지정"
     )
-    classify_note: Mapped[str] = mapped_column(String(200), default="", comment="분류 근거 설명(화면에 그대로 보여준다)")
-    source_file: Mapped[str] = mapped_column(String(255), default="", comment="업로드 파일명. ERP I/F로 받으면 'ERP I/F'")
+    classify_note: Mapped[str] = mapped_column(String(200), default="", comment="분류 근거")
+    source_file: Mapped[str] = mapped_column(String(255), default="", comment="파일명: ERP 직접 수신 시 'ERP I/F'")
     received_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="이 전표를 받은 시각(재수신하면 갱신된다)"
+        DateTime(timezone=True), server_default=func.now(), comment="받은 시각: 재수신 시 갱신"
     )
 
 
@@ -146,40 +144,39 @@ class CloseVoucherMap(Base):
         ),
         CheckConstraint("NOT (excluded AND scope_key <> '')", name="ck_close_voucher_maps_excluded_no_scope"),
         {
-            "comment": "전표 한 줄의 매핑 판단(붙일 곳·제외·이관). 전표와 테이블을 갈라 ERP 재수신에도 "
-            "담당자 수정이 살아남게 한다 — 키가 전표 id가 아니라 (연월·전표번호·라인)이다."
+            "comment": "전표 매핑 결과: 전표 줄별 매핑 결과"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="결산 대상 연월 YYYYMM 6자리 정수 (예: 202609)")
-    voucher_no: Mapped[str] = mapped_column(String(20), comment="ERP 전표번호(close_vouchers와 같은 값, FK는 아니다)")
-    line_no: Mapped[int] = mapped_column(SmallInteger, default=1, comment="전표 라인 번호")
-    account_key: Mapped[str] = mapped_column(String(32), default="", comment="이 매핑이 속한 계정 key(이관 후에는 받은 계정)")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="결산 연월 (예: 202609)")
+    voucher_no: Mapped[str] = mapped_column(String(20), comment="전표번호: close_vouchers와 같은 값")
+    line_no: Mapped[int] = mapped_column(SmallInteger, default=1, comment="전표 줄 번호")
+    account_key: Mapped[str] = mapped_column(String(32), default="", comment="비용계정: 이관한 전표는 이관받은 계정")
     scope_key: Mapped[str] = mapped_column(
         String(50),
         default="",
-        comment="붙일 곳. 해외연구소는 overseas_labs.pk(\"SARC:CPU\"), 부서별 계정은 코스트센터. 빈 문자열이면 미매핑",
+        comment="붙일 곳: 해외연구소는 연구소 코드, 부서별 계정은 부서코드. 빈칸은 미매핑",
     )
     decided_by: Mapped[str] = mapped_column(
-        String(4), default="ai", comment="ai(AI 1차) | rule(승인된 규칙 자동 적용) | user(담당자 직접)"
+        String(4), default="ai", comment="정한 주체: ai = AI 추천, rule = 규칙, user = 담당자"
     )
     confidence: Mapped[str] = mapped_column(
-        String(4), default="", comment="AI 신뢰도 high|mid|low. 담당자가 고른 뒤에는 빈 문자열(신뢰도 개념이 없다)"
+        String(4), default="", comment="AI 확신 정도: high, mid, low. 담당자 직접 선택 시 빈칸"
     )
-    reason: Mapped[str] = mapped_column(String(200), default="", comment="판단 근거 한 줄(화면 'AI 추천 · 근거' 칸)")
+    reason: Mapped[str] = mapped_column(String(200), default="", comment="매핑 근거")
     excluded: Mapped[bool] = mapped_column(
-        Boolean, default=False, comment="제외 여부. True면 어느 연구소에도 붙지 않지만 제외분 합계로는 보여준다"
+        Boolean, default=False, comment="제외 여부: true = 연구소 매핑 제외, 제외 합계에만 포함"
     )
-    exclude_reason: Mapped[str] = mapped_column(String(200), default="", comment="제외 사유(NRE 공용 · 적요에 CP 없음 등)")
+    exclude_reason: Mapped[str] = mapped_column(String(200), default="", comment="제외 사유")
     transferred_to: Mapped[str] = mapped_column(
-        String(32), default="", comment="이관 보낸 대상 계정 key. 채워져 있으면 이 계정 집계에서 빠진다"
+        String(32), default="", comment="넘긴 계정: 전표를 이관받은 계정"
     )
     transferred_from: Mapped[str] = mapped_column(
-        String(32), default="", comment="이관 받은 원래 계정 key. 채워져 있으면 '이관 받음'으로 표시한다"
+        String(32), default="", comment="넘겨준 계정: 전표를 이관한 원래 계정"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -218,40 +215,34 @@ class CloseMatchRule(Base):
         "match_op IN ('', 'equals', 'contains', 'starts_with')", name="ck_close_match_rules_match_op"
         ),
         {
-            "comment": "담당자가 승인한 전표→편성항목 매칭 규칙. 반복 수정을 감지해 물어보고, 승인한 "
-            "것만 남겨 다음 달부터 자동 적용한다(승인 없이 자동 생성하지 않는다)."
+            "comment": "전표 매핑 규칙: 담당자 승인 자동 매핑 규칙"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    account_key: Mapped[str] = mapped_column(String(32), comment="이 규칙이 적용되는 계정 key(overseas 등)")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    account_key: Mapped[str] = mapped_column(String(32), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)")
     match_field: Mapped[str] = mapped_column(
         String(12),
-        comment="무엇으로 거는지: vendor(거래처) | text(적요) | cost_center(코스트센터) | "
-        "project(과제코드) | assignment(ERP 지정 필드)",
+        comment="비교할 전표 칸: vendor = 거래처, text = 적요, cost_center = 부서, project = 과제, assignment = 지정",
     )
     match_value: Mapped[str] = mapped_column(String(100), comment="비교할 값")
     match_op: Mapped[str] = mapped_column(
         String(12), default="",
-        comment="비교 방법: equals(같음) | contains(포함) | starts_with(~로 시작). 빈 문자열이면 "
-        "필드별 기본값(text는 contains, 나머지는 equals) — 이 컬럼이 생기기 전 규칙이 그 동작이라 "
-        "빈 값을 그대로 두고 해석한다(일괄 백필하면 기존 적요 규칙이 '같음'으로 바뀌어 다 어긋난다)",
+        comment="비교 방법: equals = 같음, contains = 포함, starts_with = ~로 시작. 빈칸은 적요만 포함, 나머지는 같음",
         )
     scope_key: Mapped[str] = mapped_column(
-        String(50), default="", comment="붙일 곳(연구소 pk 등). excluded가 True면 빈 문자열"
+        String(50), default="", comment="붙일 곳: 해외연구소는 연구소 코드 (예: SARC:CPU)"
     )
-    excluded: Mapped[bool] = mapped_column(Boolean, default=False, comment="True면 '이 조건은 제외한다'는 규칙")
+    excluded: Mapped[bool] = mapped_column(Boolean, default=False, comment="제외 규칙 여부: true = 조건에 맞는 전표 제외")
     hit_count: Mapped[int] = mapped_column(
-        SmallInteger, default=0, comment="규칙을 만들게 한 반복 수정 횟수(화면에 '3번 같은 수정'으로 보여준다)"
+        SmallInteger, default=0, comment="반복 수정 횟수: 규칙 생성 전 같은 수정의 반복 횟수"
     )
-    note: Mapped[str] = mapped_column(String(200), default="", comment="규칙 설명. 나중에 왜 만든 규칙인지 알아보려면 필요하다")
+    note: Mapped[str] = mapped_column(String(200), default="", comment="규칙 설명")
     rejected: Mapped[bool] = mapped_column(
         Boolean, default=False,
-        comment="True면 담당자가 이 규칙 제안에 [닫기]를 눌렀다는 뜻 — 규칙으로 쓰지 않고(매칭에서 "
-        "건너뛴다) 같은 제안을 다시 띄우지 않기 위해 남긴다. row_aliases의 "
-        "target_kind='distinct'와 같은 이유다: '아니다'도 사람이 판단한 결과라 안 남기면 매달 다시 묻는다",
+        comment="거절 여부: true = 담당자가 거절한 제안. 적용·재제안 제외",
         )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="승인한 시각")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
 
 
 
@@ -273,32 +264,29 @@ class CloseAccountStage(Base):
         UniqueConstraint("yyyymm", "account_key", name="uq_close_account_stages_key"),
         CheckConstraint(YYYYMM_CHECK, name="ck_close_account_stages_yyyymm_format"),
         {
-            "comment": "계정별 결산 전표매핑 상태. 해외연구소는 여기서 '1차 완료'까지만 하고 계정 완료는 "
-            "실적 시뮬레이션 [확정]으로만 된다(versions 쪽과 다른 층)."
+            "comment": "계정별 결산 상태: 월별 계정 전표 매핑 상태"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="결산 대상 연월 YYYYMM 6자리 정수 (예: 202609)")
-    account_key: Mapped[str] = mapped_column(String(32), comment="계정 key")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="결산 연월 (예: 202609)")
+    account_key: Mapped[str] = mapped_column(String(32), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)")
     mapping_done: Mapped[bool] = mapped_column(
-        Boolean, default=False, comment="전표 매핑을 끝냈는지. 해외연구소는 이게 곧 '1차 완료'다"
+        Boolean, default=False, comment="매핑 완료 여부: 해외연구소는 1차 완료 여부"
     )
     first_done_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), comment="매핑 완료(해외연구소는 1차 완료) 시각. 되돌리면 NULL로 지운다"
+        DateTime(timezone=True), comment="매핑 완료 시각: 완료 취소 시 빈칸"
     )
-    note: Mapped[str] = mapped_column(String(200), default="", comment="완료 당시 메모(미매핑 n건 남김 등)")
+    note: Mapped[str] = mapped_column(String(200), default="", comment="완료 메모 (예: 미매핑 3건 남김)")
     first_locked: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(),
-        comment="True면 [1차 고정] — 1차 값·사유 쓰기를 거부한다(해제해야 수정 가능). "
-        "versions.status와 무관하다: 1차 고정과 버전 확정은 다른 층의 결정이라 1차를 고정해도 "
-        "버전은 작성중 그대로다(2차 작업이 남아 있다)",
+        comment="1차 고정 여부: true = 1차 금액·사유 수정 불가",
     )
     first_locked_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), comment="[1차 고정]을 누른 시각. 해제하면 NULL로 지운다"
+        DateTime(timezone=True), comment="1차 고정 시각: 고정 해제 시 빈칸"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -335,52 +323,46 @@ class CloseAccountCriterion(Base):
         ),
         CheckConstraint("group_no >= 0 AND seq >= 0", name="ck_close_account_criteria_order"),
         {
-            "comment": "1단계 전표 분류 조건. group_no가 같으면 AND, 다르면 OR. 값은 JSONB 배열이고 "
-            "부정(negate)은 목록 전체에 한 번 적용된다(드모르간)."
+            "comment": "전표 분류 조건: 전표의 비용계정 분류 조건"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
-        String(32), ForeignKey("accounts.key"), comment="이 조건에 맞으면 가는 계정(accounts.key)"
+        String(32), ForeignKey("accounts.key"), comment="보낼 비용계정: 조건에 맞는 전표의 비용계정"
     )
     group_no: Mapped[int] = mapped_column(
-        SmallInteger, default=0, comment="조건 번호. **같은 번호끼리 AND, 다른 번호끼리 OR**"
+        SmallInteger, default=0, comment="조건 묶음 번호: 같은 번호끼리 AND, 다른 번호끼리 OR"
     )
-    seq: Mapped[int] = mapped_column(SmallInteger, default=0, comment="조건 안 줄 순서(화면 표시 순서)")
+    seq: Mapped[int] = mapped_column(SmallInteger, default=0, comment="묶음 안 순서")
     voucher_field: Mapped[str] = mapped_column(
         String(20),
-        comment="맞댈 전표 열 — close_vouchers의 컬럼명(cost_center · account_code · text · assignment …). "
-        "화면 약어가 아니라 서버 컬럼명을 담는다: DB가 프론트 줄임말을 알 이유가 없다",
+        comment="비교할 전표 칸: close_vouchers의 컬럼명 (예: cost_center)",
     )
     match_op: Mapped[str] = mapped_column(
         String(12), default="equals",
-        comment="비교 방식: equals(같음) | contains(포함). negate와 조합해 화면 연산자 4종이 된다. "
-        "코스트센터·계정코드는 코드 목록이라 equals가 기본이고(포함으로 보면 짧은 코드가 긴 코드에 "
-        "걸린다), 직접 입력하는 적요·거래처는 contains가 기본이다",
+        comment="비교 방법: equals = 같음, contains = 포함",
     )
     negate: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(),
-        comment="True면 뜻이 뒤집힌다 — 화면 연산자 '포함하지 않음'이 이것이다. **부정은 값 목록 "
-        "전체에 한 번만 적용된다**(드모르간): 값마다 뒤집으면 값이 둘 이상인 부정 조건이 언제나 참이 된다",
+        comment="반대로 적용: true = '같지 않음' 또는 '포함하지 않음'",
     )
     match_values: Mapped[list] = mapped_column(
-        JSONB, default=list, comment='맞댈 값 목록(["C10I3810", …] 또는 ["해외법인", "CP"]). 비면 이 줄은 적용되지 않는다'
+        JSONB, default=list, comment="비교할 값 목록: 빈 목록은 조건 미적용"
     )
     ref_table: Mapped[str] = mapped_column(
         String(12), default="",
-        comment="값을 골라온 기준정보 표(acct | dept | prod | osDrop). 빈 문자열이면 직접 입력한 글자다. "
-        "매칭에는 쓰이지 않는 '출처 기록'이다",
+        comment="값을 고른 기준정보: acct = 비용계정, dept = 부서코드, prod = 제품정보, osDrop = PLM 과제. 빈칸은 직접 입력",
     )
     ref_filter_col: Mapped[str] = mapped_column(
-        String(20), default="", comment='기준정보에서 행을 거른 컬럼("team" = 팀실 小). 빈 문자열이면 매칭 컬럼 자체'
+        String(20), default="", comment="고를 때 거른 칸: 기준정보에서 값 선택 시 사용한 필터 칸"
     )
-    ref_filter_text: Mapped[str] = mapped_column(String(100), default="", comment='거를 때 쓴 글자("해외법인")')
+    ref_filter_text: Mapped[str] = mapped_column(String(100), default="", comment="고를 때 거른 글자 (예: 해외법인)")
     ref_filter_op: Mapped[str] = mapped_column(
-        String(12), default="", comment="거를 때 쓴 비교 방식('contains' 또는 빈 문자열)"
+        String(12), default="", comment="거른 방법: contains = 포함"
     )
-    ref_filter_negate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
-    note: Mapped[str] = mapped_column(String(200), default="", comment="조건 설명(왜 이렇게 걸었는지)")
+    ref_filter_negate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), comment="거르기 반대로 적용")
+    note: Mapped[str] = mapped_column(String(200), default="", comment="조건 설명: 조건 설정 이유")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 고친 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )

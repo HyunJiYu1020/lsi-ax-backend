@@ -21,10 +21,10 @@ class AuditColumns:
     (설명 문구만 다른 경우). 생성자 · 수정자 칸은 로그인이 붙을 때 사용자 테이블과 같이 만든다."""
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="최초 입력 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 

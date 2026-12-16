@@ -19,27 +19,26 @@ class Version(Base):
         UniqueConstraint("yyyymm", "version_type", name="uq_versions_yyyymm_version_type"),
         CheckConstraint(YYYYMM_CHECK, name="ck_versions_yyyymm_format"),
         {
-            "comment": "연월×속보/실적(forecast/actual) 진행 상태. 기준정보 › 경영계획 연간 달력에 쓰인다. "
-            "열지 않은 연월은 행이 없다(=예정)."
+            "comment": "속보·실적 버전: 연 속보·실적 버전의 월별 진행 상태"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="대상 연월 YYYYMM 6자리 정수 (예: 202611)")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="기준연월 (예: 202611)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적")
     status: Mapped[str] = mapped_column(
         String(12),
         default="drafting",
-        comment="진행 상태. common_codes(group_code='VERSION_STATUS')의 code 값(drafting|done)",
+        comment="진행 상태: drafting = 작성 중, done = 완료",
     )
-    confirmed_at: Mapped[date | None] = mapped_column(Date, comment="완료(확정) 처리일")
+    confirmed_at: Mapped[date | None] = mapped_column(Date, comment="확정일")
     confirmed_by: Mapped[str | None] = mapped_column(
-        String(50), comment="확정자 — 마지막 계정을 확정해 버전을 완료시킨 사람. 로그인이 생기기 전에는 NULL"
+        String(50), comment="확정한 사람: 로그인 기능 도입 전에는 빈칸"
     )
-    reopened_at: Mapped[date | None] = mapped_column(Date, comment="완료됐다가 작성 중으로 돌아간 날 (마지막 한 번)")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="생성 시각")
+    reopened_at: Mapped[date | None] = mapped_column(Date, comment="확정 취소일: 최근 확정 취소 날짜")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -61,31 +60,31 @@ class VersionAccountStatus(Base):
     __table_args__ = (
         UniqueConstraint("version_id", "account_key", name="uq_version_account_status_key"),
         CheckConstraint("status IN ('drafting', 'done')", name="ck_version_account_status_status"),
-        {"comment": "버전×계정의 계정 확정 상태·확정 일시·확정 당시 단서(note). 행이 없으면 작성 중."},
+        {"comment": "속보·실적 계정 확정: 버전별 계정 확정 상태"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     version_id: Mapped[int] = mapped_column(
-        ForeignKey("versions.id", ondelete="CASCADE"), comment="versions.id (버전을 지우면 계정 상태도 같이 지운다)"
+        ForeignKey("versions.id", ondelete="CASCADE"), comment="버전 번호: versions.id. 버전 삭제 시 함께 삭제"
     )
-    account_key: Mapped[str] = mapped_column(String(32), comment="accounts.key (overseas, dep, outsource ...)")
-    status: Mapped[str] = mapped_column(String(10), default="drafting", comment="drafting(작성 중) | done(완료)")
+    account_key: Mapped[str] = mapped_column(String(32), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)")
+    status: Mapped[str] = mapped_column(String(10), default="drafting", comment="확정 상태: drafting = 작성 중, done = 완료")
     confirmed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), comment="완료로 바꾼 시각. 작성중으로 되돌리면 NULL로 지운다"
+        DateTime(timezone=True), comment="확정 시각: 확정 취소 시 빈칸"
     )
     confirmed_by: Mapped[str | None] = mapped_column(
-        String(50), comment="확정자. 작성중으로 되돌리면 NULL로 지운다. 로그인이 생기기 전에는 NULL"
+        String(50), comment="확정한 사람: 로그인 기능 도입 전에는 빈칸"
     )
     note: Mapped[str] = mapped_column(
-        String(200), default="", comment='확정 당시 단서("미업로드 2개 포함 확정" 등). 작성중으로 되돌리면 비운다'
+        String(200), default="", comment="확정 메모 (예: 미업로드 2개 포함 확정)"
     )
     # 전실행 잠금 — 다음 버전에 업로드를 반영한 순간 이 버전을 굳힌다(app/shared/core/version_lock.py). 풀 수 없다.
     locked_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), comment="전실행 잠금 시각(다음 버전 업로드 반영 시). 이후 이 버전 값은 고칠 수 없다. 풀지 않는다"
+        DateTime(timezone=True), comment="잠금 시각: 다음 버전 업로드 시 잠금. 이후 수정 불가"
     )
     locked_note: Mapped[str] = mapped_column(
-        String(100), default="", server_default="", comment='무엇 때문에 잠겼나("26.11 속보 업로드")'
+        String(100), default="", server_default="", comment="잠긴 이유 (예: 26.11 속보 업로드)"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )

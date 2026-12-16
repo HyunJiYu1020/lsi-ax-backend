@@ -21,41 +21,37 @@ class Account(Base):
 
     __tablename__ = "accounts"
     __table_args__ = {
-        "comment": "19개 비용계정 레지스트리. 전용 화면이 없는 계정은 이 테이블의 상태·메모만으로 "
-        "'준비 중' 스텁을 보여준다."
+        "comment": "비용계정: 비용계정 목록"
     }
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     key: Mapped[str] = mapped_column(
         # unique=True만 둔다 — Postgres는 유니크 제약에 인덱스를 딸려 만들므로 index=True는 중복이고,
         # 둘을 같이 주면 SQLAlchemy가 제약 대신 유니크 "인덱스"를 선언해 DB(제약)와 어긋난다
         # (alembic이 매번 제약을 지우고 인덱스를 만드는 diff를 냈다).
-        String(32), unique=True, comment="계정 코드 (overseas, dep, outsource 등). 프론트 라우팅에 쓰임"
+        String(32), unique=True, comment="계정 코드: 다른 테이블에서 참조하는 계정 구분값 (예: overseas, dep)"
     )
-    name: Mapped[str] = mapped_column(String(100), comment="계정명 (한글)")
+    name: Mapped[str] = mapped_column(String(100), comment="계정명")
     close_scope_kind: Mapped[str] = mapped_column(
         String(10), default="",
-        comment="실적결산 2단계 매핑 단위: ctr(계약·과제별) | dept(부서별) | lab(연구소별). "
-        "빈 문자열이면 전표매핑을 하지 않는 계정",
+        comment="전표 매핑 단위: ctr = 계약·과제별, dept = 부서별, lab = 연구소별. 빈칸은 매핑 제외 계정",
     )
     close_mapping_form: Mapped[str] = mapped_column(
         String(60), default="",
-        comment='매핑 양식 표시 이름("연구소별 (과제코드 → 연구소)"). 1단계 계정별 요약 표의 한 열',
+        comment="매핑 양식 이름: 실적결산 화면 표시 이름",
     )
     status: Mapped[str] = mapped_column(
         String(20),
         default="drafting",
-        comment="편성 진행 상태. common_codes(group_code='ACCOUNT_STATUS')의 code 값 "
-        "(drafting|drafted|not_submitted|submitted|reviewed|rejected)",
+        comment="편성 상태: 공통코드 ACCOUNT_STATUS의 값 (예: drafting = 작성 중)",
     )
     owner: Mapped[str] = mapped_column(
         String(60),
         default="",
-        comment="편성 주체(담당 조직·담당자). 전체 현황판에서 '누가 편성하는 계정인가'를 보여주는 값이라 "
-        "브라우저에 두면 사람마다 다르게 보인다. 빈 문자열이면 아직 안 정해진 것",
+        comment="편성 담당: 담당 조직 또는 담당자. 빈칸은 미정",
     )
-    memo: Mapped[str | None] = mapped_column(Text, comment="비고 메모")
+    memo: Mapped[str | None] = mapped_column(Text, comment="메모")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="status · memo 마지막 수정 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 

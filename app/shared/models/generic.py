@@ -35,30 +35,25 @@ class TextTranslation(Base):
 
     __tablename__ = "text_translations"
     __table_args__ = {
-        "comment": "해외연구소 증감사유 영문 원문 → 한국어 번역 캐시(정규화한 원문 해시로 식별, 원문 같이 보관)."
+        "comment": "번역 보관: 영문 증감사유의 번역 결과. 같은 문장 재사용"
     }
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     source_hash: Mapped[str] = mapped_column(
-        String(64), unique=True, comment="정규화(연속 공백 1칸)한 원문의 SHA-256 16진 문자열 — 같은 문장을 두 번 번역하지 않게 하는 키"
+        String(64), unique=True, comment="원문 식별값: 같은 문장 검색용 값 (SHA-256)"
     )
-    source_text: Mapped[str] = mapped_column(String(600), comment="정규화한 영문 원문(보관용). 번역이 이상할 때 되짚는 근거")
-    ko_text: Mapped[str] = mapped_column(String(600), comment="한국어 번역문(보고용 명사형 간결체)")
+    source_text: Mapped[str] = mapped_column(String(600), comment="영문 원문")
+    ko_text: Mapped[str] = mapped_column(String(600), comment="한국어 번역")
     engine: Mapped[str] = mapped_column(
-        String(40), default="", comment='번역한 모델("gemini:gemini-3.5-flash-lite" 등). 모델을 바꾼 뒤 옛 번역을 구분·재번역할 때 쓴다'
+        String(40), default="", comment="번역한 AI 모델"
         )
     guide_hash: Mapped[str] = mapped_column(
         String(16), default="",
-        comment="이 번역에 적용된 번역 지침(guidelines, applies_to='translate')의 지문. 빈 문자열이면 "
-        "지침 없이 번역한 것이다.\n"
-        "왜 필요한가: 캐시는 원문 해시로만 찾으므로 담당자가 번역 지침을 바꿔도(\"Headcount는 인원으로 "
-        "써\") 이미 캐시된 번역은 옛 규칙 그대로 계속 나온다 — 지침을 등록했는데 번역이 안 바뀌는 걸 "
-        "담당자는 기능이 안 되는 것으로 읽는다. 조회할 때 이 값이 지금 지침과 다르면 캐시를 못 쓴 것으로 "
-        "보고 다시 번역해 덮어쓴다(원문 1건 = 번역 1개는 그대로 유지한다)",
+        comment="번역 지침 식별값: 지침 변경 여부 확인용. 빈칸은 지침 없이 번역",
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="처음 번역한 시각")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="다시 번역해서 덮어쓴 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -74,33 +69,31 @@ class RowAlias(Base):
         UniqueConstraint("account_key", "alias_norm", name="uq_row_aliases_norm"),
         CheckConstraint("target_kind IN ('category', 'extra_row', 'distinct')", name="ck_overseas_row_aliases_target_kind"),
         {
-            "comment": "업로드 파일의 행 이름 → 이미 있는 행 매핑(사람이 확인한 결과). "
-            "target_kind=category(고정 계정) | extra_row(추가 행) | distinct(별개 행이라고 답함)."
+            "comment": "행 이름 연결: 업로드 파일의 행 이름과 기존 행의 연결 정보"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
         String(30), ForeignKey("accounts.key"), index=True,
-        comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
-        "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
+        comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
     alias_norm: Mapped[str] = mapped_column(
-        String(100), comment="파일에 적혀 온 이름을 정규화한 값(공백·기호 제거 + 소문자). 계정과 묶여 매칭 키가 된다"
+        String(100), comment="비교용 이름: 띄어쓰기·기호 제거, 소문자 변환 이름"
     )
-    alias_label: Mapped[str] = mapped_column(String(100), comment="파일에 적혀 온 이름 원문(보관용 — 어떤 표기에 답한 건지 되짚을 때)")
+    alias_label: Mapped[str] = mapped_column(String(100), comment="파일의 원래 이름")
     target_kind: Mapped[str] = mapped_column(
-        String(12), comment="category(고정 계정과 같은 행) | extra_row(이미 있는 추가 행과 같은 행) | distinct(별개 행)"
+        String(12), comment="연결 방식: category = 기본 비용항목, extra_row = 추가한 행, distinct = 연결하지 않음"
     )
     target_key: Mapped[str] = mapped_column(
-        String(100), default="", comment="category면 비용항목 키(travel 등), extra_row면 정식 이름의 정규화값. distinct면 빈 값"
+        String(100), default="", comment="연결한 행 코드: 미연결 시 빈칸"
     )
     target_label: Mapped[str] = mapped_column(
-        String(100), default="", comment="합쳐 넣을 정식 이름(화면·집계에서 쓰는 이름). distinct면 빈 값"
+        String(100), default="", comment="연결한 행 이름: 미연결 시 빈칸"
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="처음 답한 시각")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="답을 바꿔서 덮어쓴 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -114,19 +107,18 @@ class CarryDef(Base):
     __table_args__ = (
         UniqueConstraint("account_key", "kind", "def_key", name="uq_carry_defs_key"),
         CheckConstraint("kind IN ('row', 'col')", name="ck_overseas_carry_defs_kind"),
-        {"comment": "다음 버전에도 유지하기로 승인한 집계 파생 행·열. 새 버전을 열 때 이 정의만 복제한다."},
+        {"comment": "이어서 쓸 행·열: 다음 버전에도 유지할 집계표의 계산 행·열"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
         String(30), ForeignKey("accounts.key"), index=True,
-        comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
-        "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
+        comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
-    kind: Mapped[str] = mapped_column(String(3), comment="row(파생 행) | col(파생 열)")
-    def_key: Mapped[str] = mapped_column(String(100), comment="파생 행이면 row_key, 파생 열이면 label")
-    label: Mapped[str] = mapped_column(String(100), default="", comment="사람이 읽을 이름(어떤 지표를 유지 중인지 보여줄 때)")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="승인한 시각")
+    kind: Mapped[str] = mapped_column(String(3), comment="종류: row = 행, col = 열")
+    def_key: Mapped[str] = mapped_column(String(100), comment="행·열 코드: 행 = 행 코드, 열 = 열 이름")
+    label: Mapped[str] = mapped_column(String(100), default="", comment="화면 이름")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
 
 
 class VarianceReason(Base):
@@ -152,55 +144,52 @@ class VarianceReason(Base):
         CheckConstraint("stage IN ('', 'first', 'second')", name="ck_overseas_variance_reasons_stage"),
         CheckConstraint("base_version IN ('prev', 'prior', 'plan')", name="ck_overseas_variance_reasons_base_version"),
         {
-            "comment": "증감분석 증감사유 한 칸의 전체 상태(회신 원문·번역·AI 초안·확정 문장). "
-            "저장 시점 증감액(saved_diff)을 같이 남겨 재업로드로 금액이 바뀌면 needs_recheck로 '재확인 필요'를 띄운다. "
-            "경영계획 사유는 version_type=plan, yyyymm=계획 연도*100+1, version_code=차수."
+            "comment": "증감사유: 증감분석의 증감사유. 원문, 번역, AI 초안, 최종 문장 포함"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
         String(30), ForeignKey("accounts.key"), index=True,
-        comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
-        "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
+        comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
     yyyymm: Mapped[int] = mapped_column(
-        Integer, comment="편성 기준연월 YYYYMM 6자리 정수 (예: 202609). 경영계획은 계획 연도*100+1 (2027년 계획 → 202701)"
+        Integer, comment="기준연월: 경영계획은 계획 연도의 1월 (2027년 계획 = 202701)"
     )
     version_type: Mapped[str] = mapped_column(
-        String(10), comment="forecast(속보) | actual(실적) | plan(경영계획) — versions.version_type과 같은 값"
+        String(10), comment="버전 구분: forecast = 속보, actual = 실적, plan = 경영계획"
     )
     version_code: Mapped[str] = mapped_column(
         String(4), default="", server_default=text("''"), comment=VERSION_CODE_COMMENT
     )
     stage: Mapped[str] = mapped_column(
-        String(8), default="", comment="실적 분석 단계: first(1차 ERP 약식) | second(2차 PL). 속보는 빈 문자열"
+        String(8), default="", comment="실적 단계: first = 1차, second = 2차. 속보는 빈칸"
     )
-    base_version: Mapped[str] = mapped_column(String(10), comment="비교 기준: prev(전실행) | prior(전년) | plan(경영계획)")
-    period: Mapped[str] = mapped_column(String(4), comment="기간: y(연간) | q1~q4 | m1~m12")
+    base_version: Mapped[str] = mapped_column(String(10), comment="비교 대상: prev = 전실행, prior = 전년, plan = 경영계획")
+    period: Mapped[str] = mapped_column(String(4), comment="기간: m1~m12 = 월, q1~q4 = 분기, y = 연간")
     lab_scope: Mapped[str] = mapped_column(
-        String(20), comment='화면에서 고른 연구소 범위. "ALL"(전체) | 연구소 코드 | 연구소 pk("SARC:CPU")'
+        String(20), comment="연구소 범위: ALL = 전체, 또는 연구소·파트 코드"
     )
-    category_key: Mapped[str] = mapped_column(String(40), comment="비용항목 키(labor · travel · tot ...)")
+    category_key: Mapped[str] = mapped_column(String(40), comment="비용항목 (예: travel, tot = 합계)")
     source_text: Mapped[str] = mapped_column(
-        Text, default="", comment="연구소가 써 보낸 회신 원문(보통 영문). 번역·초안의 근거라 지우지 않고 같이 남긴다"
+        Text, default="", comment="연구소 원문: 연구소 제출 사유. 보통 영문"
     )
-    source_ko: Mapped[str] = mapped_column(Text, default="", comment="회신 원문의 한국어 번역(text_translations와 같은 규칙)")
-    ai_draft: Mapped[str] = mapped_column(Text, default="", comment="번역 + 증감 숫자로 AI가 만든 보고용 사유 초안")
+    source_ko: Mapped[str] = mapped_column(Text, default="", comment="원문 번역")
+    ai_draft: Mapped[str] = mapped_column(Text, default="", comment="AI 초안")
     reason_text: Mapped[str] = mapped_column(
-        Text, default="", comment="담당자가 고쳐서 [저장]한 확정 사유. 보고서에 실리는 문장이다"
+        Text, default="", comment="최종 사유: 담당자가 저장한 보고서용 문장"
     )
     saved_diff: Mapped[float | None] = mapped_column(
         Numeric(18, 2),
-        comment="[저장] 시점의 증감액(원). 지금 증감액과 다르면 재업로드로 금액이 바뀐 것이라 needs_recheck를 켠다",
+        comment="저장 당시 증감액(원): 현재 증감액과 다르면 재확인 대상",
     )
     needs_recheck: Mapped[bool] = mapped_column(
-        Boolean, default=False, comment='True면 저장 뒤 금액이 바뀌었다는 뜻 — 화면에 "재확인 필요"로 표시한다(사유는 유지)'
+        Boolean, default=False, comment="재확인 필요 여부: true = 저장 후 금액 변경"
     )
-    saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment="[저장]을 누른 시각. 초안만 있으면 NULL")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="이 칸이 처음 생긴 시각")
+    saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment="저장 시각: 초안 상태는 빈칸")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -220,37 +209,34 @@ class VarianceDriver(Base):
         CheckConstraint(YYYYMM_CHECK, name="ck_variance_drivers_yyyymm_format"),
         CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_overseas_variance_drivers_version_type"),
         {
-            "comment": "증감분석 화면에 AI가 덧붙인 증감 동인 분해 표. carry_over=True면 다음 버전에도 따라온다. "
-            "금액이 아니라 계산식(factors)만 담아 원본이 바뀌면 같이 바뀐다."
+            "comment": "증감 원인 분해: AI가 만든 증감 원인별 분해 표 (예: 인건비 = 인력수 × 단가)"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
         String(30), ForeignKey("accounts.key"), index=True,
-        comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
-        "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
+        comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="이 표를 붙인 편성 기준연월 YYYYMM 6자리 정수 (예: 202609)")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
-    lab_scope: Mapped[str] = mapped_column(String(20), default="ALL", comment='연구소 범위("ALL" | 연구소 코드 | pk)')
-    driver_key: Mapped[str] = mapped_column(String(40), comment='표 식별 키(같은 버전 안에서 유일). 예: "labor_hc_rate"')
-    title: Mapped[str] = mapped_column(String(100), comment='표 제목("인건비 동인 — 인력수 × 인당 단가")')
-    target_key: Mapped[str] = mapped_column(String(40), comment="분해 대상 비용항목 키(labor 등). 이 행 아래에 표를 붙인다")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="기준연월: 자료의 기준 연월 (예: 202609)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적")
+    lab_scope: Mapped[str] = mapped_column(String(20), default="ALL", comment="연구소 범위: ALL = 전체, 또는 연구소·파트 코드")
+    driver_key: Mapped[str] = mapped_column(String(40), comment="표 코드 (예: labor_hc_rate)")
+    title: Mapped[str] = mapped_column(String(100), comment="표 제목")
+    target_key: Mapped[str] = mapped_column(String(40), comment="대상 비용항목: 분해 표를 표시할 비용항목")
     factors: Mapped[list] = mapped_column(
         JSONB,
-        comment='동인 행 목록. [{"label":"인력수","op":"ref","operands":["hc"],"unit":"hc"}, '
-        '{"label":"인당 단가","op":"div_elementwise","operands":["labor","hc"],"unit":"krw"}]',
+        comment="계산식 목록: 원인별 계산식 (JSON). 금액 미저장",
     )
     requested_text: Mapped[str] = mapped_column(
-        String(500), default="", comment="담당자가 요청한 원문 문장. 나중에 이 표가 왜 생겼는지 되짚는 근거"
+        String(500), default="", comment="요청 내용: 담당자 요청 문장"
     )
     carry_over: Mapped[bool] = mapped_column(
-        Boolean, default=False, comment='True면 "다음 버전에도?"에 승인한 표 — 이후 버전 조회에도 따라온다'
+        Boolean, default=False, comment="계속 사용 여부: true = 다음 버전에도 표시"
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="표를 붙인 시각")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -265,22 +251,22 @@ class VarianceSimPattern(Base):
     __table_args__ = (
         UniqueConstraint("account_key", "b_rel", "a_period_rel", "b_period_rel", name="uq_variance_sim_patterns_rule"),
         CheckConstraint("b_rel IN ('same', 'prev', 'prior', 'plan')", name="ck_variance_sim_patterns_b_rel"),
-        {"comment": "시뮬레이션 [빠른 선택]에 추가한 비교 버튼. A 기준 관계(B 버전 · A/B 기간)만 담는다."},
+        {"comment": "시뮬레이션 빠른 선택: 시뮬레이션 화면의 사용자 추가 비교 버튼"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
-        String(30), ForeignKey("accounts.key"), index=True, comment="비용계정 키(accounts.key). 지금은 overseas만 쓴다",
+        String(30), ForeignKey("accounts.key"), index=True, comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
     name: Mapped[str] = mapped_column(String(60), comment="버튼 이름")
     b_rel: Mapped[str] = mapped_column(
-        String(10), comment="B가 A의 무엇인가: same(같은 버전) | prev(전실행) | prior(전년) | plan(경영계획)",
+        String(10), comment="비교 버전: same = 같은 버전, prev = 전실행, prior = 전년, plan = 경영계획",
     )
     a_period_rel: Mapped[str] = mapped_column(
-        String(20), comment="A 기간: all | y | cur(당월) | pm(전월) | cq(당분기) | pq(전분기) | ytd(1~당월 누적) | fix:<기간 키>",
+        String(20), comment="A 기간: all = 전체, y = 연간, cur = 당월, pm = 전월, cq = 당분기, pq = 전분기, ytd = 누적, fix: = 특정 기간",
     )
-    b_period_rel: Mapped[str] = mapped_column(String(20), comment="B 기간 — a_period_rel과 같은 값들")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="추가한 시각")
+    b_period_rel: Mapped[str] = mapped_column(String(20), comment="B 기간: 값 종류는 A 기간과 동일")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="등록 시각")
 
 
 class SavedQuery(Base):
@@ -292,16 +278,16 @@ class SavedQuery(Base):
     __tablename__ = "saved_queries"
     __table_args__ = (
         UniqueConstraint("account_key", "name", name="uq_saved_queries_name"),
-        {"comment": "저장한 조회. 비용 기간 조회의 조건(연도 범위 · 단위 · 연구소 · 계정 · 값 종류)에 이름을 붙여 둔다. 기준 버전과 금액은 담지 않는다."},
+        {"comment": "저장한 조회: 비용 기간 조회의 저장 조건"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
-        String(30), ForeignKey("accounts.key"), index=True, comment="비용계정 키(accounts.key). 지금은 overseas만 쓴다",
+        String(30), ForeignKey("accounts.key"), index=True, comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
-    name: Mapped[str] = mapped_column(String(60), comment="조회 이름(계정 안에서 겹치지 않는다)")
+    name: Mapped[str] = mapped_column(String(60), comment="조회 이름")
     spec: Mapped[dict] = mapped_column(
-        JSONB, comment="조회 조건 {from_year, to_year, grain, labs, split, categories, value} — 기준 버전은 없다",
+        JSONB, comment="조회 조건: 연도, 연구소, 비용항목 등 (JSON)",
     )
 
 
@@ -318,53 +304,49 @@ class AnomalyRule(Base):
         # NULL은 서로 다른 값으로 쳐서 기본 행이 두 개 들어가도 이 제약이 막지 못한다.
         UniqueConstraint("account_key", "rule_key", "category_key", "col_key", name="uq_anomaly_rules_key"),
         {
-        "comment": "이상 감지 기준. 검증 항목마다 기본 행(시트 전체)이 하나씩 있고, 특정 계정 행 · 기간 열에만 "
-            "다르게 거는 조건 행이 그 아래 붙는다. 금액 단위는 $(저장 단위와 같다)."
+        "comment": "검증 기준: 업로드 값의 이상 여부 검증 기준"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
         String(30), ForeignKey("accounts.key"), index=True,
-        comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
-        "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
+        comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
     rule_key: Mapped[str] = mapped_column(
-        String(20), comment="검증 항목 키 — jump(급변) | sum_mismatch(합계 불일치) | missing_cell(빈칸) 등. "
-        "판정 로직은 app/shared/core/anomaly.py에 이 키로 있다"
+        String(20), comment="검증 항목: jump = 급변, sum_mismatch = 합계 불일치, missing_cell = 빈칸 등"
     )
     category_key: Mapped[str] = mapped_column(
         String(40), default="", server_default="",
-        comment="이 기준을 거는 계정 행(비용항목 키 sal · travel ...). 빈 글자면 모든 행",
+        comment="대상 비용항목: 기준을 적용할 비용항목. 빈칸은 전체",
     )
     col_key: Mapped[str] = mapped_column(
         String(3), default="", server_default="",
-        comment="이 기준을 거는 기간 열(m1~m12 월 · q1~q4 분기 · y 연간). 빈 글자면 모든 열",
+        comment="대상 기간: m1~m12 = 월, q1~q4 = 분기, y = 연간. 빈칸은 전체",
     )
     label: Mapped[str] = mapped_column(
         String(40), default="", server_default="",
-        comment="검증 항목 이름(화면 표시). 추가한 항목(조건 행)은 사용자가 붙인 이름 — 비어 있으면 기본 행 이름을 쓴다",
+        comment="화면 이름: 빈칸은 기본 기준의 이름 사용",
     )
     description: Mapped[str] = mapped_column(
         String(200), default="", server_default="",
-        comment="기준 설명 문장. {pct} · {amount} · {ratio} 자리에 지금 값이 들어간다. 기본 행만 채운다",
+        comment="기준 설명: 화면 표시 문장. {pct} 등은 기준값 자리",
     )
     sheet: Mapped[str] = mapped_column(
-        String(20), default="", server_default="", comment="이 항목이 보는 시트(비용 · 증감분석 · 외주용역). 기본 행만 채운다"
+        String(20), default="", server_default="", comment="대상 시트: 비용, 증감분석, 외주용역"
     )
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, comment="사용 여부. false면 그 대상에는 이 기준을 검사하지 않는다")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, comment="사용 여부: false = 검증 제외")
     pct: Mapped[float | None] = mapped_column(
-        Numeric(6, 2), comment="비율 기준(%). 그 항목이 안 쓰면 NULL. 조건 행의 NULL은 더 넓은 대상의 값을 따른다"
+        Numeric(6, 2), comment="비율 기준(%): 미사용 항목은 빈칸"
     )
     amount: Mapped[float | None] = mapped_column(
-        Numeric(14, 2), comment="금액 기준($). 급변=변동액 하한, 합계 불일치=허용 오차, 단위 의심=절대값 상한. "
-        "조건 행의 NULL은 더 넓은 대상의 값을 따른다"
+        Numeric(14, 2), comment="금액 기준($): 인력 증감 항목만 명 단위. 미사용 항목은 빈칸"
     )
     ratio: Mapped[float | None] = mapped_column(
-        Numeric(10, 2), comment="배수 기준. 단위 의심만 쓴다(전 버전 대비 N배·1/N). 조건 행의 NULL은 더 넓은 대상의 값을 따른다"
+        Numeric(10, 2), comment="배수 기준: 단위 오류 검증용 (예: 전 버전의 N배 이상)"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막으로 바꾼 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -372,27 +354,26 @@ class AnomalyRuleLog(Base):
     """이상 감지 기준 변경 이력(변경 1건당 1행). 경고 개수가 왜 달라졌는지 되짚도록 before/after를 남긴다."""
 
     __tablename__ = "anomaly_rule_logs"
-    __table_args__ = {"comment": "이상 감지 기준 변경 이력(before/after + 누가 어떤 경로로 바꿨는지)."}
+    __table_args__ = {"comment": "검증 기준 변경 이력: 검증 기준의 변경 전후 기록"}
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
         String(30), ForeignKey("accounts.key"), index=True,
-        comment="비용계정 키(accounts.key). 이 테이블은 전 계정 공용이라 계정을 명시해야 한다 — "
-        "기본값을 두지 않는 이유는 새 계정이 'overseas'를 조용히 물려받는 것을 막기 위함이다",
+        comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)",
     )
-    rule_key: Mapped[str] = mapped_column(String(20), comment="바뀐 기준 키(anomaly_rules.rule_key)")
+    rule_key: Mapped[str] = mapped_column(String(20), comment="검증 항목: 변경된 검증 항목 코드")
     category_key: Mapped[str] = mapped_column(
-        String(40), default="", server_default="", comment="바뀐 기준의 계정 행(anomaly_rules.category_key). 빈 글자면 모든 행"
+        String(40), default="", server_default="", comment="대상 비용항목: 빈칸은 모든 비용항목"
     )
     col_key: Mapped[str] = mapped_column(
-        String(3), default="", server_default="", comment="바뀐 기준의 기간 열(anomaly_rules.col_key). 빈 글자면 모든 열"
+        String(3), default="", server_default="", comment="대상 기간: 빈칸은 모든 기간"
     )
     before: Mapped[dict | None] = mapped_column(
-        JSONB, comment="바뀌기 전 값(enabled·pct·amount·ratio). 조건 행을 새로 추가했으면 NULL"
+        JSONB, comment="바꾸기 전 값: 신규 조건은 빈칸"
     )
-    after: Mapped[dict | None] = mapped_column(JSONB, comment="바뀐 뒤 값. 조건 행을 지웠으면 NULL")
-    source: Mapped[str] = mapped_column(String(10), default="screen", comment="chat(챗봇) | screen(화면) | reset(기본값 복구)")
-    note: Mapped[str] = mapped_column(String(200), default="", comment='무슨 말로 바꿨는지(예: 챗봇 요청 "50% 넘는것만 알려줘")')
+    after: Mapped[dict | None] = mapped_column(JSONB, comment="바꾼 뒤 값: 삭제된 조건은 빈칸")
+    source: Mapped[str] = mapped_column(String(10), default="screen", comment="바꾼 곳: chat = 챗봇, screen = 화면, reset = 기본값 복구")
+    note: Mapped[str] = mapped_column(String(200), default="", comment="요청 내용: 챗봇에 입력한 변경 요청 문장")
     changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="바꾼 시각")
 
 
@@ -412,36 +393,32 @@ class Guideline(Base):
         CheckConstraint("topic <> ''", name="ck_guidelines_topic_not_empty"),
         CheckConstraint("text <> ''", name="ck_guidelines_text_not_empty"),
         {
-        "comment": "담당자가 말로 등록한 업무 지침(AI-18). 주제(topic)를 키로 잡아 같은 주제를 "
-        "다시 등록하면 덮어쓴다. account_key=''는 전 계정 공통, applies_to로 적용 범위를 가른다."
+        "comment": "업무 지침: 담당자가 등록한 AI 지침"
         },
         )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     account_key: Mapped[str] = mapped_column(
         String(30), default="", index=True,
-        comment="비용계정 키(accounts.key). 빈 문자열이면 전 계정 공통 지침 — 그 값을 FK로 "
-        "표현할 수 없어 FK를 걸지 않고 엔드포인트가 확인한다",
+        comment="비용계정: 빈칸은 모든 계정 공통",
         )
     applies_to: Mapped[str] = mapped_column(
         String(20), default="all",
-        comment="적용 범위: all(어디서나) | chat(대화 답변) | variance_reason(증감사유 초안) | "
-        "translate(회신 번역). 번역 지침이 대화 답변까지 바꾸면 엉뚱한 곳에 적용된다",
+        comment="적용할 곳: all = 전체, chat = 챗봇 답변, variance_reason = 증감사유 초안, translate = 번역",
         )
     topic: Mapped[str] = mapped_column(
         String(40),
-        comment='지침의 주제("금액 단위" · "사유 길이"). 같은 주제를 다시 등록하면 덮어쓰는 키다 — '
-        "같은 주제 지침이 둘 이상 살아 있으면 모델이 매번 다른 걸 고른다",
+        comment="주제: 같은 주제 재등록 시 덮어쓰기 (예: 금액 단위)",
         )
     text: Mapped[str] = mapped_column(
-        String(300), comment='지침 문장 그대로("금액은 억원 단위로 쓴다"). 프롬프트에 이 문장이 그대로 들어간다'
+        String(300), comment="지침 내용: AI 전달 문장"
         )
     source: Mapped[str] = mapped_column(
-        String(10), default="chat", comment="chat(챗봇으로 등록) | screen(화면에서 등록)"
+        String(10), default="chat", comment="등록한 곳: chat = 챗봇, screen = 화면"
         )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="처음 등록한 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
         )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="같은 주제로 덮어쓴 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
         )

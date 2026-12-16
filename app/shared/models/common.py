@@ -39,10 +39,7 @@ YYYYMM_CHECK = "yyyymm / 100 BETWEEN 2000 AND 2999 AND yyyymm % 100 BETWEEN 1 AN
 # 같은 연도의 차수(P00 · P02)는 version_code로 가른다. 속보·실적 행은 version_code가 빈 문자열이다.
 PLAN_YYYYMM_CHECK = "version_type <> 'plan' OR yyyymm % 100 = 1"
 PLAN_VERSION_CODE_CHECK = "(version_type = 'plan') = (version_code <> '')"
-VERSION_CODE_COMMENT = (
-    "경영계획 차수(management_plan_versions.version_code — 'P00' · 'P02' …). 속보·실적 행은 빈 문자열. "
-    "경영계획 행은 yyyymm이 계획 연도*100+1(2027년 계획 → 202701)이라 같은 연도의 차수를 이 칸으로 가른다"
-)
+VERSION_CODE_COMMENT = "경영계획 차수: P00, P01 … 속보·실적은 빈칸"
 
 
 # 시나리오 코드 — 원본은 ORG, 시나리오는 SV01 · SV02 …(그 달 안에서 만든 순서). cost_scenarios가 한 줄씩 갖고,
@@ -96,26 +93,24 @@ class CostScenario(Base):
             "uq_cost_scenarios_final", "account_key", "yyyymm", "version_type",
             unique=True, postgresql_where=text("is_final"),
         ),
-        {"comment": "시나리오(원본 ORG · 시나리오 SV01…) 한 개 = 한 줄. 계정×기준연월×속보/실적마다 최종(is_final)은 하나. "
-                    "값 테이블이 (account_key, yyyymm, version_type, scenario_code)로 가리킨다. "
-                    "경영계획(plan)은 시나리오가 없어 연도마다 원본 한 줄(yyyymm = 계획 연도*100+1)만 둔다."},
+        {"comment": "시나리오: 월별 시나리오 목록. 원본 포함"},
     )
 
     account_key: Mapped[str] = mapped_column(
-        String(32), ForeignKey("accounts.key"), primary_key=True, comment='accounts.key ("overseas" …)'
+        String(32), ForeignKey("accounts.key"), primary_key=True, comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)"
     )
-    yyyymm: Mapped[int] = mapped_column(Integer, primary_key=True, comment="편성 기준 연월 YYYYMM 6자리 정수 (예: 202611)")
+    yyyymm: Mapped[int] = mapped_column(Integer, primary_key=True, comment="기준연월: 경영계획은 계획 연도의 1월 (2027년 계획 = 202701)")
     version_type: Mapped[str] = mapped_column(
         String(10), primary_key=True,
-        comment="forecast(속보) | actual(실적) | plan(경영계획 — 원본 ORG 한 줄뿐, yyyymm = 계획 연도*100+1)",
+        comment="버전 구분: forecast = 속보, actual = 실적, plan = 경영계획",
     )
     scenario_code: Mapped[str] = mapped_column(
-        String(10), primary_key=True, comment="ORG(원본 — 연구소가 올린 값) | SV01 · SV02 …(시나리오, 그 달 안에서 만든 순서)"
+        String(10), primary_key=True, comment="시나리오: ORG = 원본, SV01부터 = 시나리오. 경영계획은 ORG만 사용"
     )
-    scenario_name: Mapped[str] = mapped_column(String(100), comment="시나리오 이름(사용자 입력). 원본은 '원본'")
+    scenario_name: Mapped[str] = mapped_column(String(100), comment="시나리오 이름: 사용자 입력 이름. 원본은 '원본'")
     is_final: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"),
-        comment="그 달(계정·기준연월·속보/실적)의 최종 시나리오인가. 달마다 하나(uq_cost_scenarios_final). 보고·분석은 이 시나리오를 읽는다",
+        comment="최종 여부: 보고·분석 기준 시나리오. 월별 1개",
     )
 
 
@@ -127,24 +122,23 @@ class SheetRow(Base):
     __table_args__ = (
         UniqueConstraint("account_key", "scope_key", "version", "sheet_key", "row_key"),
         {
-            "comment": "열 구성이 아직 확정되지 않은 새 시트의 원본 행(JSON) 보관소. 19개 계정이 공유. "
-            "구성이 확정되면 전용 테이블로 옮긴다(외주용역 → overseas_vendor_rows)."
+            "comment": "시트 원본 임시 보관: 열 구성 미확정 시트의 원본 내용"
         },
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="accounts.key")
-    scope_key: Mapped[str] = mapped_column(String(40), comment="계정 안에서의 행 단위 식별자 (해외연구소는 연구소 pk)")
-    version: Mapped[str] = mapped_column(String(10), comment="cur | prev | prior | plan")
-    sheet_key: Mapped[str] = mapped_column(String(20), comment="시트 종류 (해외연구소는 variance|vendor 등)")
-    row_key: Mapped[str] = mapped_column(String(40), comment="시트 안에서의 행 식별자 (업로드 시 행 순서 등)")
-    sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="시트 내 표시 순서")
-    data: Mapped[dict] = mapped_column(JSONB, comment="열이름 -> 값. 열 구조가 확정되지 않아 구조화 테이블 대신 JSON으로 보관")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)")
+    scope_key: Mapped[str] = mapped_column(String(40), comment="연구소·행 묶음: 해외연구소는 연구소 코드 (예: SARC:CPU)")
+    version: Mapped[str] = mapped_column(String(10), comment="버전 구분: cur = 당월, prev = 전실행, prior = 전년, plan = 경영계획")
+    sheet_key: Mapped[str] = mapped_column(String(20), comment="시트 종류")
+    row_key: Mapped[str] = mapped_column(String(40), comment="행 코드: 시트 내 행 구분값")
+    sort_order: Mapped[int] = mapped_column(SmallInteger, default=0, comment="표시 순서")
+    data: Mapped[dict] = mapped_column(JSONB, comment="행 내용: 열 이름과 값 (JSON)")
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="최초 입력 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -181,36 +175,36 @@ class CostEntry(Base):
             postgresql_where=text("label IS NOT NULL"),
         ),
         scenario_fk("cost_entries"),
-        {"comment": "계정×행×비용항목×편성시점 헤더. 실제 월별 금액은 cost_entry_details 참조. 19개 계정이 공유."},
+        {"comment": "비용 항목: 속보·실적의 비용항목별 기본 정보"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="편성 기준 연월 YYYYMM 6자리 정수 (예: 202609)")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="기준연월: 자료의 기준 연월 (예: 202609)")
     account_key: Mapped[str] = mapped_column(
-        String(32), ForeignKey("accounts.key"), comment='accounts.key ("overseas", "dep", ...) — 가장 큰 분류'
+        String(32), ForeignKey("accounts.key"), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)"
     )
     scope_code: Mapped[str] = mapped_column(
-        String(40), comment="계정 안의 행 그룹 식별자 (해외연구소는 연구소 pk, 없는 계정은 상수 \"ALL\")"
+        String(40), comment="연구소·행 묶음: 해외연구소는 연구소 코드 (예: SARC:CPU). 구분 없는 계정은 ALL"
     )
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적")
     # 어느 시나리오의 행인가 — cost_scenarios 한 줄을 (account_key, yyyymm, version_type, scenario_code)로 가리킨다(FK).
     # version_type(속보|실적) · 경영계획 차수(P00)와 겹치지 않게 scenario라고 부른다.
     # 시나리오 이름 · 최종 여부는 cost_scenarios에 있다.
     scenario_code: Mapped[str] = mapped_column(
         String(10), default=SCENARIO_ORIGIN, server_default=text("'ORG'"),
-        comment="ORG(원본 — 연구소가 올린 값) | SV01 · SV02 …(시나리오). cost_scenarios를 가리킨다",
+        comment="시나리오: ORG = 원본, SV01부터 = 시나리오",
     )
     category_code: Mapped[str] = mapped_column(
-        String(40), comment="scope 안의 세부 비용항목 키. 고정 enum 아닌 자유 문자열(커스텀 행은 임의 id)"
+        String(40), comment="비용항목 (예: travel). 추가 행은 자동 생성 코드"
     )
     label: Mapped[str | None] = mapped_column(
-        String(100), comment="커스텀 category_code의 표시명(한글). 고정 항목은 NULL"
+        String(100), comment="추가 행 이름: 기본 항목은 빈칸"
     )
     label_en: Mapped[str | None] = mapped_column(
-        String(100), comment="커스텀 category_code의 표시명(영문). 고정 항목은 NULL"
+        String(100), comment="추가 행 영문 이름: 기본 항목은 빈칸"
     )
     anchor_key: Mapped[str | None] = mapped_column(
-        String(40), comment="커스텀 행을 끼워 넣을 고정 category_code 바로 뒤. NULL이면 표 맨 끝"
+        String(40), comment="추가 행 위치: 바로 위에 올 비용항목. 빈칸은 맨 끝"
     )
     # 취합에서 추가한 행(원시값)과 집계에서 추가한 행(파생값)을 저장 후에도 구분하기 위한 플래그.
     # 추가 당시의 화면 단계가 아니라 "이 값이 원시냐 파생이냐"를 저장한다 — 단계는 종류가 만들어지는
@@ -219,22 +213,22 @@ class CostEntry(Base):
         Boolean,
         default=False,
         server_default=text("false"),
-        comment="True면 다른 항목에서 계산해 만든 파생 행(집계 전용). 월별 금액을 저장하지 않고 formula로 매번 계산",
+        comment="계산 행 여부: true = 금액 저장 없이 formula로 계산",
     )
     formula: Mapped[dict | None] = mapped_column(
         JSONB,
-        comment='파생 행의 계산식 {"op":"div_elementwise","operands":["labor","hc"]}. 원시 행은 NULL',
+        comment="계산식: 계산 행 전용",
     )
     # 비용 표 맨 오른쪽 '비고' 칸. 행 하나에 글 하나라 디테일이 아니라 헤더에 둔다. 계산에 안 쓰인다.
     memo: Mapped[str | None] = mapped_column(
         Text,
-        comment="비고 (비용 표 맨 오른쪽 칸, 화면 입력 또는 업로드 파일의 비고 열). NULL이면 비고 없음. 계산에 쓰이지 않음",
+        comment="비고: 계산 미반영",
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="최초 입력 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
     )
 
 
@@ -257,23 +251,23 @@ class CostAdjustment(Base):
         CheckConstraint("month BETWEEN 1 AND 12", name="ck_cost_adjustments_month"),
         Index("ix_cost_adjustments_lookup", "account_key", "yyyymm", "version_type", "scenario_code"),
         scenario_fk("cost_adjustments"),
-        {"comment": "편성표 조정값(최종 = 원본 + 조정). 계정×범위×비용항목×기준연월×속보/실적×버전×월. 19개 계정 공용."},
+        {"comment": "비용 조정: 시나리오별 조정 금액. 최종 = 원본 + 조정"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="accounts.key")
-    scope_code: Mapped[str] = mapped_column(String(40), comment="cost_entries.scope_code와 같은 값(해외연구소는 연구소 pk)")
-    category_code: Mapped[str] = mapped_column(String(40), comment="cost_entries.category_code와 같은 값(추가 행은 행 키)")
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="편성 기준 연월 YYYYMM 6자리 정수")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)")
+    scope_code: Mapped[str] = mapped_column(String(40), comment="연구소·행 묶음: 해외연구소는 연구소 코드 (예: SARC:CPU)")
+    category_code: Mapped[str] = mapped_column(String(40), comment="비용항목: cost_entries의 category_code와 동일")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="기준연월: 자료의 기준 연월 (예: 202609)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적")
     scenario_code: Mapped[str] = mapped_column(
-        String(10), comment="SV01 · SV02 …(조정은 시나리오에만 넣는다 — 원본 ORG에는 없다). cost_scenarios를 가리킨다"
+        String(10), comment="시나리오: SV01부터. 원본(ORG)은 조정 없음"
     )
-    year: Mapped[int] = mapped_column(SmallInteger, comment="이 조정이 속한 연도")
-    month: Mapped[int] = mapped_column(SmallInteger, comment="월(1~12)")
-    amount: Mapped[float] = mapped_column(Numeric(20, 6), comment="조정값(저장 단위 $, 반올림 없이). 최종 = 원본 + 이 값")
+    year: Mapped[int] = mapped_column(SmallInteger, comment="금액 연도")
+    month: Mapped[int] = mapped_column(SmallInteger, comment="금액 월: 1~12")
+    amount: Mapped[float] = mapped_column(Numeric(20, 6), comment="조정 금액($): 원본 대비 증감액. 감액은 음수")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -291,22 +285,22 @@ class CostEntryDetail(Base):
         UniqueConstraint("cost_entry_id", "year", "period_type", "period", "col_name"),
         CheckConstraint("period_type IN ('MONTH', 'QUARTER', 'YEAR', 'CUSTOM')", name="ck_cost_entry_details_period_type"),
         CheckConstraint("data_type IN ('number', 'text')", name="ck_cost_entry_details_data_type"),
-        {"comment": "cost_entries 헤더별 디테일 행(월·분기·연간·커스텀열). 분기·연간도 원본 숫자를 그대로 저장."},
+        {"comment": "비용 금액: 비용항목별 월·분기·연간 금액"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     cost_entry_id: Mapped[int] = mapped_column(
-        ForeignKey("cost_entries.id", ondelete="CASCADE"), comment="cost_entries.id (헤더 삭제 시 디테일도 같이 삭제)"
+        ForeignKey("cost_entries.id", ondelete="CASCADE"), comment="비용 항목 번호: cost_entries.id. 항목 삭제 시 함께 삭제"
     )
-    year: Mapped[int] = mapped_column(SmallInteger, default=0, comment="이 금액이 속한 연도")
-    period_type: Mapped[str] = mapped_column(String(10), comment="MONTH | QUARTER | YEAR | CUSTOM")
+    year: Mapped[int] = mapped_column(SmallInteger, default=0, comment="금액 연도")
+    period_type: Mapped[str] = mapped_column(String(10), comment="기간 종류: MONTH = 월, QUARTER = 분기, YEAR = 연간, CUSTOM = 추가 열")
     period: Mapped[int] = mapped_column(
-        SmallInteger, default=0, comment="MONTH:1~12, QUARTER:1~4, YEAR:0, CUSTOM:0"
+        SmallInteger, default=0, comment="기간 번호: 월은 1~12, 분기는 1~4, 연간과 추가 열은 0"
     )
     col_name: Mapped[str] = mapped_column(
-        String(100), default="", comment='CUSTOM일 때만 그 열의 라벨, 나머지는 ""'
+        String(100), default="", comment="추가 열 이름: 추가 열 전용"
     )
-    amount: Mapped[float] = mapped_column(Numeric(20, 6), default=0, comment="금액($). 계정 값은 반올림 없이, 소계는 하위 합을 소수 넷째 자리로 반올림")
+    amount: Mapped[float] = mapped_column(Numeric(20, 6), default=0, comment="금액($): 인력 항목은 명")
     # 추가 열(CUSTOM) 칸은 연구소가 뭘 적어 보낼지 모른다 — 금액일 수도, 사용률(0.825)일 수도,
     # "환율 반영" 같은 글자일 수도 있다. 숫자를 amount에만 담으면 소수 자릿수 밖은 깎이고
     # 글자는 담을 자리가 없어서, 원문은 value에 글자 그대로 두고 어느 쪽인지를
@@ -316,13 +310,13 @@ class CostEntryDetail(Base):
     # 참값이고 value는 NULL이다(이 컬럼이 생기기 전 저장분도 같다).
     data_type: Mapped[str] = mapped_column(
         String(10), default="number", server_default=text("'number'"),
-        comment="number | text — 읽는 쪽 분기 기준. CUSTOM 칸만 text가 될 수 있다",
+        comment="값 종류: number = 숫자, text = 글자",
     )
     value: Mapped[str | None] = mapped_column(
-        String(500), comment='CUSTOM 칸의 원문("0.825" · "환율 반영"). NULL이면 amount가 참값(월·분기·연간 행과 과거 저장분)'
+        String(500), comment="추가 열의 원래 값: 파일 원문. 빈칸은 amount 사용"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -343,24 +337,24 @@ class ExtraCol(Base):
         CheckConstraint("version_type IN ('forecast', 'actual')", name="ck_extra_cols_version_type"),
         CheckConstraint(YYYYMM_CHECK, name="ck_extra_cols_yyyymm_format"),
         CheckConstraint("fmt IN ('raw', 'pct_ratio', 'pct_plain')", name="ck_extra_cols_fmt"),
-        {"comment": "편성 그리드 추가 열(존재·이름·파생 여부). 원시 열의 칸 값은 cost_entry_details 참조."},
+        {"comment": "비용 표 추가 열: 비용 표 추가 열의 이름과 계산식. (값은 cost_entry_details의 value, amount)"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="accounts.key")
-    scope_key: Mapped[str] = mapped_column(String(40), comment="계정 안에서의 행 단위 식별자 (해외연구소는 연구소 pk)")
-    version_type: Mapped[str] = mapped_column(String(10), comment="forecast(속보) | actual(실적)")
-    yyyymm: Mapped[int] = mapped_column(Integer, comment="편성 기준 연월 YYYYMM 6자리 정수 (예: 202609)")
-    label: Mapped[str] = mapped_column(String(100), comment="사용자가 입력한 열 이름. 이 값 자체가 열 식별자")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    account_key: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.key"), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)")
+    scope_key: Mapped[str] = mapped_column(String(40), comment="연구소·행 묶음: 해외연구소는 연구소 코드 (예: SARC:CPU)")
+    version_type: Mapped[str] = mapped_column(String(10), comment="버전 구분: forecast = 속보, actual = 실적")
+    yyyymm: Mapped[int] = mapped_column(Integer, comment="기준연월: 자료의 기준 연월 (예: 202609)")
+    label: Mapped[str] = mapped_column(String(100), comment="열 이름")
     is_derived: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
         server_default=text("false"),
-        comment="True면 월을 묶어 계산한 파생 열(집계 전용). 칸 값을 저장하지 않고 formula로 매번 계산",
+        comment="계산 열 여부: true = 값 저장 없이 formula로 계산",
     )
     formula: Mapped[dict | None] = mapped_column(
         JSONB,
-        comment='파생 열의 계산식 {"op":"sum_months","months":[7,8,9]}. 원시 열은 NULL',
+        comment="계산식: 계산 열 전용",
     )
     # 값이 아니라 **그리는 방법**이다. 양식 밖 열에는 비율이 연구소마다 다른 모양으로 오는데
     # ("0.825" · "82.5"), 값만 보고는 어느 쪽인지 알 수 없어 사람이 열마다 한 번 골라 둔다.
@@ -369,11 +363,11 @@ class ExtraCol(Base):
         String(16),
         default="raw",
         server_default=text("'raw'"),
-        comment="raw(그대로) | pct_ratio(0.825→82.5%) | pct_plain(82.5→82.5%)",
+        comment="표시 형식: raw = 원래 값, pct_ratio = 0.825 → 82.5%, pct_plain = 82.5 → 82.5%",
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="열 추가 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )

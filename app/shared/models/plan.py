@@ -18,12 +18,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.session import Base
 
 
-# 경영계획 차수를 가리키는 API 이름이 화면마다 뜻이 둘이라 DB 코멘트에도 같이 적는다.
-PLAN_VERSION_CODE_NOTE = (
-    "해외연구소 화면 API(state · 집계 · 증감분석 · 대시보드 등)에서 경영계획 차수를 가리키는 파라미터는 "
-    "plan_version_code — 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는 "
-    "지금 보는 차수. /management-plan/* API는 이 칸 이름 그대로 version_code를 쓴다"
-)
+# 해외연구소 화면 API(state · 집계 · 증감분석 · 대시보드 등)에서 경영계획 차수를 가리키는 파라미터는
+# plan_version_code다 — 속보·실적 화면에서는 '경영계획 대비'에 쓸 차수, 경영계획 화면(version_type=plan)에서는
+# 지금 보는 차수. /management-plan/* API는 칸 이름 그대로 version_code를 쓴다.
 
 
 class ManagementPlanVersion(Base):
@@ -32,34 +29,32 @@ class ManagementPlanVersion(Base):
     (year만 또는 version_code만 따로 떼서 의미 있는 키가 아니라 별도 surrogate id를 두지 않음)."""
 
     __tablename__ = "management_plan_versions"
-    __table_args__ = {"comment": "경영계획 버전(P00~P03 등) 목록 — 연도별로 여러 버전이 쌓이고 확정되면 보관된다"}
+    __table_args__ = {"comment": "경영계획 차수: 연도별 경영계획 차수 목록"}
 
-    year: Mapped[int] = mapped_column(SmallInteger, primary_key=True, comment="경영계획 대상 연도")
+    year: Mapped[int] = mapped_column(SmallInteger, primary_key=True, comment="계획 연도")
     version_code: Mapped[str] = mapped_column(
         String(4),
         primary_key=True,
-        comment='연도 안에서의 차수 ("P00" | "P01" | ...). ' + PLAN_VERSION_CODE_NOTE,
+        comment="경영계획 차수: P00, P01 …",
     )
-    is_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, comment="확정 여부 (false=작성 중)")
+    is_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, comment="확정 여부")
     is_final: Mapped[bool] = mapped_column(
-        Boolean, default=False, comment="그 연도의 경영계획 대비 비교 기준이 되는 공식 버전인지"
+        Boolean, default=False, comment="최종 차수 여부: 속보·실적의 경영계획 비교 기준 차수"
     )
     finalized_at: Mapped[date | None] = mapped_column(Date, comment="확정일")
     finalized_by: Mapped[str | None] = mapped_column(
-        String(50), comment="확정자 — 마지막 계정을 확정해 버전을 완료시킨 사람. 로그인이 생기기 전에는 NULL"
+        String(50), comment="확정한 사람: 로그인 기능 도입 전에는 빈칸"
     )
-    reopened_at: Mapped[date | None] = mapped_column(Date, comment="확정됐다가 작성 중으로 돌아간 날 (마지막 한 번)")
+    reopened_at: Mapped[date | None] = mapped_column(Date, comment="확정 취소일: 최근 확정 취소 날짜")
     compare_version_code: Mapped[str | None] = mapped_column(
         String(4),
-        comment=(
-            "이 차수를 볼 때 전실행으로 비교할 같은 해 이전 차수 (NULL이면 바로 앞 차수). " + PLAN_VERSION_CODE_NOTE
-        ),
+        comment="비교할 이전 차수: 빈칸은 바로 앞 차수",
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="최초 생성 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -83,25 +78,25 @@ class ManagementPlanAccountStatus(Base):
             ondelete="CASCADE",
             name="fk_management_plan_account_status_year_version_code",
         ),
-        {"comment": "경영계획 버전×계정의 계정 확정 상태·확정 일시·확정 당시 단서(note). 행이 없으면 작성 중."},
+        {"comment": "경영계획 계정 확정: 경영계획 차수별 계정 확정 상태"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    year: Mapped[int] = mapped_column(SmallInteger, comment="management_plan_versions.year")
-    version_code: Mapped[str] = mapped_column(String(4), comment="management_plan_versions.version_code")
-    account_key: Mapped[str] = mapped_column(String(32), comment="accounts.key (overseas, dep, outsource ...)")
-    status: Mapped[str] = mapped_column(String(10), default="drafting", comment="drafting(작성 중) | done(완료)")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    year: Mapped[int] = mapped_column(SmallInteger, comment="계획 연도")
+    version_code: Mapped[str] = mapped_column(String(4), comment="경영계획 차수: P00, P01 …")
+    account_key: Mapped[str] = mapped_column(String(32), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)")
+    status: Mapped[str] = mapped_column(String(10), default="drafting", comment="확정 상태: drafting = 작성 중, done = 완료")
     confirmed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), comment="완료로 바꾼 시각. 작성중으로 되돌리면 NULL로 지운다"
+        DateTime(timezone=True), comment="확정 시각: 확정 취소 시 빈칸"
     )
     confirmed_by: Mapped[str | None] = mapped_column(
-        String(50), comment="확정자. 작성중으로 되돌리면 NULL로 지운다. 로그인이 생기기 전에는 NULL"
+        String(50), comment="확정한 사람: 로그인 기능 도입 전에는 빈칸"
     )
     note: Mapped[str] = mapped_column(
-        String(200), default="", comment='확정 당시 단서 (예: "미업로드 2개 포함 확정"). 작성중으로 되돌리면 비운다'
+        String(200), default="", comment="확정 메모 (예: 미업로드 2개 포함 확정)"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
 
 
@@ -121,35 +116,35 @@ class ManagementPlanEntry(Base):
             ["management_plan_versions.year", "management_plan_versions.version_code"],
             name="fk_management_plan_entries_year_version_code",
         ),
-        {"comment": "계정×행×비용항목×경영계획버전 헤더. 실제 금액은 management_plan_entry_details 참조. 19개 계정이 공유."},
+        {"comment": "경영계획 항목: 경영계획의 비용항목별 기본 정보"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    year: Mapped[int] = mapped_column(SmallInteger, comment="management_plan_versions.year")
-    version_code: Mapped[str] = mapped_column(String(4), comment="management_plan_versions.version_code")
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
+    year: Mapped[int] = mapped_column(SmallInteger, comment="계획 연도")
+    version_code: Mapped[str] = mapped_column(String(4), comment="경영계획 차수: P00, P01 …")
     account_key: Mapped[str] = mapped_column(
-        String(32), ForeignKey("accounts.key"), comment='accounts.key ("overseas", "dep", ...) — 가장 큰 분류'
+        String(32), ForeignKey("accounts.key"), comment="비용계정: accounts의 계정 코드 (예: overseas = 해외연구소)"
     )
     scope_code: Mapped[str] = mapped_column(
-        String(40), comment="계정 안의 행 그룹 식별자 (해외연구소는 연구소 pk, 없는 계정은 상수 \"ALL\")"
+        String(40), comment="연구소·행 묶음: 해외연구소는 연구소 코드 (예: SARC:CPU). 구분 없는 계정은 ALL"
     )
     category_code: Mapped[str] = mapped_column(
-        String(40), comment="scope 안의 세부 비용항목 키. 고정 enum 아닌 자유 문자열(커스텀 행은 임의 id)"
+        String(40), comment="비용항목 (예: travel). 추가 행은 자동 생성 코드"
     )
     label: Mapped[str | None] = mapped_column(
-        String(100), comment="커스텀 category_code의 표시명(한글). 고정 항목은 NULL"
+        String(100), comment="추가 행 이름: 기본 항목은 빈칸"
     )
     label_en: Mapped[str | None] = mapped_column(
-        String(100), comment="커스텀 category_code의 표시명(영문). 고정 항목은 NULL"
+        String(100), comment="추가 행 영문 이름: 기본 항목은 빈칸"
     )
     anchor_key: Mapped[str | None] = mapped_column(
-        String(40), comment="커스텀 행을 끼워 넣을 고정 category_code 바로 뒤. NULL이면 표 맨 끝"
+        String(40), comment="추가 행 위치: 바로 위에 올 비용항목. 빈칸은 맨 끝"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), comment="최초 입력 시각"
+        DateTime(timezone=True), server_default=func.now(), comment="등록 시각"
     )
 
 
@@ -167,23 +162,23 @@ class ManagementPlanEntryDetail(Base):
         CheckConstraint(
             "period_type IN ('MONTH', 'QUARTER', 'YEAR', 'CUSTOM')", name="ck_management_plan_entry_details_period_type"
         ),
-        {"comment": "management_plan_entries 헤더별 디테일 행(월·분기·연간·커스텀열)."},
+        {"comment": "경영계획 금액: 경영계획 항목별 월·분기·연간 금액"},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, comment="고유번호: 자동 증가 번호")
     plan_entry_id: Mapped[int] = mapped_column(
         ForeignKey("management_plan_entries.id", ondelete="CASCADE"),
-        comment="management_plan_entries.id (헤더 삭제 시 디테일도 같이 삭제)",
+        comment="경영계획 항목 번호: management_plan_entries.id. 항목 삭제 시 함께 삭제",
     )
-    year: Mapped[int] = mapped_column(SmallInteger, default=0, comment="이 금액이 속한 연도(헤더의 year와 동일)")
-    period_type: Mapped[str] = mapped_column(String(10), comment="MONTH | QUARTER | YEAR | CUSTOM")
+    year: Mapped[int] = mapped_column(SmallInteger, default=0, comment="금액 연도")
+    period_type: Mapped[str] = mapped_column(String(10), comment="기간 종류: MONTH = 월, QUARTER = 분기, YEAR = 연간, CUSTOM = 추가 열")
     period: Mapped[int] = mapped_column(
-        SmallInteger, default=0, comment="MONTH:1~12, QUARTER:1~4, YEAR:0, CUSTOM:0"
+        SmallInteger, default=0, comment="기간 번호: 월은 1~12, 분기는 1~4, 연간과 추가 열은 0"
     )
     col_name: Mapped[str] = mapped_column(
-        String(100), default="", comment='CUSTOM일 때만 그 열의 라벨, 나머지는 ""'
+        String(100), default="", comment="추가 열 이름: 추가 열 전용"
     )
-    amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0, comment="금액")
+    amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0, comment="금액($): 인력 항목은 명")
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="마지막 갱신 시각"
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="수정 시각"
     )
